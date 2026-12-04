@@ -612,6 +612,14 @@
 	flex: 1;
 }
 
+.ai-sales-conversation-actions {
+	width: 130px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 8px;
+}
+
 /* Generic inline groups */
 .inline-group {
 	display: flex;

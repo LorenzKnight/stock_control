@@ -129,7 +129,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 					aiSalesUnreadConversations[conversationId] || 0
 				);
 
-				button.style.display = unreadCount > 0 ? '' : 'none';
+				button.style.display = unreadCount === 0 ? '' : 'none';
 			});
 	}
 

@@ -321,4 +321,168 @@ class SalesMessageRepository
 
 		return array_values($result["data"] ?? []);
 	}
+
+
+	public function markConversationAsRead(
+		int $userId,
+		int $conversationId
+	): int {
+		if ($userId <= 0 || $conversationId <= 0) {
+			throw new \InvalidArgumentException(
+				"Invalid user or conversation ID."
+			);
+		}
+
+		return $this->markUnreadMessagesAsRead(
+			$userId,
+			"conversation_id",
+			$conversationId
+		);
+	}
+
+
+	public function markCompanyAsRead(
+		int $userId,
+		int $companyId
+	): int {
+		if ($userId <= 0 || $companyId <= 0) {
+			throw new \InvalidArgumentException(
+				"Invalid user or company ID."
+			);
+		}
+
+		return $this->markUnreadMessagesAsRead(
+			$userId,
+			"sales_company_id",
+			$companyId
+		);
+	}
+
+
+	public function markConversationAsUnread(
+		int $userId,
+		int $conversationId
+	): int {
+		if ($userId <= 0 || $conversationId <= 0) {
+			throw new \InvalidArgumentException(
+				"Invalid user or conversation ID."
+			);
+		}
+
+		$result = \select_from(
+			"sales_message_reads smr
+			INNER JOIN sales_messages sm
+				ON sm.sales_message_id = smr.sales_message_id",
+			[
+				"sm.sales_message_id AS sales_message_id"
+			],
+			[
+				"sm.conversation_id" => $conversationId,
+				"sm.direction" => "INBOUND",
+				"sm.status" => "RECEIVED",
+				"smr.user_id" => $userId
+			],
+			[
+				"order_by" => "sm.created_at",
+				"order_direction" => "DESC",
+				"limit" => 1,
+				"fetch_first" => true,
+				"return_type" => "array"
+			]
+		);
+
+		if (!is_array($result)) {
+			throw new \RuntimeException(
+				"Invalid sales message lookup response."
+			);
+		}
+
+		if (empty($result["success"])) {
+			if (($result["message"] ?? '') === "No records found") {
+				return 0;
+			}
+
+			throw new \RuntimeException(
+				"Could not retrieve conversation messages."
+			);
+		}
+
+		$messageId = (int)$result["data"]["sales_message_id"];
+
+		$deleted = \delete_from(
+			"sales_message_reads",
+			[
+				"sales_message_id" => $messageId,
+				"user_id" => $userId
+			],
+			[
+				"return_type" => "array"
+			]
+		);
+
+		if (!is_array($deleted) || empty($deleted["success"])) {
+			throw new \RuntimeException(
+				"Could not mark conversation as unread."
+			);
+		}
+
+		return (int)($deleted["count"] ?? 0);
+	}
+
+
+	private function markUnreadMessagesAsRead(
+		int $userId,
+		string $field,
+		int $targetId
+	): int {
+		$messages = $this->findUnreadByUser($userId);
+		$markedRead = 0;
+
+		foreach ($messages as $message) {
+			if ((int)$message[$field] !== $targetId) {
+				continue;
+			}
+
+			$messageId = (int)$message["sales_message_id"];
+
+			$result = \insert_into(
+				"sales_message_reads",
+				[
+					"sales_message_id" => $messageId,
+					"user_id" => $userId
+				],
+				[
+					"return_type" => "array"
+				]
+			);
+
+			if (empty($result["success"])) {
+				// Otra solicitud pudo registrar la lectura.
+				$existing = \select_from(
+					"sales_message_reads",
+					["sales_message_id"],
+					[
+						"sales_message_id" => $messageId,
+						"user_id" => $userId
+					],
+					[
+						"fetch_first" => true,
+						"return_type" => "array"
+					]
+				);
+
+				if (empty($existing["success"])) {
+					throw new \RuntimeException(
+						"Could not mark sales message as read."
+					);
+				}
+
+				continue;
+			}
+
+			$markedRead++;
+		}
+
+		return $markedRead;
+	}
 }

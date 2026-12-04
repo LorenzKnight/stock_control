@@ -2754,16 +2754,17 @@ window.loadAiSales = async function () {
 									</small>
 								</div>
 							</div>
+							<div class="ai-sales-conversation-actions">
+								<button
+									type="button"
+									class="button-style-agree ai-sales-mark-read-btn"
+									data-conversation-id="${Number(conversation.conversation_id)}"
+									style="display: none;"
+								>
+									Mark as unread
+								</button>
+							</div>
 						</div>
-
-						<button
-							type="button"
-							class="button-style-agree ai-sales-mark-read-btn"
-							data-conversation-id="${Number(conversation.conversation_id)}"
-							style="display: none;"
-						>
-							Mark as read
-						</button>
 
 						<div
 							id="ai-sales-messages-${conversation.conversation_id}"
@@ -2794,7 +2795,7 @@ window.loadAiSales = async function () {
 							);
 
 							const response = await fetch(
-								'api/mark_ai_sales_read.php',
+								'api/mark_ai_sales_unread.php',
 								{
 									method: 'POST',
 									body: formData
@@ -2809,7 +2810,7 @@ window.loadAiSales = async function () {
 								);
 							}
 
-							button.remove();
+							button.style.display = 'none';
 
 							window.dispatchEvent(
 								new Event('ai-sales:read')
@@ -4125,20 +4126,52 @@ window.loadAiSales = async function () {
 							${escapeHtml(company.market || '-')}
 						</td>
 					`;
+					
+					row.addEventListener('click', async () => {
+						document.querySelectorAll('.ai-sales-company-row')
+							.forEach(item => {
+								item.classList.remove('selected-user');
+							});
 
-					row.addEventListener('click', () => {
-							document.querySelectorAll('.ai-sales-company-row')
-								.forEach(item => {
-									item.classList.remove(
-										'selected-user'
-									);
-								});
+						row.classList.add('selected-user');
 
-							row.classList.add('selected-user');
+						renderCompanyDetails(company);
 
-							renderCompanyDetails(company);
+						try {
+							const formData = new FormData();
+
+							formData.append(
+								'sales_company_id',
+								company.sales_company_id
+							);
+
+							const response = await fetch(
+								'api/mark_ai_sales_company_read.php',
+								{
+									method: 'POST',
+									body: formData
+								}
+							);
+
+							const result = await response.json();
+
+							if (!response.ok || !result.success) {
+								throw new Error(
+									result.message || 'Could not mark company as read.'
+								);
+							}
+
+							window.dispatchEvent(
+								new Event('ai-sales:read')
+							);
+
+						} catch (error) {
+							console.error(
+								'[AI Sales] Company read update failed:',
+								error
+							);
 						}
-					);
+					});
 
 					companyContainer.appendChild(row);
 				});
