@@ -2976,6 +2976,15 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
+
 		$conversationRepository
 			->expects($this->once())
 			->method('findById')
@@ -3321,15 +3330,6 @@ final class SalesMessageServiceTest extends TestCase
 				AiSalesAgentClient::class
 			);
 
-
-		$messageRepository
-			->method('acquireAiDraftLock')
-			->willReturn(true);
-
-		$messageRepository
-			->expects($this->once())
-			->method('releaseAiDraftLock')
-			->with(20);
 
 		$messageRepository
 			->method('acquireAiDraftLock')
