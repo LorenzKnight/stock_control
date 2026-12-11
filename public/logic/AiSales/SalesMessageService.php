@@ -1031,6 +1031,8 @@ class SalesMessageService
 			);
 		}
 
+		$draftCreated = false;
+
 		try {
 
 			$conversation =
@@ -1414,6 +1416,8 @@ class SalesMessageService
 					]);
 
 
+			$draftCreated = true;
+
 			return [
 				"sales_message_id" =>
 					$salesMessageId,
@@ -1436,9 +1440,24 @@ class SalesMessageService
 			];
 
 		} finally {
-			$this->repository->releaseAiDraftLock(
-				$conversationId
-			);
+			try {
+				$this->repository->releaseAiDraftLock(
+					$conversationId
+				);
+			} catch (\Throwable $releaseError) {
+				error_log(
+					'[AI Sales] Could not release AI draft lock'
+					. ' for conversation ' . $conversationId
+					. ': ' . $releaseError->getMessage()
+				);
+
+				// A release failure must not mask the original
+				// exception. It is only surfaced when generation
+				// itself succeeded.
+				if ($draftCreated) {
+					throw $releaseError;
+				}
+			}
 		}
 	}
 

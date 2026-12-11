@@ -2743,6 +2743,15 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
+
 		$conversationRepository
 			->method('findById')
 			->willReturn(
@@ -2862,6 +2871,15 @@ final class SalesMessageServiceTest extends TestCase
 				AiSalesAgentClient::class
 			);
 
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
 
 		$conversationRepository
 			->method('findById')
@@ -3303,6 +3321,235 @@ final class SalesMessageServiceTest extends TestCase
 				AiSalesAgentClient::class
 			);
 
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
+
+		$conversationRepository
+			->method('findById')
+			->willReturn(
+				$this->validConversation()
+			);
+
+		$leadRepository
+			->method('findById')
+			->willReturn(
+				$this->validLead()
+			);
+
+		$companyRepository
+			->method('findById')
+			->willReturn(
+				$this->validCompany()
+			);
+
+		$contactRepository
+			->method('findById')
+			->willReturn(
+				$this->validContact()
+			);
+
+		$messageRepository
+			->method('findByConversationId')
+			->willReturn([
+				"success" => true,
+				"data" => [
+					[
+						"sales_message_id" => 1,
+						"conversation_id" => 20,
+						"direction" => "INBOUND",
+						"sender_type" => "CONTACT",
+						"subject" => null,
+						"message" => "Hello from Anna.",
+						"status" => "RECEIVED"
+					]
+				]
+			]);
+
+
+		$aiSalesAgentClient
+			->expects($this->once())
+			->method('generateReply')
+			->willThrowException(
+				new RuntimeException(
+					"AI Sales Agent request failed."
+				)
+			);
+
+		$messageRepository
+			->expects($this->never())
+			->method('createAiDraft');
+
+
+		$service =
+			new SalesMessageService(
+				$messageRepository,
+				$conversationRepository,
+				$leadRepository,
+				$companyRepository,
+				$contactRepository,
+				$aiSalesAgentClient
+			);
+
+
+		$this->expectException(
+			RuntimeException::class
+		);
+
+		$this->expectExceptionMessage(
+			"AI Sales Agent request failed."
+		);
+
+
+		$service->generateAiDraft(
+			20
+		);
+	}
+
+
+	public function testGenerateAiDraftRejectsWhenLockIsOccupied(): void
+	{
+		$messageRepository =
+			$this->createMock(
+				SalesMessageRepository::class
+			);
+
+		$conversationRepository =
+			$this->createMock(
+				SalesConversationRepository::class
+			);
+
+		$leadRepository =
+			$this->createMock(
+				SalesLeadRepository::class
+			);
+
+		$companyRepository =
+			$this->createMock(
+				SalesCompanyRepository::class
+			);
+
+		$contactRepository =
+			$this->createMock(
+				SalesContactRepository::class
+			);
+
+		$aiSalesAgentClient =
+			$this->createMock(
+				AiSalesAgentClient::class
+			);
+
+
+		$messageRepository
+			->expects($this->once())
+			->method('acquireAiDraftLock')
+			->with(20)
+			->willReturn(false);
+
+		$messageRepository
+			->expects($this->never())
+			->method('releaseAiDraftLock');
+
+		$messageRepository
+			->expects($this->never())
+			->method('createAiDraft');
+
+		$conversationRepository
+			->expects($this->never())
+			->method('findById');
+
+		$aiSalesAgentClient
+			->expects($this->never())
+			->method('generateReply');
+
+
+		$service =
+			new SalesMessageService(
+				$messageRepository,
+				$conversationRepository,
+				$leadRepository,
+				$companyRepository,
+				$contactRepository,
+				$aiSalesAgentClient
+			);
+
+
+		$this->expectException(
+			RuntimeException::class
+		);
+
+		$this->expectExceptionMessage(
+			"AI draft generation is already running for this conversation."
+		);
+
+
+		$service->generateAiDraft(
+			20
+		);
+	}
+
+
+	public function testGenerateAiDraftReleaseFailureDoesNotMaskAgentException(): void
+	{
+		$messageRepository =
+			$this->createMock(
+				SalesMessageRepository::class
+			);
+
+		$conversationRepository =
+			$this->createMock(
+				SalesConversationRepository::class
+			);
+
+		$leadRepository =
+			$this->createMock(
+				SalesLeadRepository::class
+			);
+
+		$companyRepository =
+			$this->createMock(
+				SalesCompanyRepository::class
+			);
+
+		$contactRepository =
+			$this->createMock(
+				SalesContactRepository::class
+			);
+
+		$aiSalesAgentClient =
+			$this->createMock(
+				AiSalesAgentClient::class
+			);
+
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20)
+			->willThrowException(
+				new RuntimeException(
+					"Could not release AI draft lock."
+				)
+			);
 
 		$conversationRepository
 			->method('findById')
