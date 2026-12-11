@@ -169,7 +169,7 @@ $i18n = [
 
 		// Pricing features
 		'pricing_contact'      => 'Contact us for a custom plan',
-		'pricing_per_month'    => 'per month and employees',
+		'pricing_per_month'    => 'per month in total',
 		'pricing_includes'     => 'Includes:',
 		'pricing_max_members'  => 'Max users',
 		'pricing_max_admins'   => 'Max admins',
@@ -686,7 +686,7 @@ $i18n = [
 
 		// Pricing features
 		'pricing_contact'        => 'Contáctanos para un plan a medida',
-		'pricing_per_month'      => 'por mes y empleados',
+		'pricing_per_month'      => 'por mes en total',
 		'pricing_includes'       => 'Incluye:',
 		'pricing_max_members'    => 'Máx. usuarios',
 		'pricing_max_admins'     => 'Máx. administradores',
@@ -1203,7 +1203,7 @@ $i18n = [
 
 		// Pricing features
 		'pricing_contact'      => 'Kontakta oss för ett skräddarsytt paket',
-		'pricing_per_month'    => 'per månad och anställda',
+		'pricing_per_month'    => 'per månad totalt',
 		'pricing_includes'     => 'Ingår:',
 		'pricing_max_members'  => 'Max användare',
 		'pricing_max_admins'   => 'Max administratörer',
