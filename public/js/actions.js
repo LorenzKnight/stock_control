@@ -767,16 +767,31 @@ document.addEventListener("DOMContentLoaded", async function () {
 		});
 	})();
 
-	// Cache de paquetes por grupo de empleados: cambiar de grupo es
-	// instantáneo, sin "Loading..." tras la primera carga.
-	const packagesHtmlCache = new Map();
+	// Cache de paquetes por grupo de empleados: se cachea la promesa,
+	// así seleccionar un grupo mientras se precarga reutiliza la
+	// petición en curso en vez de lanzar otra. Cambiar de grupo es
+	// instantáneo, sin "Loading..." tras la primera carga. Si la
+	// petición falla, la entrada se elimina para poder reintentar.
+	const packagesCache = new Map();
+	const packagesLoaded = new Set();
 	let currentPackagesThreshold = null;
 
 	const fetchPackagesHtml = (threshold) => {
-		if (packagesHtmlCache.has(threshold)) {
-			return Promise.resolve(packagesHtmlCache.get(threshold));
+		if (packagesCache.has(threshold)) {
+			return packagesCache.get(threshold);
 		}
 
+		const request = requestPackagesHtml(threshold);
+		packagesCache.set(threshold, request);
+		request.catch(() => {
+			if (packagesCache.get(threshold) === request) {
+				packagesCache.delete(threshold);
+			}
+		});
+		return request;
+	};
+
+	const requestPackagesHtml = (threshold) => {
 		const params = new URLSearchParams();
 		if (threshold) params.append('min_members', String(threshold));
 		params.append('limit', '3');
@@ -816,9 +831,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 		})
 		.then(async data => {
 			if (!data.success || !Array.isArray(data.packages)) {
-				return `<p style="text-align:center;padding:12px;color:#c00">
-					${data.message ? `Error: ${data.message}` : 'Error loading packages.'}
-				</p>`;
+				throw new Error(data.message ? `Error: ${data.message}` : 'Error loading packages.');
 			}
 
 			const esc = (s) => String(s ?? '')
@@ -917,9 +930,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 				</div>`;
 			});
 
-			const html = htmlItems.join('');
-			packagesHtmlCache.set(threshold, html);
-			return html;
+			return htmlItems.join('');
 		});
 	};
 
@@ -929,15 +940,14 @@ document.addEventListener("DOMContentLoaded", async function () {
 
 		currentPackagesThreshold = threshold;
 
-		if (packagesHtmlCache.has(threshold)) {
-			container.innerHTML = packagesHtmlCache.get(threshold);
-			return;
+		if (!packagesLoaded.has(threshold)) {
+			container.innerHTML = '<p style="text-align:center;padding:12px">Loading...</p>';
 		}
-
-		container.innerHTML = '<p style="text-align:center;padding:12px">Loading...</p>';
 
 		fetchPackagesHtml(threshold)
 			.then(html => {
+				packagesLoaded.add(threshold);
+				// Una respuesta tardía no sobrescribe la selección actual.
 				if (currentPackagesThreshold === threshold) {
 					container.innerHTML = html;
 				}
@@ -945,7 +955,11 @@ document.addEventListener("DOMContentLoaded", async function () {
 			.catch(err => {
 				console.error('Error loading packages:', err);
 				if (currentPackagesThreshold === threshold) {
-					container.innerHTML = '<p style="text-align:center;padding:12px;color:#c00">Network or JSON error.</p>';
+					const message = (err && typeof err.message === 'string' && err.message.startsWith('Error:'))
+						? err.message
+						: 'Network or JSON error.';
+					container.innerHTML = '<p style="text-align:center;padding:12px;color:#c00"></p>';
+					container.firstChild.textContent = message;
 				}
 			});
 	};
@@ -953,6 +967,16 @@ document.addEventListener("DOMContentLoaded", async function () {
 	document.addEventListener('change', function (e) {
 		if (!e.target.matches('input[name="group-pack"]')) return;
 		renderPackages(parseInt(e.target.value, 10) || 0);
+	});
+
+	// Reintento: pulsar el grupo ya seleccionado tras un fallo no
+	// dispara 'change'; si no está en cache, se vuelve a pedir.
+	document.addEventListener('click', function (e) {
+		if (!e.target.matches('input[name="group-pack"]')) return;
+		const threshold = parseInt(e.target.value, 10) || 0;
+		if (!packagesCache.has(threshold)) {
+			renderPackages(threshold);
+		}
 	});
 	
 	let r = document.querySelector('input[name="group-pack"]:checked') || document.querySelector('input[name="group-pack"]');
