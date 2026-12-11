@@ -503,7 +503,9 @@ class SalesMessageRepository
 				"conversation_id",
 				"direction",
 				"status",
-				"source_inbound_message_id"
+				"source_inbound_message_id",
+				"ai_model",
+				"created_at"
 			],
 			[
 				"source_inbound_message_id" =>

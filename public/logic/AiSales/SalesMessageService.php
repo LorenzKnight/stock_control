@@ -1017,11 +1017,21 @@ class SalesMessageService
 
 
 	public function generateAiDraft(
-		int $conversationId
+		int $conversationId,
+		?int $sourceInboundMessageId = null
 	): array {
 		if ($conversationId <= 0) {
 			throw new \InvalidArgumentException(
 				"Invalid conversation ID."
+			);
+		}
+
+		if (
+			$sourceInboundMessageId !== null &&
+			$sourceInboundMessageId <= 0
+		) {
+			throw new \InvalidArgumentException(
+				"Invalid source inbound message ID."
 			);
 		}
 
@@ -1166,32 +1176,75 @@ class SalesMessageService
 					$messageResult["data"]
 				);
 
-			$latestMessage =
-				end(
-					$messages
+			if ($sourceInboundMessageId === null) {
+				$latestMessage =
+					end(
+						$messages
+					);
+
+				if (
+					!is_array($latestMessage) ||
+					(string)(
+						$latestMessage["direction"]
+							?? ''
+					) !== "INBOUND"
+				) {
+					throw new \Exception(
+						"AI draft can only be generated after an inbound message."
+					);
+				}
+
+				$sourceInboundMessageId = (int)(
+					$latestMessage["sales_message_id"] ?? 0
 				);
+
+				if ($sourceInboundMessageId <= 0) {
+					throw new \RuntimeException(
+						"Invalid source inbound message ID."
+					);
+				}
+			}
+
+			// Resolve the exact source message inside this
+			// conversation and limit the context to messages up
+			// to and including it, so a reply to an older inbound
+			// message never incorporates later messages.
+			$sourceIndex = null;
+
+			foreach ($messages as $index => $message) {
+				if (
+					(int)($message["sales_message_id"] ?? 0)
+					=== $sourceInboundMessageId
+				) {
+					$sourceIndex = $index;
+					break;
+				}
+			}
+
+			if ($sourceIndex === null) {
+				throw new \Exception(
+					"Source inbound message not found in conversation."
+				);
+			}
+
+			$sourceMessage = $messages[$sourceIndex];
 
 			if (
-				!is_array($latestMessage) ||
-				(string)(
-					$latestMessage["direction"]
-						?? ''
-				) !== "INBOUND"
+				(string)($sourceMessage["direction"] ?? '')
+					!== "INBOUND" ||
+				(string)($sourceMessage["status"] ?? '')
+					!== "RECEIVED"
 			) {
 				throw new \Exception(
-					"AI draft can only be generated after an inbound message."
+					"Source message must be an inbound message with RECEIVED status."
 				);
 			}
 
-			$sourceInboundMessageId = (int)(
-				$latestMessage["sales_message_id"] ?? 0
+			$messages = array_slice(
+				$messages,
+				0,
+				$sourceIndex + 1
 			);
-
-			if ($sourceInboundMessageId <= 0) {
-				throw new \RuntimeException(
-					"Invalid source inbound message ID."
-				);
-			}
 
 			$existingDraft = $this->repository
 				->findBySourceInboundMessageId(
@@ -1199,9 +1252,46 @@ class SalesMessageService
 				);
 
 			if ($existingDraft !== null) {
-				throw new \RuntimeException(
-					"An AI draft already exists for this inbound message."
-				);
+				// Idempotent: a draft for this exact source
+				// message already exists (for example, a retry
+				// after generation succeeded but a later
+				// operation failed). Return it instead of
+				// creating a duplicate.
+				$draftCreated = true;
+
+				return [
+					"sales_message_id" =>
+						(int)(
+							$existingDraft["sales_message_id"]
+								?? 0
+						),
+
+					"conversation_id" =>
+						$conversationId,
+
+					"sales_lead_id" =>
+						$salesLeadId,
+
+					"source_inbound_message_id" =>
+						$sourceInboundMessageId,
+
+					"status" =>
+						(string)(
+							$existingDraft["status"]
+								?? "PENDING_APPROVAL"
+						),
+
+					"ai_model" =>
+						$existingDraft["ai_model"]
+							?? null,
+
+					"created" =>
+						false,
+
+					"created_at" =>
+						$existingDraft["created_at"]
+							?? null
+				];
 			}
 
 			$contactName =
@@ -1428,12 +1518,18 @@ class SalesMessageService
 				"sales_lead_id" =>
 					$salesLeadId,
 
+				"source_inbound_message_id" =>
+					$sourceInboundMessageId,
+
 				"status" =>
 					"PENDING_APPROVAL",
 
 				"ai_model" =>
 					$generatedReply["model"]
 						?? null,
+
+				"created" =>
+					true,
 
 				"created_at" =>
 					$now
