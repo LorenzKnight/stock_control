@@ -485,4 +485,115 @@ class SalesMessageRepository
 
 		return $markedRead;
 	}
+
+
+	public function findBySourceInboundMessageId(
+		int $sourceInboundMessageId
+	): ?array {
+		if ($sourceInboundMessageId <= 0) {
+			throw new \InvalidArgumentException(
+				"Invalid source inbound message ID."
+			);
+		}
+
+		$result = \select_from(
+			"sales_messages",
+			[
+				"sales_message_id",
+				"conversation_id",
+				"direction",
+				"status",
+				"source_inbound_message_id"
+			],
+			[
+				"source_inbound_message_id" =>
+					$sourceInboundMessageId
+			],
+			[
+				"fetch_first" => true,
+				"return_type" => "array"
+			]
+		);
+
+		if (!is_array($result)) {
+			throw new \RuntimeException(
+				"Invalid AI draft lookup response."
+			);
+		}
+
+		if (empty($result["success"])) {
+			if (
+				($result["message"] ?? '') ===
+				"No records found"
+			) {
+				return null;
+			}
+
+			throw new \RuntimeException(
+				$result["message"] ??
+				"Could not retrieve AI draft."
+			);
+		}
+
+		return $result["data"] ?? null;
+	}
+
+
+	public function acquireAiDraftLock(
+		int $conversationId
+	): bool {
+		if ($conversationId <= 0) {
+			throw new \InvalidArgumentException(
+				"Invalid conversation ID."
+			);
+		}
+
+		global $sql;
+
+		if (!$sql) {
+			$sql = \get_pg_connection();
+		}
+
+		$result = pg_query_params(
+			$sql,
+			"SELECT pg_try_advisory_lock(6953, $1)",
+			[$conversationId]
+		);
+
+		if ($result === false) {
+			throw new \RuntimeException(
+				"Could not acquire AI draft lock."
+			);
+		}
+
+		return pg_fetch_result($result, 0, 0) === 't';
+	}
+
+
+	public function releaseAiDraftLock(
+		int $conversationId
+	): void {
+		global $sql;
+
+		if (!$sql) {
+			throw new \RuntimeException(
+				"PostgreSQL connection unavailable."
+			);
+		}
+
+		$result = pg_query_params(
+			$sql,
+			"SELECT pg_advisory_unlock(6953, $1)",
+			[$conversationId]
+		);
+
+		if (
+			$result === false ||
+			pg_fetch_result($result, 0, 0) !== 't'
+		) {
+			throw new \RuntimeException(
+				"Could not release AI draft lock."
+			);
+		}
+	}
 }

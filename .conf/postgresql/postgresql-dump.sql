@@ -719,6 +719,9 @@ CREATE TABLE IF NOT EXISTS sales_messages (
 	subject VARCHAR(500) NULL,
 	message TEXT NOT NULL,
 	provider_message_id VARCHAR(500) NULL,
+	source_inbound_message_id INTEGER NULL
+		REFERENCES sales_messages(sales_message_id)
+		ON DELETE SET NULL,
 	status VARCHAR(30) DEFAULT 'DRAFT', -- DRAFT | PENDING_APPROVAL | APPROVED | SENT | DELIVERED | RECEIVED | FAILED
 	ai_generated BOOLEAN DEFAULT FALSE,
 	ai_model VARCHAR(100) NULL,
@@ -736,6 +739,37 @@ CREATE TABLE IF NOT EXISTS sales_messages (
 		FOREIGN KEY (approved_by_user_id) REFERENCES users(user_id)
 		ON DELETE SET NULL
 );
+
+
+-- AI SALES: Automatic AI draft generation jobs
+CREATE TABLE IF NOT EXISTS sales_ai_draft_jobs (
+    source_inbound_message_id INTEGER PRIMARY KEY
+        REFERENCES sales_messages(sales_message_id)
+        ON DELETE CASCADE,
+
+    status VARCHAR(20) NOT NULL DEFAULT 'PENDING'
+        CHECK (
+            status IN ('PENDING', 'COMPLETED', 'FAILED')
+        ),
+
+    attempts INTEGER NOT NULL DEFAULT 0
+        CHECK (attempts >= 0),
+
+    next_attempt_at TIMESTAMP NOT NULL
+        DEFAULT CURRENT_TIMESTAMP,
+
+    last_error TEXT NULL,
+
+    created_at TIMESTAMP NOT NULL
+        DEFAULT CURRENT_TIMESTAMP,
+
+    updated_at TIMESTAMP NOT NULL
+        DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_sales_ai_draft_jobs_pending
+ON sales_ai_draft_jobs (next_attempt_at)
+WHERE status = 'PENDING';
 
 
 -- Complete activity history for every lead
@@ -764,6 +798,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS
     idx_sales_messages_provider_message_id_unique
 ON sales_messages (provider_message_id)
 WHERE provider_message_id IS NOT NULL;
+
+-- Prevent multiple AI drafts for the same inbound message.
+CREATE UNIQUE INDEX IF NOT EXISTS
+    idx_sales_messages_source_inbound_unique
+ON sales_messages (source_inbound_message_id)
+WHERE source_inbound_message_id IS NOT NULL;
 
 
 

@@ -244,7 +244,7 @@ class SalesMessageService
 					"Sales contact repository is required for email delivery."
 				);
 			}
-			
+
 
 			if ($channel !== "EMAIL") {
 				throw new \RuntimeException(
@@ -1025,385 +1025,421 @@ class SalesMessageService
 			);
 		}
 
+		if (!$this->repository->acquireAiDraftLock($conversationId)) {
+			throw new \RuntimeException(
+				"AI draft generation is already running for this conversation."
+			);
+		}
 
-		$conversation =
-			$this->conversationRepository
-				->findById(
-					$conversationId
+		try {
+
+			$conversation =
+				$this->conversationRepository
+					->findById(
+						$conversationId
+					);
+
+			if ($conversation === null) {
+				throw new \Exception(
+					"Sales conversation not found."
+				);
+			}
+
+
+			$salesLeadId =
+				(int)(
+					$conversation["sales_lead_id"]
+						?? 0
 				);
 
-		if ($conversation === null) {
-			throw new \Exception(
-				"Sales conversation not found."
-			);
-		}
+			if ($salesLeadId <= 0) {
+				throw new \Exception(
+					"Sales lead not found for conversation."
+				);
+			}
 
 
-		$salesLeadId =
-			(int)(
-				$conversation["sales_lead_id"]
-					?? 0
-			);
+			$lead =
+				$this->leadRepository
+					->findById(
+						$salesLeadId
+					);
 
-		if ($salesLeadId <= 0) {
-			throw new \Exception(
-				"Sales lead not found for conversation."
-			);
-		}
+			if ($lead === null) {
+				throw new \Exception(
+					"Sales lead not found."
+				);
+			}
 
 
-		$lead =
-			$this->leadRepository
-				->findById(
-					$salesLeadId
+			$salesCompanyId =
+				(int)(
+					$lead["sales_company_id"]
+						?? 0
 				);
 
-		if ($lead === null) {
-			throw new \Exception(
-				"Sales lead not found."
-			);
-		}
+			if ($salesCompanyId <= 0) {
+				throw new \Exception(
+					"Sales company not found for lead."
+				);
+			}
 
 
-		$salesCompanyId =
-			(int)(
-				$lead["sales_company_id"]
-					?? 0
-			);
+			$this->companyRepository ??=
+				new SalesCompanyRepository();
 
-		if ($salesCompanyId <= 0) {
-			throw new \Exception(
-				"Sales company not found for lead."
-			);
-		}
+			$company =
+				$this->companyRepository
+					->findById(
+						$salesCompanyId
+					);
+
+			if ($company === null) {
+				throw new \Exception(
+					"Sales company not found."
+				);
+			}
 
 
-		$this->companyRepository ??=
-			new SalesCompanyRepository();
-
-		$company =
-			$this->companyRepository
-				->findById(
-					$salesCompanyId
+			$salesContactId =
+				(int)(
+					$conversation["sales_contact_id"]
+						??
+					$lead["primary_contact_id"]
+						??
+					0
 				);
 
-		if ($company === null) {
-			throw new \Exception(
-				"Sales company not found."
-			);
-		}
-
-
-		$salesContactId =
-			(int)(
-				$conversation["sales_contact_id"]
-					??
-				$lead["primary_contact_id"]
-					??
-				0
-			);
-
-		if ($salesContactId <= 0) {
-			throw new \Exception(
-				"Sales contact not found for conversation."
-			);
-		}
-
-
-		$this->contactRepository ??=
-			new SalesContactRepository();
-
-		$contact =
-			$this->contactRepository
-				->findById(
-					$salesContactId
+			if ($salesContactId <= 0) {
+				throw new \Exception(
+					"Sales contact not found for conversation."
 				);
-
-		if ($contact === null) {
-			throw new \Exception(
-				"Sales contact not found."
-			);
-		}
+			}
 
 
-		if (
-			(int)($contact["sales_company_id"] ?? 0)
-			!== $salesCompanyId
-		) {
-			throw new \Exception(
-				"Sales contact does not belong to sales company."
-			);
-		}
+			$this->contactRepository ??=
+				new SalesContactRepository();
 
+			$contact =
+				$this->contactRepository
+					->findById(
+						$salesContactId
+					);
 
-		$messageResult =
-			$this->repository
-				->findByConversationId(
-					$conversationId
+			if ($contact === null) {
+				throw new \Exception(
+					"Sales contact not found."
 				);
-
-		if (
-			empty($messageResult["success"]) ||
-			empty($messageResult["data"])
-		) {
-			throw new \Exception(
-				"Sales conversation has no messages."
-			);
-		}
-
-
-		$messages =
-			array_values(
-				$messageResult["data"]
-			);
-
-		$latestMessage =
-			end(
-				$messages
-			);
-
-		if (
-			!is_array($latestMessage) ||
-			(string)(
-				$latestMessage["direction"]
-					?? ''
-			) !== "INBOUND"
-		) {
-			throw new \Exception(
-				"AI draft can only be generated after an inbound message."
-			);
-		}
-
-
-		$contactName =
-			trim(
-				(string)(
-					$contact["first_name"]
-						?? ''
-				) .
-				" " .
-				(string)(
-					$contact["last_name"]
-						?? ''
-				)
-			);
-
-
-		$messageContext = [];
-
-		foreach ($messages as $message) {
-			$direction =
-				(string)(
-					$message["direction"]
-						?? ''
-				);
-
-			$status =
-				(string)(
-					$message["status"]
-						?? ''
-				);
-
-
-			if (
-				$direction === "OUTBOUND" &&
-				!in_array(
-					$status,
-					[
-						"SENT",
-						"DELIVERED"
-					],
-					true
-				)
-			) {
-				continue;
 			}
 
 
 			if (
-				$direction === "INBOUND" &&
-				$status !== "RECEIVED"
+				(int)($contact["sales_company_id"] ?? 0)
+				!== $salesCompanyId
 			) {
-				continue;
+				throw new \Exception(
+					"Sales contact does not belong to sales company."
+				);
 			}
 
 
-			$messageContext[] = [
-				"direction" =>
-					$direction,
+			$messageResult =
+				$this->repository
+					->findByConversationId(
+						$conversationId
+					);
 
-				"sender_type" =>
+			if (
+				empty($messageResult["success"]) ||
+				empty($messageResult["data"])
+			) {
+				throw new \Exception(
+					"Sales conversation has no messages."
+				);
+			}
+
+
+			$messages =
+				array_values(
+					$messageResult["data"]
+				);
+
+			$latestMessage =
+				end(
+					$messages
+				);
+
+			if (
+				!is_array($latestMessage) ||
+				(string)(
+					$latestMessage["direction"]
+						?? ''
+				) !== "INBOUND"
+			) {
+				throw new \Exception(
+					"AI draft can only be generated after an inbound message."
+				);
+			}
+
+			$sourceInboundMessageId = (int)(
+				$latestMessage["sales_message_id"] ?? 0
+			);
+
+			if ($sourceInboundMessageId <= 0) {
+				throw new \RuntimeException(
+					"Invalid source inbound message ID."
+				);
+			}
+
+			$existingDraft = $this->repository
+				->findBySourceInboundMessageId(
+					$sourceInboundMessageId
+				);
+
+			if ($existingDraft !== null) {
+				throw new \RuntimeException(
+					"An AI draft already exists for this inbound message."
+				);
+			}
+
+			$contactName =
+				trim(
 					(string)(
-						$message["sender_type"]
+						$contact["first_name"]
 							?? ''
-					),
-
-				"subject" =>
-					$message["subject"]
-						?? null,
-
-				"message" =>
+					) .
+					" " .
 					(string)(
-						$message["message"]
+						$contact["last_name"]
 							?? ''
 					)
-			];
-		}
-
-
-		if (empty($messageContext)) {
-			throw new \Exception(
-				"Sales conversation has no usable message history."
-			);
-		}
-
-
-		$context = [
-			"product" => [
-				"name" =>
-					"AllStockControl",
-
-				"verified_facts" => [
-					"AllStockControl helps companies manage inventory and stock operations from one system."
-				]
-			],
-
-			"company" => [
-				"name" =>
-					(string)(
-						$company["company_name"]
-							?? ''
-					),
-
-				"industry" =>
-					$company["industry"]
-						?? null,
-
-				"country" =>
-					$company["country"]
-						?? null,
-
-				"city" =>
-					$company["city"]
-						?? null
-			],
-
-			"contact" => [
-				"name" =>
-					$contactName,
-
-				"job_title" =>
-					$contact["job_title"]
-						?? null
-			],
-
-			"lead" => [
-				"stage" =>
-					(string)(
-						$lead["stage"]
-							?? ''
-					),
-
-				"market" =>
-					$lead["market"]
-						?? null,
-
-				"country" =>
-					$lead["country"]
-						?? null
-			],
-
-			"conversation" => [
-				"channel" =>
-					(string)(
-						$conversation["channel"]
-							?? ''
-					),
-
-				"subject" =>
-					$conversation["subject"]
-						?? null
-			],
-
-			"messages" =>
-				$messageContext
-		];
-
-
-		$this->aiSalesAgentClient ??=
-			new AiSalesAgentClient();
-
-
-		$generatedReply =
-			$this->aiSalesAgentClient
-				->generateReply(
-					$context
 				);
 
 
-		$now =
-			date(
-				"Y-m-d H:i:s"
-			);
+			$messageContext = [];
+
+			foreach ($messages as $message) {
+				$direction =
+					(string)(
+						$message["direction"]
+							?? ''
+					);
+
+				$status =
+					(string)(
+						$message["status"]
+							?? ''
+					);
 
 
-		$salesMessageId =
-			$this->repository
-				->createAiDraft([
-					"conversation_id" =>
-						$conversationId,
+				if (
+					$direction === "OUTBOUND" &&
+					!in_array(
+						$status,
+						[
+							"SENT",
+							"DELIVERED"
+						],
+						true
+					)
+				) {
+					continue;
+				}
 
+
+				if (
+					$direction === "INBOUND" &&
+					$status !== "RECEIVED"
+				) {
+					continue;
+				}
+
+
+				$messageContext[] = [
 					"direction" =>
-						"OUTBOUND",
+						$direction,
 
 					"sender_type" =>
-						"AI",
+						(string)(
+							$message["sender_type"]
+								?? ''
+						),
 
 					"subject" =>
-						$generatedReply["subject"]
+						$message["subject"]
 							?? null,
 
 					"message" =>
-						$generatedReply["message"],
+						(string)(
+							$message["message"]
+								?? ''
+						)
+				];
+			}
 
-					"status" =>
-						"PENDING_APPROVAL",
 
-					"ai_generated" =>
-						true,
+			if (empty($messageContext)) {
+				throw new \Exception(
+					"Sales conversation has no usable message history."
+				);
+			}
 
-					"ai_model" =>
-						$generatedReply["model"]
+
+			$context = [
+				"product" => [
+					"name" =>
+						"AllStockControl",
+
+					"verified_facts" => [
+						"AllStockControl helps companies manage inventory and stock operations from one system."
+					]
+				],
+
+				"company" => [
+					"name" =>
+						(string)(
+							$company["company_name"]
+								?? ''
+						),
+
+					"industry" =>
+						$company["industry"]
 							?? null,
 
-					"approved" =>
-						false,
+					"country" =>
+						$company["country"]
+							?? null,
 
-					"updated_at" =>
-						$now
-				]);
+					"city" =>
+						$company["city"]
+							?? null
+				],
+
+				"contact" => [
+					"name" =>
+						$contactName,
+
+					"job_title" =>
+						$contact["job_title"]
+							?? null
+				],
+
+				"lead" => [
+					"stage" =>
+						(string)(
+							$lead["stage"]
+								?? ''
+						),
+
+					"market" =>
+						$lead["market"]
+							?? null,
+
+					"country" =>
+						$lead["country"]
+							?? null
+				],
+
+				"conversation" => [
+					"channel" =>
+						(string)(
+							$conversation["channel"]
+								?? ''
+						),
+
+					"subject" =>
+						$conversation["subject"]
+							?? null
+				],
+
+				"messages" =>
+					$messageContext
+			];
 
 
-		return [
-			"sales_message_id" =>
-				$salesMessageId,
+			$this->aiSalesAgentClient ??=
+				new AiSalesAgentClient();
 
-			"conversation_id" =>
-				$conversationId,
 
-			"sales_lead_id" =>
-				$salesLeadId,
+			$generatedReply =
+				$this->aiSalesAgentClient
+					->generateReply(
+						$context
+					);
 
-			"status" =>
-				"PENDING_APPROVAL",
 
-			"ai_model" =>
-				$generatedReply["model"]
-					?? null,
+			$now =
+				date(
+					"Y-m-d H:i:s"
+				);
 
-			"created_at" =>
-				$now
-		];
+
+			$salesMessageId =
+				$this->repository
+					->createAiDraft([
+						"conversation_id" =>
+							$conversationId,
+
+						"source_inbound_message_id" =>
+							$sourceInboundMessageId,
+
+						"direction" =>
+							"OUTBOUND",
+
+						"sender_type" =>
+							"AI",
+
+						"subject" =>
+							$generatedReply["subject"]
+								?? null,
+
+						"message" =>
+							$generatedReply["message"],
+
+						"status" =>
+							"PENDING_APPROVAL",
+
+						"ai_generated" =>
+							true,
+
+						"ai_model" =>
+							$generatedReply["model"]
+								?? null,
+
+						"approved" =>
+							false,
+
+						"updated_at" =>
+							$now
+					]);
+
+
+			return [
+				"sales_message_id" =>
+					$salesMessageId,
+
+				"conversation_id" =>
+					$conversationId,
+
+				"sales_lead_id" =>
+					$salesLeadId,
+
+				"status" =>
+					"PENDING_APPROVAL",
+
+				"ai_model" =>
+					$generatedReply["model"]
+						?? null,
+
+				"created_at" =>
+					$now
+			];
+
+		} finally {
+			$this->repository->releaseAiDraftLock(
+				$conversationId
+			);
+		}
 	}
 
 

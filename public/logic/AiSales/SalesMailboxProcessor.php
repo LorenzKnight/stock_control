@@ -78,14 +78,10 @@ class SalesMailboxProcessor
                             $inReplyTo
                         );
 
-                    if (
-                        $original === null ||
-                        $original["direction"] !== "OUTBOUND" ||
-                        $original["status"] !== "SENT"
-                    ) {
-                        $stats["skipped"]++;
-                        continue;
-                    }
+                    if ($original === null) {
+						$stats["skipped"]++;
+						continue;
+					}
 
                     $conversationId = (int)
                         $original["conversation_id"];
@@ -226,9 +222,26 @@ class SalesMailboxProcessor
                                 "Could not commit transaction."
                             );
                         }
+                        
+						$stats["processed"]++;
 
-                        $stats["processed"]++;
+						try {
+							$draft = $this->service->generateAiDraft(
+								$conversationId
+							);
 
+							error_log(
+								'[AI Sales] Automatic draft generated: ' .
+								($draft["sales_message_id"] ?? 'unknown')
+							);
+
+						} catch (\Throwable $e) {
+							error_log(
+								'[AI Sales] Automatic draft generation failed ' .
+								'for conversation ' . $conversationId . ': ' .
+								$e->getMessage()
+							);
+						}
 
 						try {
 							$this->notifyNewInboundMessage();
