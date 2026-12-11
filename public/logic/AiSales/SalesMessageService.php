@@ -1182,21 +1182,40 @@ class SalesMessageService
 						$messages
 					);
 
-				if (
-					!is_array($latestMessage) ||
-					(string)(
-						$latestMessage["direction"]
-							?? ''
-					) !== "INBOUND"
-				) {
+				if (!is_array($latestMessage)) {
 					throw new \Exception(
 						"AI draft can only be generated after an inbound message."
 					);
 				}
 
-				$sourceInboundMessageId = (int)(
-					$latestMessage["sales_message_id"] ?? 0
+				$latestDirection = (string)(
+					$latestMessage["direction"] ?? ''
 				);
+
+				if ($latestDirection === "INBOUND") {
+					$sourceInboundMessageId = (int)(
+						$latestMessage["sales_message_id"] ?? 0
+					);
+				} elseif (
+					$latestDirection === "OUTBOUND" &&
+					(int)(
+						$latestMessage["source_inbound_message_id"]
+							?? 0
+					) > 0
+				) {
+					// Legacy mode without explicit source: the
+					// latest message is already a draft (or sent
+					// reply) for an earlier inbound message.
+					// Resolve that origin so the existing draft
+					// is returned idempotently below instead of
+					// failing or duplicating.
+					$sourceInboundMessageId = (int)
+						$latestMessage["source_inbound_message_id"];
+				} else {
+					throw new \Exception(
+						"AI draft can only be generated after an inbound message."
+					);
+				}
 
 				if ($sourceInboundMessageId <= 0) {
 					throw new \RuntimeException(
@@ -1336,6 +1355,26 @@ class SalesMessageService
 					)
 				) {
 					continue;
+				}
+
+				if ($direction === "OUTBOUND") {
+					// A draft created before the source message
+					// but sent after it was not part of the
+					// conversation when the source arrived.
+					// Compare the effective send time, not the
+					// creation time.
+					$sentAt = $message["sent_at"] ?? null;
+					$sourceCreatedAt =
+						$sourceMessage["created_at"] ?? null;
+
+					if (
+						$sentAt !== null &&
+						$sourceCreatedAt !== null &&
+						strtotime((string)$sentAt) >
+							strtotime((string)$sourceCreatedAt)
+					) {
+						continue;
+					}
 				}
 
 
