@@ -926,7 +926,6 @@ document.addEventListener("DOMContentLoaded", async function () {
 							}
 						</ul>
 					</div>
-					<button class="access-btn" data-package-id="${esc(pkg.id)}">${esc(t.signup)}</button>
 				</div>`;
 			});
 
@@ -1084,20 +1083,6 @@ document.addEventListener("DOMContentLoaded", async function () {
 		} else {
 			showLogin();
 		}
-	});
-
-	// Botón de cada tarjeta de plan: abre el formulario de registro.
-	document.addEventListener("click", (e) => {
-		const btn = e.target.closest(".access-btn");
-		if (!btn) return;
-
-		e.preventDefault();
-		if (typeof scrollToTopIfNeeded === "function") scrollToTopIfNeeded();
-
-		const isMobile = window.matchMedia(`(max-width: ${DESKTOP_MIN_WIDTH - 1}px)`).matches;
-		if (isMobile) window.closeMenu?.();
-
-		showSignup(isMobile);
 	});
 
 	// 📌 Manejo del datos de usuario
