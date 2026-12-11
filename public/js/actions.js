@@ -767,14 +767,15 @@ document.addEventListener("DOMContentLoaded", async function () {
 		});
 	})();
 
-	document.addEventListener('change', function (e) {
-		if (!e.target.matches('input[name="group-pack"]')) return;
+	// Cache de paquetes por grupo de empleados: cambiar de grupo es
+	// instantáneo, sin "Loading..." tras la primera carga.
+	const packagesHtmlCache = new Map();
+	let currentPackagesThreshold = null;
 
-		const threshold = parseInt(e.target.value, 10) || 0;
-		const container = document.querySelector('.pricing-container');
-		if (!container) return;
-
-		container.innerHTML = '<p style="text-align:center;padding:12px">Loading...</p>';
+	const fetchPackagesHtml = (threshold) => {
+		if (packagesHtmlCache.has(threshold)) {
+			return Promise.resolve(packagesHtmlCache.get(threshold));
+		}
 
 		const params = new URLSearchParams();
 		if (threshold) params.append('min_members', String(threshold));
@@ -790,7 +791,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 
 		const url = `/api/get_packs_front.php?${params.toString()}`;
 
-		fetch(url, {
+		return fetch(url, {
 			method: 'GET',
 			headers: { 'Accept': 'application/json' },
 			credentials: 'omit' // no enviar cookies/sesión
@@ -815,10 +816,9 @@ document.addEventListener("DOMContentLoaded", async function () {
 		})
 		.then(async data => {
 			if (!data.success || !Array.isArray(data.packages)) {
-				container.innerHTML = `<p style="text-align:center;padding:12px;color:#c00">
+				return `<p style="text-align:center;padding:12px;color:#c00">
 					${data.message ? `Error: ${data.message}` : 'Error loading packages.'}
 				</p>`;
-				return;
 			}
 
 			const esc = (s) => String(s ?? '')
@@ -852,8 +852,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 			if (threshold) list = list.filter(pkg => pkg.members == null || pkg.members >= threshold);
 
 			if (!list.length) {
-				container.innerHTML = '<p style="text-align:center;padding:12px">No packages match this selection.</p>';
-				return;
+				return '<p style="text-align:center;padding:12px">No packages match this selection.</p>';
 			}
 
 			const t = window.i18n || {};
@@ -914,22 +913,61 @@ document.addEventListener("DOMContentLoaded", async function () {
 							}
 						</ul>
 					</div>
-					<!-- <button class="access-btn" data-package-id="${esc(pkg.id)}">Select</button> -->
+					<button class="access-btn" data-package-id="${esc(pkg.id)}">${esc(t.signup)}</button>
 				</div>`;
 			});
 
-			container.innerHTML = htmlItems.join('');
-		})
-		.catch(err => {
-			console.error('Error loading packages:', err);
-			container.innerHTML = '<p style="text-align:center;padding:12px;color:#c00">Network or JSON error.</p>';
+			const html = htmlItems.join('');
+			packagesHtmlCache.set(threshold, html);
+			return html;
 		});
+	};
+
+	const renderPackages = (threshold) => {
+		const container = document.querySelector('.pricing-container');
+		if (!container) return;
+
+		currentPackagesThreshold = threshold;
+
+		if (packagesHtmlCache.has(threshold)) {
+			container.innerHTML = packagesHtmlCache.get(threshold);
+			return;
+		}
+
+		container.innerHTML = '<p style="text-align:center;padding:12px">Loading...</p>';
+
+		fetchPackagesHtml(threshold)
+			.then(html => {
+				if (currentPackagesThreshold === threshold) {
+					container.innerHTML = html;
+				}
+			})
+			.catch(err => {
+				console.error('Error loading packages:', err);
+				if (currentPackagesThreshold === threshold) {
+					container.innerHTML = '<p style="text-align:center;padding:12px;color:#c00">Network or JSON error.</p>';
+				}
+			});
+	};
+
+	document.addEventListener('change', function (e) {
+		if (!e.target.matches('input[name="group-pack"]')) return;
+		renderPackages(parseInt(e.target.value, 10) || 0);
 	});
 	
 	let r = document.querySelector('input[name="group-pack"]:checked') || document.querySelector('input[name="group-pack"]');
 	if (r) {
 		r.checked = true;
 		r.dispatchEvent(new Event('change', { bubbles: true }));
+
+		// Precarga el otro grupo para que el primer cambio sea instantáneo.
+		const initialThreshold = parseInt(r.value, 10) || 0;
+		document.querySelectorAll('input[name="group-pack"]').forEach(input => {
+			const threshold = parseInt(input.value, 10) || 0;
+			if (threshold !== initialThreshold) {
+				fetchPackagesHtml(threshold).catch(() => {});
+			}
+		});
 	}
 
 
@@ -1022,6 +1060,20 @@ document.addEventListener("DOMContentLoaded", async function () {
 		} else {
 			showLogin();
 		}
+	});
+
+	// Botón de cada tarjeta de plan: abre el formulario de registro.
+	document.addEventListener("click", (e) => {
+		const btn = e.target.closest(".access-btn");
+		if (!btn) return;
+
+		e.preventDefault();
+		if (typeof scrollToTopIfNeeded === "function") scrollToTopIfNeeded();
+
+		const isMobile = window.matchMedia(`(max-width: ${DESKTOP_MIN_WIDTH - 1}px)`).matches;
+		if (isMobile) window.closeMenu?.();
+
+		showSignup(isMobile);
 	});
 
 	// 📌 Manejo del datos de usuario

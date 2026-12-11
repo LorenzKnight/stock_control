@@ -17,8 +17,8 @@
 			<label for="group-pack-1">0 - 10</label>
 		</div>
 		<div class="packs-selection">
-			<input type="radio" id="group-pack-2" name="group-pack" value="15">
-			<label for="group-pack-2">20+</label>
+			<input type="radio" id="group-pack-2" name="group-pack" value="11">
+			<label for="group-pack-2">11+</label>
 		</div>
 		<!-- <div class="packs-selection">
 			<input type="radio" id="group-pack-3" name="group-pack" value="35">
