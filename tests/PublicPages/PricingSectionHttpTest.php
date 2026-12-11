@@ -2,6 +2,8 @@
 
 use PHPUnit\Framework\Attributes\DataProvider;
 
+require_once __DIR__ . '/HttpTestCase.php';
+
 /**
  * HTTP integration tests for the pricing section on the home page.
  *

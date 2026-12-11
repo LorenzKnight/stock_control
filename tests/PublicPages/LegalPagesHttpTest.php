@@ -2,6 +2,8 @@
 
 use PHPUnit\Framework\Attributes\DataProvider;
 
+require_once __DIR__ . '/HttpTestCase.php';
+
 /**
  * HTTP integration tests for the public legal pages.
  *
