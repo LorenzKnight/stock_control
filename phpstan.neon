@@ -15,6 +15,7 @@ parameters:
         - public/logic/AiSales
 
     scanFiles:
+        - public/connections/conexion.php
         - public/inc/functions.php
         - public/logic/global_arrays.php
         - public/logic/mini_language_switcher.php

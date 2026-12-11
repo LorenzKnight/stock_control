@@ -3422,6 +3422,346 @@ final class SalesMessageServiceTest extends TestCase
 	}
 
 
+	public function testGenerateAiDraftReleaseFailureAfterSuccessSurfacesErrorAndKeepsDraft(): void
+	{
+		$messageRepository =
+			$this->createMock(
+				SalesMessageRepository::class
+			);
+
+		$conversationRepository =
+			$this->createMock(
+				SalesConversationRepository::class
+			);
+
+		$leadRepository =
+			$this->createMock(
+				SalesLeadRepository::class
+			);
+
+		$companyRepository =
+			$this->createMock(
+				SalesCompanyRepository::class
+			);
+
+		$contactRepository =
+			$this->createMock(
+				SalesContactRepository::class
+			);
+
+		$aiSalesAgentClient =
+			$this->createMock(
+				AiSalesAgentClient::class
+			);
+
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20)
+			->willThrowException(
+				new RuntimeException(
+					"Could not release AI draft lock."
+				)
+			);
+
+		$conversationRepository
+			->expects($this->once())
+			->method('findById')
+			->with(20)
+			->willReturn(
+				$this->validConversation()
+			);
+
+		$leadRepository
+			->expects($this->once())
+			->method('findById')
+			->with(30)
+			->willReturn(
+				$this->validLead([
+					"stage" => "REPLIED"
+				])
+			);
+
+		$companyRepository
+			->expects($this->once())
+			->method('findById')
+			->with(50)
+			->willReturn(
+				$this->validCompany()
+			);
+
+		$contactRepository
+			->expects($this->once())
+			->method('findById')
+			->with(40)
+			->willReturn(
+				$this->validContact()
+			);
+
+
+		$messageRepository
+			->expects($this->once())
+			->method('findByConversationId')
+			->with(20)
+			->willReturn([
+				"success" => true,
+				"data" => [
+					[
+						"sales_message_id" => 1,
+						"conversation_id" => 20,
+						"direction" => "OUTBOUND",
+						"sender_type" => "AI",
+						"subject" =>
+							"Inventory management solution for Demo Logistics AB",
+						"message" =>
+							"Hi Anna, AllStockControl helps companies manage inventory and stock operations from one system.",
+						"status" => "SENT"
+					],
+					[
+						"sales_message_id" => 2,
+						"conversation_id" => 20,
+						"direction" => "OUTBOUND",
+						"sender_type" => "AI",
+						"subject" => null,
+						"message" =>
+							"This unsent draft must not reach the AI.",
+						"status" => "PENDING_APPROVAL"
+					],
+					[
+						"sales_message_id" => 3,
+						"conversation_id" => 20,
+						"direction" => "INBOUND",
+						"sender_type" => "CONTACT",
+						"subject" =>
+							"Re: Inventory management solution for Demo Logistics AB",
+						"message" =>
+							"Could you send information about pricing and available plans?",
+						"status" => "RECEIVED"
+					]
+				]
+			]);
+
+
+		$aiSalesAgentClient
+			->expects($this->once())
+			->method('generateReply')
+			->with(
+				$this->callback(
+					function (array $context): bool {
+
+						$this->assertSame(
+							"AllStockControl",
+							$context["product"]["name"]
+						);
+
+						$this->assertSame(
+							[
+								"AllStockControl helps companies manage inventory and stock operations from one system."
+							],
+							$context["product"]["verified_facts"]
+						);
+
+
+						$this->assertSame(
+							"Demo Logistics AB",
+							$context["company"]["name"]
+						);
+
+						$this->assertSame(
+							"Logistics",
+							$context["company"]["industry"]
+						);
+
+						$this->assertSame(
+							"Sweden",
+							$context["company"]["country"]
+						);
+
+						$this->assertSame(
+							"Göteborg",
+							$context["company"]["city"]
+						);
+
+
+						$this->assertSame(
+							"Anna Svensson",
+							$context["contact"]["name"]
+						);
+
+						$this->assertSame(
+							"Operations Manager",
+							$context["contact"]["job_title"]
+						);
+
+
+						$this->assertSame(
+							"REPLIED",
+							$context["lead"]["stage"]
+						);
+
+						$this->assertSame(
+							"SWEDEN",
+							$context["lead"]["market"]
+						);
+
+
+						$this->assertSame(
+							"EMAIL",
+							$context["conversation"]["channel"]
+						);
+
+						$this->assertSame(
+							"Inventory management solution for Demo Logistics AB",
+							$context["conversation"]["subject"]
+						);
+
+
+						$this->assertCount(
+							2,
+							$context["messages"]
+						);
+
+						$this->assertSame(
+							"OUTBOUND",
+							$context["messages"][0]["direction"]
+						);
+
+						$this->assertSame(
+							"INBOUND",
+							$context["messages"][1]["direction"]
+						);
+
+						$this->assertStringNotContainsString(
+							"unsent draft",
+							strtolower(
+								json_encode(
+									$context["messages"]
+								)
+							)
+						);
+
+
+						return true;
+					}
+				)
+			)
+			->willReturn([
+				"subject" =>
+					"Re: Inventory management solution for Demo Logistics AB",
+
+				"message" =>
+					"Hi Anna, I don't currently have verified pricing information in the provided context.",
+
+				"model" =>
+					"test-model"
+			]);
+
+
+		$createdAt = null;
+
+		$messageRepository
+			->expects($this->once())
+			->method('createAiDraft')
+			->with(
+				$this->callback(
+					function (array $data) use (&$createdAt): bool {
+
+						$this->assertSame(
+							20,
+							$data["conversation_id"]
+						);
+
+						$this->assertSame(
+							"OUTBOUND",
+							$data["direction"]
+						);
+
+						$this->assertSame(
+							"AI",
+							$data["sender_type"]
+						);
+
+						$this->assertSame(
+							"Re: Inventory management solution for Demo Logistics AB",
+							$data["subject"]
+						);
+
+						$this->assertSame(
+							"Hi Anna, I don't currently have verified pricing information in the provided context.",
+							$data["message"]
+						);
+
+						$this->assertSame(
+							"PENDING_APPROVAL",
+							$data["status"]
+						);
+
+						$this->assertTrue(
+							$data["ai_generated"]
+						);
+
+						$this->assertSame(
+							"test-model",
+							$data["ai_model"]
+						);
+
+						$this->assertFalse(
+							$data["approved"]
+						);
+
+
+						$createdAt =
+							$data["updated_at"];
+
+						$this->assertMatchesRegularExpression(
+							'/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/',
+							$createdAt
+						);
+
+
+						return true;
+					}
+				)
+			)
+			->willReturn(
+				77
+			);
+
+
+		$service =
+			new SalesMessageService(
+				$messageRepository,
+				$conversationRepository,
+				$leadRepository,
+				$companyRepository,
+				$contactRepository,
+				$aiSalesAgentClient
+			);
+
+
+		// The draft is persisted (createAiDraft expectation above)
+		// before the lock release fails; the release error is
+		// surfaced to the caller instead of a success result.
+		$this->expectException(
+			RuntimeException::class
+		);
+
+		$this->expectExceptionMessage(
+			"Could not release AI draft lock."
+		);
+
+
+		$service->generateAiDraft(
+			20
+		);
+	}
+
+
 	public function testGenerateAiDraftRejectsWhenLockIsOccupied(): void
 	{
 		$messageRepository =
