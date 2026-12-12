@@ -1,15 +1,41 @@
 #!/bin/bash
-set -e
+# Quality gate local de AllStockControl.
+# Requisitos: PHP 8.3+, Composer (vendor/ instalado), PostgreSQL de
+# pruebas dedicado. Configuración PostgreSQL por entorno:
+#   AI_SALES_PG_HOST (def. 127.0.0.1), AI_SALES_PG_PORT (def. 55432),
+#   AI_SALES_PG_DB (debe ser allstockcontrol_test),
+#   AI_SALES_PG_USER, AI_SALES_PG_PASSWORD.
+# Falla de manera segura: cualquier validación fallida => exit != 0.
+set -euo pipefail
 cd "$(dirname "$0")/.."
+
 echo "== PHP syntax =="
-find public/logic/AiSales tests bin -name '*.php' -print0 | xargs -0 -n1 php -l >/dev/null && echo OK
+# Mismo alcance que el workflow oficial de CI.
+find public/logic tests bin public/api -name '*.php' -print0 \
+  | xargs -0 -n1 php -l >/dev/null
+echo OK
+
 echo "== PHPUnit =="
-vendor/bin/phpunit 2>&1 | tail -3
+vendor/bin/phpunit
+
 echo "== PostgreSQL integration =="
-AI_SALES_PG_TESTS=1 AI_SALES_PG_HOST=127.0.0.1 AI_SALES_PG_PORT=55432 \
-AI_SALES_PG_DB=allstockcontrol_test AI_SALES_PG_USER=postgres AI_SALES_PG_PASSWORD=test \
-php -d date.timezone=UTC vendor/bin/phpunit --configuration phpunit.integration.xml 2>&1 | tail -3
+AI_SALES_PG_TESTS=1 \
+AI_SALES_PG_HOST="${AI_SALES_PG_HOST:-127.0.0.1}" \
+AI_SALES_PG_PORT="${AI_SALES_PG_PORT:-55432}" \
+AI_SALES_PG_DB="${AI_SALES_PG_DB:-allstockcontrol_test}" \
+AI_SALES_PG_USER="${AI_SALES_PG_USER:-postgres}" \
+AI_SALES_PG_PASSWORD="${AI_SALES_PG_PASSWORD:-test}" \
+php -d date.timezone=UTC vendor/bin/phpunit \
+  --configuration phpunit.integration.xml
+
 echo "== PHPStan =="
-vendor/bin/phpstan analyse --no-progress 2>&1 | tail -3
+vendor/bin/phpstan analyse --no-progress
+
 echo "== diff check =="
-git diff --check 2>/dev/null || echo "sin repo git local (descarga tarball)"
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git diff --check
+  git diff --cached --check
+else
+  echo "Sin repositorio Git: diff check omitido explícitamente."
+fi
+echo "Quality gate OK"
