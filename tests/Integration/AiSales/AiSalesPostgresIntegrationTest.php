@@ -1737,6 +1737,10 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 
 	public function testUncertainSendIsParkedAndResolvedManually(): void
 	{
+		pg_query(
+			self::$connection,
+			"INSERT INTO users (name) VALUES ('Admin')"
+		);
 		$conversationId = $this->insertConversation();
 		$draftId = $this->insertApprovedDraft(
 			$conversationId
@@ -1776,7 +1780,9 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$service->resolveUncertainSend(
 				$draftId,
 				true,
-				'<found@allstockcontrol.com>'
+				'<found@allstockcontrol.com>',
+				1,
+				'Verified in provider Sent folder.'
 			)
 		);
 
