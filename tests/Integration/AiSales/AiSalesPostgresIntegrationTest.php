@@ -1618,7 +1618,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			]
 		);
 		$this->insertInbound(
-			$conversationId,
+			$this->insertConversation(),
 			'Newer question.'
 		);
 		$draftId = $this->insertApprovedDraft(
@@ -2887,5 +2887,39 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			[$draftId]
 		), 0, 0);
 		$this->assertSame('Concurrent edit', $message);
+	}
+	public function testStaleDraftCannotApproveOrSend(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'source_inbound_message_id = $2, ' .
+			'status = \'PENDING_APPROVAL\', ' .
+			'approved = FALSE WHERE ' .
+			'sales_message_id = $1',
+			[$draftId, $sourceId]
+		);
+		$this->insertInbound(
+			$conversationId, 'Newer inbound'
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$threw = false;
+		try {
+			$repository->approve(
+				$draftId, 1, $this->versionOf($draftId)
+			);
+		} catch (\RuntimeException $e) {
+			$threw = true;
+		}
+		$this->assertTrue($threw);
+		$this->assertFalse($repository->claimForSend(
+			$draftId, 'tok', $this->versionOf($draftId)
+		));
 	}
 }

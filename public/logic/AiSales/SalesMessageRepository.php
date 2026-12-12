@@ -187,6 +187,15 @@ class SalesMessageRepository
 			   AND status = 'PENDING_APPROVAL'
 			   AND direction = 'OUTBOUND'
 			   AND updated_at = $3::timestamp
+			   AND NOT EXISTS (
+			   SELECT 1 FROM sales_messages newer
+			   WHERE newer.conversation_id =
+			       sales_messages.conversation_id
+			     AND newer.direction = 'INBOUND'
+			     AND newer.status = 'RECEIVED'
+			     AND newer.sales_message_id >
+			         sales_messages.source_inbound_message_id
+			 )
 			 RETURNING sales_message_id",
 			[
 				$salesMessageId,
@@ -696,6 +705,7 @@ class SalesMessageRepository
                    AND approved = TRUE
                    AND direction = 'OUTBOUND'
                    AND updated_at = $6::timestamp
+                   AND NOT EXISTS (SELECT 1 FROM sales_messages newer WHERE newer.conversation_id = sales_messages.conversation_id AND newer.direction = 'INBOUND' AND newer.status = 'RECEIVED' AND newer.sales_message_id > sales_messages.source_inbound_message_id)
                  FOR UPDATE SKIP LOCKED
              )
              RETURNING sales_message_id",
