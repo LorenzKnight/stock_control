@@ -1,4 +1,17 @@
 window.loadAiSales = async function () {
+	if (!window.__aiSalesRefreshBound) {
+		window.__aiSalesRefreshBound = true;
+		document.addEventListener(
+			'ai-sales-refresh-conversation', () => {
+				if (window.__aiSalesContext) {
+					loadSalesMessages(
+						window.__aiSalesContext.conversationId,
+						window.__aiSalesContext.salesCompanyId,
+						window.__aiSalesContext.salesContactId
+					);
+				}
+			});
+	}
 	const companyContainer = document.getElementById('ai-sales-company-list');
 	const searchCompanyField = document.getElementById('searchSalesCompanyField');
 
@@ -2858,6 +2871,9 @@ window.loadAiSales = async function () {
 		salesCompanyId,
 		salesContactId = null
 	) {
+		window.__aiSalesContext = {
+			conversationId, salesCompanyId, salesContactId
+		};
 		if (aiSalesEditingMessageId) {
 			return; // protect draft being edited
 		}
@@ -3146,7 +3162,7 @@ window.loadAiSales = async function () {
 											<button
 												type="button"
 												class="button-style-agree send-sales-message-btn"
-												data-message-id="${message.sales_message_id}"
+												data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}"
 											>
 												Send
 											</button>
@@ -4335,11 +4351,8 @@ document.addEventListener('click', async (e) => {
 		if (data.success) {
 			aiSalesEditingMessageId = null;
 			editor.remove();
-			if (typeof loadSalesMessages === 'function'
-				&& window.currentConversationId) {
-				loadSalesMessages(
-					window.currentConversationId);
-			}
+			document.dispatchEvent(new CustomEvent(
+				'ai-sales-refresh-conversation'));
 		} else {
 			alert('Edit conflict: the draft changed ' +
 				'since you opened it. Reload the ' +
