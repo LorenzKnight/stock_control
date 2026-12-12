@@ -4279,7 +4279,9 @@ async function aiSalesManageDraft(fields) {
 	Object.entries(fields).forEach(([k, v]) =>
 		body.append(k, v));
 	const r = await fetch('api/manage_sales_draft.php', {
-		method: 'POST', body
+		method: 'POST',
+		headers: { 'Accept': 'application/json' },
+		body
 	});
 	const data = await r.json();
 	if (!data.success) {

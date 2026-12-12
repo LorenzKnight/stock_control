@@ -2608,4 +2608,47 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		));
 		$repository->releaseSendLock($draftId);
 	}
+	public function testApproveRejectsStaleVersion(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'status = \'PENDING_APPROVAL\', ' .
+			'approved = FALSE WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$adminId = (int)pg_fetch_result(pg_query(
+			self::$connection,
+			"INSERT INTO users (name) VALUES ('Admin') " .
+			'RETURNING user_id'
+		), 0, 0);
+		$oldVersion = $this->versionOf($draftId);
+		$this->assertTrue($repository->editDraft(
+			$draftId, 'Edited', $oldVersion
+		));
+		$threw = false;
+		try {
+			$repository->approve($draftId, $adminId, $oldVersion);
+		} catch (\RuntimeException $e) {
+			$threw = true;
+		}
+		$this->assertTrue($threw);
+		$status = pg_fetch_result(pg_query_params(
+			self::$connection,
+			'SELECT status FROM sales_messages WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		), 0, 0);
+		$this->assertSame('PENDING_APPROVAL', $status);
+		$repository->approve(
+			$draftId, $adminId, $this->versionOf($draftId)
+		);
+	}
 }

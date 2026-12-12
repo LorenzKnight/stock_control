@@ -186,8 +186,13 @@ class SalesMessageRepository
 			 WHERE sales_message_id = $1
 			   AND status = 'PENDING_APPROVAL'
 			   AND direction = 'OUTBOUND'
+			   AND updated_at = $3::timestamp
 			 RETURNING sales_message_id",
-			[$salesMessageId, $approvedByUserId]
+			[
+				$salesMessageId,
+				$approvedByUserId,
+				$expectedUpdatedAt
+			]
 		);
 
 		if (
