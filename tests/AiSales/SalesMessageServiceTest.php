@@ -1861,13 +1861,11 @@ final class SalesMessageServiceTest extends TestCase
 
 		$conversationRepository
 			->expects($this->once())
-			->method('markWaitingReplyIfNotNewer')
-			->willReturn(true);
+			->method('markWaitingReply')
 
 		$leadRepository
 			->expects($this->once())
-			->method('updateAfterContactIfNotAdvanced')
-			->willReturn(true);
+			->method('updateAfterContact')
 
 		$service =
 			new SalesMessageService(
