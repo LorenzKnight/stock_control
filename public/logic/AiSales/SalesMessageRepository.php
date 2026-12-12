@@ -17,6 +17,7 @@ class SalesMessageRepository
 				"subject",
 				"message",
 				"provider_message_id",
+				"source_inbound_message_id",
 				"status",
 				"ai_generated",
 				"ai_model",
@@ -32,7 +33,10 @@ class SalesMessageRepository
 				"conversation_id" => $conversationId
 			],
 			[
-				"order_by" => "created_at",
+				// Deterministic order even when messages share
+				// the same created_at timestamp. The helper
+				// appends the direction to the raw clause.
+				"order_by" => "created_at ASC, sales_message_id",
 				"order_direction" => "ASC",
 				"return_type" => "array"
 			]
@@ -503,7 +507,9 @@ class SalesMessageRepository
 				"conversation_id",
 				"direction",
 				"status",
-				"source_inbound_message_id"
+				"source_inbound_message_id",
+				"ai_model",
+				"created_at"
 			],
 			[
 				"source_inbound_message_id" =>
