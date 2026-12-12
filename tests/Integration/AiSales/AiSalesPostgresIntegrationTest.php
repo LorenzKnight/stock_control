@@ -84,9 +84,15 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$password = getenv('AI_SALES_PG_PASSWORD')
 			?: 'postgres';
 
+		// PGSQL_CONNECT_FORCE_NEW is essential: without it
+		// pg_connect() returns the existing connection for
+		// identical parameters, so "independent" connections
+		// would share one session and advisory locks would
+		// be re-entrant instead of contended.
 		$connection = pg_connect(
 			"host={$host} port={$port} dbname={$dbname} " .
-			"user={$user} password={$password}"
+			"user={$user} password={$password}",
+			PGSQL_CONNECT_FORCE_NEW
 		);
 
 		self::assertNotFalse(
