@@ -657,14 +657,14 @@ class SalesMessageRepository
              SET status = 'SENDING',
                  send_claimed_at = CURRENT_TIMESTAMP,
                  send_claim_token = $2,
-                 provider_message_id = $3,
+                 provider_message_id = $3::varchar,
                  in_reply_to_provider_message_id = $4,
                  email_references = $5,
                  send_attempt_history =
                      COALESCE(
                          send_attempt_history || ' ',
                          ''
-                     ) || COALESCE($3, ''),
+                     ) || COALESCE($3::text, ''),
                  send_error = NULL,
                  updated_at = CURRENT_TIMESTAMP
              WHERE sales_message_id = (
@@ -704,6 +704,16 @@ class SalesMessageRepository
     public function releaseSendLock(
         int $salesMessageId
     ): void {
+        // After a SQL error the transaction is aborted
+        // and every command is ignored; roll back first
+        // so the unlock actually executes.
+        if (
+            pg_transaction_status($this->connection())
+                === PGSQL_TRANSACTION_INERROR
+        ) {
+            pg_query($this->connection(), "ROLLBACK");
+        }
+
         pg_query_params(
             $this->connection(),
             "SELECT pg_advisory_unlock(6954, $1)",
@@ -736,7 +746,7 @@ class SalesMessageRepository
             $this->connection(),
             "UPDATE sales_messages
              SET status = 'SENT',
-                 provider_message_id = $3,
+                 provider_message_id = $3::varchar,
                  in_reply_to_provider_message_id = $4,
                  email_references = $5,
                  sent_at = $6,
