@@ -483,10 +483,10 @@ class SalesMessageService
 				!$this->repository->claimForSend(
 					$salesMessageId,
 					$claimToken,
+					$expectedUpdatedAt,
 					$providerMessageId,
 					$inReplyTo,
-					$references,
-					$expectedUpdatedAt
+					$references
 				)
 			) {
 				throw new \RuntimeException(

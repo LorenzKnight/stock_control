@@ -637,10 +637,10 @@ class SalesMessageRepository
     public function claimForSend(
         int $salesMessageId,
         string $claimToken,
+        string $expectedUpdatedAt,
         ?string $providerMessageId = null,
         ?string $inReplyTo = null,
-        ?string $references = null,
-        string $expectedUpdatedAt
+        ?string $references = null
     ): bool {
         // Session advisory lock held for the whole send
         // attempt (namespace 6954, independent from AI

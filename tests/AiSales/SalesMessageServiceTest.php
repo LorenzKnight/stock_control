@@ -1312,6 +1312,7 @@ final class SalesMessageServiceTest extends TestCase
 				function (
 					$id,
 					$token,
+					$version,
 					$messageId,
 					$inReplyTo,
 					$references
