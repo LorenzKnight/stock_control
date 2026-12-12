@@ -1728,76 +1728,14 @@ class SalesMessageService
 			}
 
 
-			$context = [
-				"product" => [
-					"name" =>
-						"AllStockControl",
-
-					"verified_facts" => [
-						"AllStockControl helps companies manage inventory and stock operations from one system."
-					]
-				],
-
-				"company" => [
-					"name" =>
-						(string)(
-							$company["company_name"]
-								?? ''
-						),
-
-					"industry" =>
-						$company["industry"]
-							?? null,
-
-					"country" =>
-						$company["country"]
-							?? null,
-
-					"city" =>
-						$company["city"]
-							?? null
-				],
-
-				"contact" => [
-					"name" =>
-						$contactName,
-
-					"job_title" =>
-						$contact["job_title"]
-							?? null
-				],
-
-				"lead" => [
-					"stage" =>
-						(string)(
-							$lead["stage"]
-								?? ''
-						),
-
-					"market" =>
-						$lead["market"]
-							?? null,
-
-					"country" =>
-						$lead["country"]
-							?? null
-				],
-
-				"conversation" => [
-					"channel" =>
-						(string)(
-							$conversation["channel"]
-								?? ''
-						),
-
-					"subject" =>
-						$conversation["subject"]
-							?? null
-				],
-
-				"messages" =>
-					$messageContext
-			];
+			$context = $this->buildDraftContext(
+				$company,
+				$contactName,
+				$contact,
+				$lead,
+				$conversation,
+				$messageContext
+			);
 
 
 			$this->aiSalesAgentClient ??=
@@ -2252,16 +2190,35 @@ class SalesMessageService
 			));
 			$this->aiSalesAgentClient ??=
 				new AiSalesAgentClient();
+			$conversation = $this->conversationRepository
+				->findById($conversationId) ?? [];
+			$lead = $this->leadRepository->findById(
+				(int)($conversation["sales_lead_id"] ?? 0)
+			) ?? [];
+			$this->companyRepository ??=
+				new SalesCompanyRepository();
+			$company = $this->companyRepository->findById(
+				(int)($lead["sales_company_id"] ?? 0)
+			) ?? [];
+			$this->contactRepository ??=
+				new SalesContactRepository();
+			$contact = $this->contactRepository->findById(
+				(int)($conversation["sales_contact_id"]
+					?? $lead["primary_contact_id"] ?? 0)
+			) ?? [];
+			$contactName = trim(
+				($contact["first_name"] ?? '') . ' ' .
+				($contact["last_name"] ?? '')
+			);
 			$generated = $this->aiSalesAgentClient
-				->generateReply([
-					"conversation" => [
-						"conversation_id" =>
-							$conversationId,
-						"source_inbound_message_id" =>
-							$sourceId
-					],
-					"messages" => $messages
-				]);
+				->generateReply($this->buildDraftContext(
+					$company,
+					$contactName,
+					$contact,
+					$lead,
+					$conversation,
+					$messages
+				));
 			return $this->repository->editDraft(
 				$salesMessageId,
 				(string)$generated["message"],
@@ -2272,5 +2229,85 @@ class SalesMessageService
 				$conversationId
 			);
 		}
+	}
+
+	private function buildDraftContext(
+		array $company,
+		string $contactName,
+		array $contact,
+		array $lead,
+		array $conversation,
+		array $messageContext
+	): array {
+	return [
+		"product" => [
+			"name" =>
+				"AllStockControl",
+
+			"verified_facts" => [
+				"AllStockControl helps companies manage inventory and stock operations from one system."
+			]
+		],
+
+		"company" => [
+			"name" =>
+				(string)(
+					$company["company_name"]
+						?? ''
+				),
+
+			"industry" =>
+				$company["industry"]
+					?? null,
+
+			"country" =>
+				$company["country"]
+					?? null,
+
+			"city" =>
+				$company["city"]
+					?? null
+		],
+
+		"contact" => [
+			"name" =>
+				$contactName,
+
+			"job_title" =>
+				$contact["job_title"]
+					?? null
+		],
+
+		"lead" => [
+			"stage" =>
+				(string)(
+					$lead["stage"]
+						?? ''
+				),
+
+			"market" =>
+				$lead["market"]
+					?? null,
+
+			"country" =>
+				$lead["country"]
+					?? null
+		],
+
+		"conversation" => [
+			"channel" =>
+				(string)(
+					$conversation["channel"]
+						?? ''
+				),
+
+			"subject" =>
+				$conversation["subject"]
+					?? null
+		],
+
+		"messages" =>
+			$messageContext
+	];
 	}
 }
