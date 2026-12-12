@@ -1319,36 +1319,81 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 
+		$claimedMessageId = null;
+
+		$messageRepository
+			->expects($this->once())
+			->method('claimForSend')
+			->willReturnCallback(
+				function (
+					$id,
+					$token,
+					$messageId,
+					$inReplyTo,
+					$references
+				) use (&$claimedMessageId): bool {
+					$claimedMessageId = $messageId;
+					return true;
+				}
+			);
+
 		$emailSender
 			->expects($this->once())
 			->method('send')
-			->with(
-				"anna@example.com",
-				"Test subject",
-				"Test message"
-			)
-			->willReturn([
-				"provider_message_id" =>
-					"<sales-message-10@example.com>"
-			]);
+			->willReturnCallback(
+				function (
+					$to,
+					$subject,
+					$body,
+					$inReplyTo,
+					$references,
+					$messageId
+				) use (&$claimedMessageId): array {
+					$this->assertSame(
+						"anna@example.com",
+						$to
+					);
+					$this->assertSame(
+						$claimedMessageId,
+						$messageId
+					);
+					return [
+						"provider_message_id" =>
+							$messageId
+					];
+				}
+			);
 
 
 		$messageRepository
 			->expects($this->once())
-			->method('markAsSent')
-			->with(
-				10,
-				$this->isType('string'),
-				"<sales-message-10@example.com>"
+			->method('completeSend')
+			->willReturnCallback(
+				function (
+					$id,
+					$token,
+					$messageId,
+					$inReplyTo,
+					$references,
+					$sentAt
+				) use (&$claimedMessageId): bool {
+					$this->assertSame(
+						$claimedMessageId,
+						$messageId
+					);
+					return true;
+				}
 			);
 
 		$conversationRepository
 			->expects($this->once())
-			->method('markWaitingReply');
+			->method('markWaitingReplyIfNotNewer')
+			->willReturn(true);
 
 		$leadRepository
 			->expects($this->once())
-			->method('updateAfterContact');
+			->method('updateAfterContactIfNotAdvanced')
+			->willReturn(true);
 
 
 		$service =
@@ -1369,8 +1414,9 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 
+		$this->assertNotNull($claimedMessageId);
 		$this->assertSame(
-			"<sales-message-10@example.com>",
+			$claimedMessageId,
 			$result["provider_message_id"]
 		);
 	}
@@ -1429,14 +1475,29 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 
+		$messageRepository
+			->method('claimForSend')
+			->willReturn(true);
+
 		$emailSender
 			->expects($this->once())
 			->method('send')
 			->willThrowException(
-				new RuntimeException(
+				new \App\AiSales\EmailSendConfirmedFailureException(
 					"SMTP delivery failed."
 				)
 			);
+
+		$messageRepository
+			->expects($this->once())
+			->method('failSend')
+			->with(
+				10,
+				$this->isType('string'),
+				$this->isType('string'),
+				false
+			)
+			->willReturn(true);
 
 
 		$messageRepository
@@ -2743,6 +2804,15 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
+
 		$conversationRepository
 			->method('findById')
 			->willReturn(
@@ -2863,6 +2933,15 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
+
 		$conversationRepository
 			->method('findById')
 			->willReturn(
@@ -2957,6 +3036,15 @@ final class SalesMessageServiceTest extends TestCase
 				AiSalesAgentClient::class
 			);
 
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
 
 		$conversationRepository
 			->expects($this->once())
@@ -3304,6 +3392,15 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
+
 		$conversationRepository
 			->method('findById')
 			->willReturn(
@@ -3382,6 +3479,1395 @@ final class SalesMessageServiceTest extends TestCase
 
 		$service->generateAiDraft(
 			20
+		);
+	}
+
+
+	public function testGenerateAiDraftReleaseFailureAfterSuccessSurfacesErrorAndKeepsDraft(): void
+	{
+		$messageRepository =
+			$this->createMock(
+				SalesMessageRepository::class
+			);
+
+		$conversationRepository =
+			$this->createMock(
+				SalesConversationRepository::class
+			);
+
+		$leadRepository =
+			$this->createMock(
+				SalesLeadRepository::class
+			);
+
+		$companyRepository =
+			$this->createMock(
+				SalesCompanyRepository::class
+			);
+
+		$contactRepository =
+			$this->createMock(
+				SalesContactRepository::class
+			);
+
+		$aiSalesAgentClient =
+			$this->createMock(
+				AiSalesAgentClient::class
+			);
+
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20)
+			->willThrowException(
+				new RuntimeException(
+					"Could not release AI draft lock."
+				)
+			);
+
+		$conversationRepository
+			->expects($this->once())
+			->method('findById')
+			->with(20)
+			->willReturn(
+				$this->validConversation()
+			);
+
+		$leadRepository
+			->expects($this->once())
+			->method('findById')
+			->with(30)
+			->willReturn(
+				$this->validLead([
+					"stage" => "REPLIED"
+				])
+			);
+
+		$companyRepository
+			->expects($this->once())
+			->method('findById')
+			->with(50)
+			->willReturn(
+				$this->validCompany()
+			);
+
+		$contactRepository
+			->expects($this->once())
+			->method('findById')
+			->with(40)
+			->willReturn(
+				$this->validContact()
+			);
+
+
+		$messageRepository
+			->expects($this->once())
+			->method('findByConversationId')
+			->with(20)
+			->willReturn([
+				"success" => true,
+				"data" => [
+					[
+						"sales_message_id" => 1,
+						"conversation_id" => 20,
+						"direction" => "OUTBOUND",
+						"sender_type" => "AI",
+						"subject" =>
+							"Inventory management solution for Demo Logistics AB",
+						"message" =>
+							"Hi Anna, AllStockControl helps companies manage inventory and stock operations from one system.",
+						"status" => "SENT"
+					],
+					[
+						"sales_message_id" => 2,
+						"conversation_id" => 20,
+						"direction" => "OUTBOUND",
+						"sender_type" => "AI",
+						"subject" => null,
+						"message" =>
+							"This unsent draft must not reach the AI.",
+						"status" => "PENDING_APPROVAL"
+					],
+					[
+						"sales_message_id" => 3,
+						"conversation_id" => 20,
+						"direction" => "INBOUND",
+						"sender_type" => "CONTACT",
+						"subject" =>
+							"Re: Inventory management solution for Demo Logistics AB",
+						"message" =>
+							"Could you send information about pricing and available plans?",
+						"status" => "RECEIVED"
+					]
+				]
+			]);
+
+
+		$aiSalesAgentClient
+			->expects($this->once())
+			->method('generateReply')
+			->with(
+				$this->callback(
+					function (array $context): bool {
+
+						$this->assertSame(
+							"AllStockControl",
+							$context["product"]["name"]
+						);
+
+						$this->assertSame(
+							[
+								"AllStockControl helps companies manage inventory and stock operations from one system."
+							],
+							$context["product"]["verified_facts"]
+						);
+
+
+						$this->assertSame(
+							"Demo Logistics AB",
+							$context["company"]["name"]
+						);
+
+						$this->assertSame(
+							"Logistics",
+							$context["company"]["industry"]
+						);
+
+						$this->assertSame(
+							"Sweden",
+							$context["company"]["country"]
+						);
+
+						$this->assertSame(
+							"Göteborg",
+							$context["company"]["city"]
+						);
+
+
+						$this->assertSame(
+							"Anna Svensson",
+							$context["contact"]["name"]
+						);
+
+						$this->assertSame(
+							"Operations Manager",
+							$context["contact"]["job_title"]
+						);
+
+
+						$this->assertSame(
+							"REPLIED",
+							$context["lead"]["stage"]
+						);
+
+						$this->assertSame(
+							"SWEDEN",
+							$context["lead"]["market"]
+						);
+
+
+						$this->assertSame(
+							"EMAIL",
+							$context["conversation"]["channel"]
+						);
+
+						$this->assertSame(
+							"Inventory management solution for Demo Logistics AB",
+							$context["conversation"]["subject"]
+						);
+
+
+						$this->assertCount(
+							2,
+							$context["messages"]
+						);
+
+						$this->assertSame(
+							"OUTBOUND",
+							$context["messages"][0]["direction"]
+						);
+
+						$this->assertSame(
+							"INBOUND",
+							$context["messages"][1]["direction"]
+						);
+
+						$this->assertStringNotContainsString(
+							"unsent draft",
+							strtolower(
+								json_encode(
+									$context["messages"]
+								)
+							)
+						);
+
+
+						return true;
+					}
+				)
+			)
+			->willReturn([
+				"subject" =>
+					"Re: Inventory management solution for Demo Logistics AB",
+
+				"message" =>
+					"Hi Anna, I don't currently have verified pricing information in the provided context.",
+
+				"model" =>
+					"test-model"
+			]);
+
+
+		$createdAt = null;
+
+		$messageRepository
+			->expects($this->once())
+			->method('createAiDraft')
+			->with(
+				$this->callback(
+					function (array $data) use (&$createdAt): bool {
+
+						$this->assertSame(
+							20,
+							$data["conversation_id"]
+						);
+
+						$this->assertSame(
+							"OUTBOUND",
+							$data["direction"]
+						);
+
+						$this->assertSame(
+							"AI",
+							$data["sender_type"]
+						);
+
+						$this->assertSame(
+							"Re: Inventory management solution for Demo Logistics AB",
+							$data["subject"]
+						);
+
+						$this->assertSame(
+							"Hi Anna, I don't currently have verified pricing information in the provided context.",
+							$data["message"]
+						);
+
+						$this->assertSame(
+							"PENDING_APPROVAL",
+							$data["status"]
+						);
+
+						$this->assertTrue(
+							$data["ai_generated"]
+						);
+
+						$this->assertSame(
+							"test-model",
+							$data["ai_model"]
+						);
+
+						$this->assertFalse(
+							$data["approved"]
+						);
+
+
+						$createdAt =
+							$data["updated_at"];
+
+						$this->assertMatchesRegularExpression(
+							'/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/',
+							$createdAt
+						);
+
+
+						return true;
+					}
+				)
+			)
+			->willReturn(
+				77
+			);
+
+
+		$service =
+			new SalesMessageService(
+				$messageRepository,
+				$conversationRepository,
+				$leadRepository,
+				$companyRepository,
+				$contactRepository,
+				$aiSalesAgentClient
+			);
+
+
+		// The draft is persisted (createAiDraft expectation above)
+		// before the lock release fails; the release error is
+		// surfaced to the caller instead of a success result.
+		$this->expectException(
+			RuntimeException::class
+		);
+
+		$this->expectExceptionMessage(
+			"Could not release AI draft lock."
+		);
+
+
+		$service->generateAiDraft(
+			20
+		);
+	}
+
+
+	public function testGenerateAiDraftRejectsWhenLockIsOccupied(): void
+	{
+		$messageRepository =
+			$this->createMock(
+				SalesMessageRepository::class
+			);
+
+		$conversationRepository =
+			$this->createMock(
+				SalesConversationRepository::class
+			);
+
+		$leadRepository =
+			$this->createMock(
+				SalesLeadRepository::class
+			);
+
+		$companyRepository =
+			$this->createMock(
+				SalesCompanyRepository::class
+			);
+
+		$contactRepository =
+			$this->createMock(
+				SalesContactRepository::class
+			);
+
+		$aiSalesAgentClient =
+			$this->createMock(
+				AiSalesAgentClient::class
+			);
+
+
+		$messageRepository
+			->expects($this->once())
+			->method('acquireAiDraftLock')
+			->with(20)
+			->willReturn(false);
+
+		$messageRepository
+			->expects($this->never())
+			->method('releaseAiDraftLock');
+
+		$messageRepository
+			->expects($this->never())
+			->method('createAiDraft');
+
+		$conversationRepository
+			->expects($this->never())
+			->method('findById');
+
+		$aiSalesAgentClient
+			->expects($this->never())
+			->method('generateReply');
+
+
+		$service =
+			new SalesMessageService(
+				$messageRepository,
+				$conversationRepository,
+				$leadRepository,
+				$companyRepository,
+				$contactRepository,
+				$aiSalesAgentClient
+			);
+
+
+		$this->expectException(
+			RuntimeException::class
+		);
+
+		$this->expectExceptionMessage(
+			"AI draft generation is already running for this conversation."
+		);
+
+
+		$service->generateAiDraft(
+			20
+		);
+	}
+
+
+	public function testGenerateAiDraftReleaseFailureDoesNotMaskAgentException(): void
+	{
+		$messageRepository =
+			$this->createMock(
+				SalesMessageRepository::class
+			);
+
+		$conversationRepository =
+			$this->createMock(
+				SalesConversationRepository::class
+			);
+
+		$leadRepository =
+			$this->createMock(
+				SalesLeadRepository::class
+			);
+
+		$companyRepository =
+			$this->createMock(
+				SalesCompanyRepository::class
+			);
+
+		$contactRepository =
+			$this->createMock(
+				SalesContactRepository::class
+			);
+
+		$aiSalesAgentClient =
+			$this->createMock(
+				AiSalesAgentClient::class
+			);
+
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20)
+			->willThrowException(
+				new RuntimeException(
+					"Could not release AI draft lock."
+				)
+			);
+
+		$conversationRepository
+			->method('findById')
+			->willReturn(
+				$this->validConversation()
+			);
+
+		$leadRepository
+			->method('findById')
+			->willReturn(
+				$this->validLead()
+			);
+
+		$companyRepository
+			->method('findById')
+			->willReturn(
+				$this->validCompany()
+			);
+
+		$contactRepository
+			->method('findById')
+			->willReturn(
+				$this->validContact()
+			);
+
+		$messageRepository
+			->method('findByConversationId')
+			->willReturn([
+				"success" => true,
+				"data" => [
+					[
+						"sales_message_id" => 1,
+						"conversation_id" => 20,
+						"direction" => "INBOUND",
+						"sender_type" => "CONTACT",
+						"subject" => null,
+						"message" => "Hello from Anna.",
+						"status" => "RECEIVED"
+					]
+				]
+			]);
+
+
+		$aiSalesAgentClient
+			->expects($this->once())
+			->method('generateReply')
+			->willThrowException(
+				new RuntimeException(
+					"AI Sales Agent request failed."
+				)
+			);
+
+		$messageRepository
+			->expects($this->never())
+			->method('createAiDraft');
+
+
+		$service =
+			new SalesMessageService(
+				$messageRepository,
+				$conversationRepository,
+				$leadRepository,
+				$companyRepository,
+				$contactRepository,
+				$aiSalesAgentClient
+			);
+
+
+		$this->expectException(
+			RuntimeException::class
+		);
+
+		$this->expectExceptionMessage(
+			"AI Sales Agent request failed."
+		);
+
+
+		$service->generateAiDraft(
+			20
+		);
+	}
+
+
+	private function aiDraftMocks(): array
+	{
+		$messageRepository =
+			$this->createMock(
+				SalesMessageRepository::class
+			);
+
+		$conversationRepository =
+			$this->createMock(
+				SalesConversationRepository::class
+			);
+
+		$leadRepository =
+			$this->createMock(
+				SalesLeadRepository::class
+			);
+
+		$companyRepository =
+			$this->createMock(
+				SalesCompanyRepository::class
+			);
+
+		$contactRepository =
+			$this->createMock(
+				SalesContactRepository::class
+			);
+
+		$aiSalesAgentClient =
+			$this->createMock(
+				AiSalesAgentClient::class
+			);
+
+		$conversationRepository
+			->method('findById')
+			->willReturn(
+				$this->validConversation()
+			);
+
+		$leadRepository
+			->method('findById')
+			->willReturn(
+				$this->validLead()
+			);
+
+		$companyRepository
+			->method('findById')
+			->willReturn(
+				$this->validCompany()
+			);
+
+		$contactRepository
+			->method('findById')
+			->willReturn(
+				$this->validContact()
+			);
+
+		$service =
+			new SalesMessageService(
+				$messageRepository,
+				$conversationRepository,
+				$leadRepository,
+				$companyRepository,
+				$contactRepository,
+				$aiSalesAgentClient
+			);
+
+		return [
+			$service,
+			$messageRepository,
+			$aiSalesAgentClient
+		];
+	}
+
+
+	private function inboundMessage(
+		int $id,
+		string $message,
+		string $status = "RECEIVED"
+	): array {
+		return [
+			"sales_message_id" => $id,
+			"conversation_id" => 20,
+			"direction" => "INBOUND",
+			"sender_type" => "CONTACT",
+			"subject" => null,
+			"message" => $message,
+			"status" => $status
+		];
+	}
+
+
+	public function testGenerateAiDraftForSpecificOlderInboundExcludesLaterMessages(): void
+	{
+		[
+			$service,
+			$messageRepository,
+			$aiSalesAgentClient
+		] = $this->aiDraftMocks();
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
+
+		$messageRepository
+			->method('findByConversationId')
+			->willReturn([
+				"success" => true,
+				"data" => [
+					$this->inboundMessage(
+						1,
+						"First question."
+					),
+					$this->inboundMessage(
+						2,
+						"Second question, later."
+					)
+				]
+			]);
+
+		$messageRepository
+			->method('findBySourceInboundMessageId')
+			->with(1)
+			->willReturn(null);
+
+		$aiSalesAgentClient
+			->expects($this->once())
+			->method('generateReply')
+			->with(
+				$this->callback(
+					function (array $context): bool {
+						$messages =
+							$context["messages"];
+
+						$this->assertCount(
+							1,
+							$messages
+						);
+
+						$this->assertSame(
+							"First question.",
+							$messages[0]["message"]
+						);
+
+						return true;
+					}
+				)
+			)
+			->willReturn([
+				"subject" => "Re: First question",
+				"message" => "Draft answer.",
+				"model" => "test-model"
+			]);
+
+		$messageRepository
+			->expects($this->once())
+			->method('createAiDraft')
+			->with(
+				$this->callback(
+					function (array $data): bool {
+						$this->assertSame(
+							1,
+							$data["source_inbound_message_id"]
+						);
+
+						return true;
+					}
+				)
+			)
+			->willReturn(88);
+
+		$result = $service->generateAiDraft(
+			20,
+			1
+		);
+
+		$this->assertSame(
+			88,
+			$result["sales_message_id"]
+		);
+
+		$this->assertSame(
+			1,
+			$result["source_inbound_message_id"]
+		);
+
+		$this->assertTrue(
+			$result["created"]
+		);
+	}
+
+
+	public function testGenerateAiDraftRejectsSourceFromAnotherConversation(): void
+	{
+		[
+			$service,
+			$messageRepository,
+			$aiSalesAgentClient
+		] = $this->aiDraftMocks();
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
+
+		$messageRepository
+			->method('findByConversationId')
+			->willReturn([
+				"success" => true,
+				"data" => [
+					$this->inboundMessage(
+						1,
+						"Hello."
+					)
+				]
+			]);
+
+		$aiSalesAgentClient
+			->expects($this->never())
+			->method('generateReply');
+
+		$messageRepository
+			->expects($this->never())
+			->method('createAiDraft');
+
+		$this->expectException(
+			Exception::class
+		);
+
+		$this->expectExceptionMessage(
+			"Source inbound message not found in conversation."
+		);
+
+		$service->generateAiDraft(
+			20,
+			999
+		);
+	}
+
+
+	public function testGenerateAiDraftRejectsOutboundSourceMessage(): void
+	{
+		[
+			$service,
+			$messageRepository,
+			$aiSalesAgentClient
+		] = $this->aiDraftMocks();
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
+
+		$messageRepository
+			->method('findByConversationId')
+			->willReturn([
+				"success" => true,
+				"data" => [
+					$this->inboundMessage(
+						1,
+						"Hello."
+					),
+					[
+						"sales_message_id" => 2,
+						"conversation_id" => 20,
+						"direction" => "OUTBOUND",
+						"sender_type" => "AI",
+						"subject" => null,
+						"message" => "Draft.",
+						"status" => "PENDING_APPROVAL"
+					]
+				]
+			]);
+
+		$aiSalesAgentClient
+			->expects($this->never())
+			->method('generateReply');
+
+		$messageRepository
+			->expects($this->never())
+			->method('createAiDraft');
+
+		$this->expectException(
+			Exception::class
+		);
+
+		$this->expectExceptionMessage(
+			"Source message must be an inbound message with RECEIVED status."
+		);
+
+		$service->generateAiDraft(
+			20,
+			2
+		);
+	}
+
+
+	public function testGenerateAiDraftRejectsInboundSourceWithoutReceivedStatus(): void
+	{
+		[
+			$service,
+			$messageRepository,
+			$aiSalesAgentClient
+		] = $this->aiDraftMocks();
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
+
+		$messageRepository
+			->method('findByConversationId')
+			->willReturn([
+				"success" => true,
+				"data" => [
+					$this->inboundMessage(
+						1,
+						"Hello.",
+						"FAILED"
+					)
+				]
+			]);
+
+		$aiSalesAgentClient
+			->expects($this->never())
+			->method('generateReply');
+
+		$messageRepository
+			->expects($this->never())
+			->method('createAiDraft');
+
+		$this->expectException(
+			Exception::class
+		);
+
+		$this->expectExceptionMessage(
+			"Source message must be an inbound message with RECEIVED status."
+		);
+
+		$service->generateAiDraft(
+			20,
+			1
+		);
+	}
+
+
+	public function testGenerateAiDraftRejectsInvalidSourceIdBeforeLocking(): void
+	{
+		[
+			$service,
+			$messageRepository,
+			$aiSalesAgentClient
+		] = $this->aiDraftMocks();
+
+		$messageRepository
+			->expects($this->never())
+			->method('acquireAiDraftLock');
+
+		$aiSalesAgentClient
+			->expects($this->never())
+			->method('generateReply');
+
+		$this->expectException(
+			InvalidArgumentException::class
+		);
+
+		$this->expectExceptionMessage(
+			"Invalid source inbound message ID."
+		);
+
+		$service->generateAiDraft(
+			20,
+			0
+		);
+	}
+
+
+	public function testGenerateAiDraftReturnsExistingDraftIdempotently(): void
+	{
+		[
+			$service,
+			$messageRepository,
+			$aiSalesAgentClient
+		] = $this->aiDraftMocks();
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
+
+		$messageRepository
+			->method('findByConversationId')
+			->willReturn([
+				"success" => true,
+				"data" => [
+					$this->inboundMessage(
+						1,
+						"Hello."
+					)
+				]
+			]);
+
+		$messageRepository
+			->method('findBySourceInboundMessageId')
+			->with(1)
+			->willReturn([
+				"sales_message_id" => 55,
+				"conversation_id" => 20,
+				"direction" => "OUTBOUND",
+				"status" => "PENDING_APPROVAL",
+				"source_inbound_message_id" => 1,
+				"ai_model" => "test-model",
+				"created_at" => "2026-12-12 00:00:00"
+			]);
+
+		$aiSalesAgentClient
+			->expects($this->never())
+			->method('generateReply');
+
+		$messageRepository
+			->expects($this->never())
+			->method('createAiDraft');
+
+		$result = $service->generateAiDraft(
+			20,
+			1
+		);
+
+		$this->assertSame(
+			55,
+			$result["sales_message_id"]
+		);
+
+		$this->assertSame(
+			1,
+			$result["source_inbound_message_id"]
+		);
+
+		$this->assertFalse(
+			$result["created"]
+		);
+
+		$this->assertSame(
+			"PENDING_APPROVAL",
+			$result["status"]
+		);
+	}
+
+
+	public function testGenerateAiDraftForNewInboundWhileEarlierDraftPending(): void
+	{
+		[
+			$service,
+			$messageRepository,
+			$aiSalesAgentClient
+		] = $this->aiDraftMocks();
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
+
+		$messageRepository
+			->method('findByConversationId')
+			->willReturn([
+				"success" => true,
+				"data" => [
+					$this->inboundMessage(
+						1,
+						"First question."
+					),
+					[
+						"sales_message_id" => 2,
+						"conversation_id" => 20,
+						"direction" => "OUTBOUND",
+						"sender_type" => "AI",
+						"subject" => null,
+						"message" => "Pending draft.",
+						"status" => "PENDING_APPROVAL"
+					],
+					$this->inboundMessage(
+						3,
+						"New question."
+					)
+				]
+			]);
+
+		$messageRepository
+			->method('findBySourceInboundMessageId')
+			->with(3)
+			->willReturn(null);
+
+		$aiSalesAgentClient
+			->expects($this->once())
+			->method('generateReply')
+			->with(
+				$this->callback(
+					function (array $context): bool {
+						$texts = array_column(
+							$context["messages"],
+							"message"
+						);
+
+						$this->assertSame(
+							[
+								"First question.",
+								"New question."
+							],
+							$texts
+						);
+
+						return true;
+					}
+				)
+			)
+			->willReturn([
+				"subject" => "Re: New question",
+				"message" => "Draft answer.",
+				"model" => "test-model"
+			]);
+
+		$messageRepository
+			->expects($this->once())
+			->method('createAiDraft')
+			->with(
+				$this->callback(
+					function (array $data): bool {
+						$this->assertSame(
+							3,
+							$data["source_inbound_message_id"]
+						);
+
+						return true;
+					}
+				)
+			)
+			->willReturn(89);
+
+		$result = $service->generateAiDraft(
+			20,
+			3
+		);
+
+		$this->assertSame(
+			89,
+			$result["sales_message_id"]
+		);
+
+		$this->assertTrue(
+			$result["created"]
+		);
+	}
+
+
+	public function testGenerateAiDraftContextExcludesOutboundSentAfterSource(): void
+	{
+		[
+			$service,
+			$messageRepository,
+			$aiSalesAgentClient
+		] = $this->aiDraftMocks();
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
+
+		$source = $this->inboundMessage(
+			2,
+			"Question."
+		);
+		$source["created_at"] =
+			"2026-12-12 10:00:00";
+
+		$messageRepository
+			->method('findByConversationId')
+			->willReturn([
+				"success" => true,
+				"data" => [
+					[
+						"sales_message_id" => 1,
+						"conversation_id" => 20,
+						"direction" => "OUTBOUND",
+						"sender_type" => "AI",
+						"subject" => null,
+						"message" => "Created before, sent after.",
+						"status" => "SENT",
+						"created_at" => "2026-12-12 09:00:00",
+						"sent_at" => "2026-12-12 11:00:00"
+					],
+					$source
+				]
+			]);
+
+		$messageRepository
+			->method('findBySourceInboundMessageId')
+			->with(2)
+			->willReturn(null);
+
+		$aiSalesAgentClient
+			->expects($this->once())
+			->method('generateReply')
+			->with(
+				$this->callback(
+					function (array $context): bool {
+						$texts = array_column(
+							$context["messages"],
+							"message"
+						);
+
+						$this->assertSame(
+							["Question."],
+							$texts
+						);
+
+						return true;
+					}
+				)
+			)
+			->willReturn([
+				"subject" => "Re: Question",
+				"message" => "Draft answer.",
+				"model" => "test-model"
+			]);
+
+		$messageRepository
+			->expects($this->once())
+			->method('createAiDraft')
+			->willReturn(90);
+
+		$result = $service->generateAiDraft(
+			20,
+			2
+		);
+
+		$this->assertTrue(
+			$result["created"]
+		);
+	}
+
+
+	public function testGenerateAiDraftWithoutSourceReturnsExistingDraftWhenItIsLatest(): void
+	{
+		[
+			$service,
+			$messageRepository,
+			$aiSalesAgentClient
+		] = $this->aiDraftMocks();
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
+
+		$messageRepository
+			->method('findByConversationId')
+			->willReturn([
+				"success" => true,
+				"data" => [
+					$this->inboundMessage(
+						1,
+						"Hello."
+					),
+					[
+						"sales_message_id" => 55,
+						"conversation_id" => 20,
+						"direction" => "OUTBOUND",
+						"sender_type" => "AI",
+						"subject" => null,
+						"message" => "Pending draft.",
+						"status" => "PENDING_APPROVAL",
+						"source_inbound_message_id" => 1
+					]
+				]
+			]);
+
+		$messageRepository
+			->method('findBySourceInboundMessageId')
+			->with(1)
+			->willReturn([
+				"sales_message_id" => 55,
+				"conversation_id" => 20,
+				"direction" => "OUTBOUND",
+				"status" => "PENDING_APPROVAL",
+				"source_inbound_message_id" => 1,
+				"ai_model" => "test-model",
+				"created_at" => "2026-12-12 00:00:00"
+			]);
+
+		$aiSalesAgentClient
+			->expects($this->never())
+			->method('generateReply');
+
+		$messageRepository
+			->expects($this->never())
+			->method('createAiDraft');
+
+		$result = $service->generateAiDraft(
+			20
+		);
+
+		$this->assertSame(
+			55,
+			$result["sales_message_id"]
+		);
+
+		$this->assertFalse(
+			$result["created"]
+		);
+	}
+
+
+	public function testGenerateAiDraftContextKeepsDeterministicOrderForSameTimestamp(): void
+	{
+		[
+			$service,
+			$messageRepository,
+			$aiSalesAgentClient
+		] = $this->aiDraftMocks();
+
+		$messageRepository
+			->method('acquireAiDraftLock')
+			->willReturn(true);
+
+		$messageRepository
+			->expects($this->once())
+			->method('releaseAiDraftLock')
+			->with(20);
+
+		// Repository orders by created_at, sales_message_id;
+		// same-timestamp messages arrive in ID order and the
+		// context must preserve it.
+		$first = $this->inboundMessage(
+			1,
+			"First at same time."
+		);
+		$first["created_at"] =
+			"2026-12-12 10:00:00";
+
+		$second = $this->inboundMessage(
+			2,
+			"Second at same time."
+		);
+		$second["created_at"] =
+			"2026-12-12 10:00:00";
+
+		$messageRepository
+			->method('findByConversationId')
+			->willReturn([
+				"success" => true,
+				"data" => [
+					$first,
+					$second
+				]
+			]);
+
+		$messageRepository
+			->method('findBySourceInboundMessageId')
+			->with(2)
+			->willReturn(null);
+
+		$aiSalesAgentClient
+			->expects($this->once())
+			->method('generateReply')
+			->with(
+				$this->callback(
+					function (array $context): bool {
+						$texts = array_column(
+							$context["messages"],
+							"message"
+						);
+
+						$this->assertSame(
+							[
+								"First at same time.",
+								"Second at same time."
+							],
+							$texts
+						);
+
+						return true;
+					}
+				)
+			)
+			->willReturn([
+				"subject" => "Re: Second",
+				"message" => "Draft answer.",
+				"model" => "test-model"
+			]);
+
+		$messageRepository
+			->expects($this->once())
+			->method('createAiDraft')
+			->willReturn(91);
+
+		$result = $service->generateAiDraft(
+			20,
+			2
+		);
+
+		$this->assertTrue(
+			$result["created"]
 		);
 	}
 
