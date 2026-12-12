@@ -119,21 +119,16 @@ class SalesAiDraftJobRepository
              WHERE source_inbound_message_id = (
                  SELECT source_inbound_message_id
                  FROM sales_ai_draft_jobs
-                 WHERE
-                     (status = 'PENDING'
+                 WHERE status = 'PENDING'
                       AND next_attempt_at
-                          <= CURRENT_TIMESTAMP)
-                     OR
-                     (status = 'PROCESSING'
-                      AND claimed_at < CURRENT_TIMESTAMP
-                          - ($2 || ' seconds')::interval)
+                          <= CURRENT_TIMESTAMP
                  ORDER BY next_attempt_at ASC,
                           source_inbound_message_id ASC
                  FOR UPDATE SKIP LOCKED
                  LIMIT 1
              )
              RETURNING *",
-            [$claimToken, $staleAfterSeconds]
+            [$claimToken]
         );
 
         if ($result === false) {
@@ -145,6 +140,52 @@ class SalesAiDraftJobRepository
         $row = pg_fetch_assoc($result);
 
         return $row === false ? null : $row;
+    }
+
+
+    /**
+     * Recover abandoned PROCESSING jobs. Each recovery
+     * consumes one attempt, so repeated crashes before an
+     * outcome is recorded cannot loop forever: after
+     * MAX_ATTEMPTS the job ends FAILED.
+     *
+     * The stale threshold (900s) is far above the AI
+     * client timeout (30s curl, 5s connect), so a live
+     * worker is never recovered while generating; the
+     * per-conversation advisory lock additionally prevents
+     * duplicate generation if it ever were.
+     */
+    public function recoverAbandoned(
+        int $staleAfterSeconds = self::STALE_AFTER_SECONDS
+    ): int {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_ai_draft_jobs
+             SET attempts = attempts + 1,
+                 status = CASE
+                     WHEN attempts + 1 >= $2
+                     THEN 'FAILED'
+                     ELSE 'PENDING'
+                 END,
+                 next_attempt_at = CURRENT_TIMESTAMP,
+                 last_error = 'Recovered abandoned job.',
+                 claimed_at = NULL,
+                 claim_token = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE status = 'PROCESSING'
+               AND claimed_at < CURRENT_TIMESTAMP
+                   - ($1 || ' seconds')::interval
+             RETURNING source_inbound_message_id",
+            [$staleAfterSeconds, self::MAX_ATTEMPTS]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not recover abandoned AI draft jobs."
+            );
+        }
+
+        return pg_num_rows($result);
     }
 
     /**

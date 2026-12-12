@@ -1036,7 +1036,7 @@ class SalesMessageService
 		}
 
 		if (!$this->repository->acquireAiDraftLock($conversationId)) {
-			throw new \RuntimeException(
+			throw new DraftGenerationLockConflictException(
 				"AI draft generation is already running for this conversation."
 			);
 		}
@@ -1052,7 +1052,7 @@ class SalesMessageService
 					);
 
 			if ($conversation === null) {
-				throw new \Exception(
+				throw new DraftGenerationDefinitiveException(
 					"Sales conversation not found."
 				);
 			}
@@ -1065,7 +1065,7 @@ class SalesMessageService
 				);
 
 			if ($salesLeadId <= 0) {
-				throw new \Exception(
+				throw new DraftGenerationDefinitiveException(
 					"Sales lead not found for conversation."
 				);
 			}
@@ -1078,7 +1078,7 @@ class SalesMessageService
 					);
 
 			if ($lead === null) {
-				throw new \Exception(
+				throw new DraftGenerationDefinitiveException(
 					"Sales lead not found."
 				);
 			}
@@ -1091,7 +1091,7 @@ class SalesMessageService
 				);
 
 			if ($salesCompanyId <= 0) {
-				throw new \Exception(
+				throw new DraftGenerationDefinitiveException(
 					"Sales company not found for lead."
 				);
 			}
@@ -1107,7 +1107,7 @@ class SalesMessageService
 					);
 
 			if ($company === null) {
-				throw new \Exception(
+				throw new DraftGenerationDefinitiveException(
 					"Sales company not found."
 				);
 			}
@@ -1123,7 +1123,7 @@ class SalesMessageService
 				);
 
 			if ($salesContactId <= 0) {
-				throw new \Exception(
+				throw new DraftGenerationDefinitiveException(
 					"Sales contact not found for conversation."
 				);
 			}
@@ -1139,7 +1139,7 @@ class SalesMessageService
 					);
 
 			if ($contact === null) {
-				throw new \Exception(
+				throw new DraftGenerationDefinitiveException(
 					"Sales contact not found."
 				);
 			}
@@ -1149,7 +1149,7 @@ class SalesMessageService
 				(int)($contact["sales_company_id"] ?? 0)
 				!== $salesCompanyId
 			) {
-				throw new \Exception(
+				throw new DraftGenerationDefinitiveException(
 					"Sales contact does not belong to sales company."
 				);
 			}
@@ -1165,7 +1165,7 @@ class SalesMessageService
 				empty($messageResult["success"]) ||
 				empty($messageResult["data"])
 			) {
-				throw new \Exception(
+				throw new DraftGenerationDefinitiveException(
 					"Sales conversation has no messages."
 				);
 			}
@@ -1241,7 +1241,7 @@ class SalesMessageService
 			}
 
 			if ($sourceIndex === null) {
-				throw new \Exception(
+				throw new DraftGenerationDefinitiveException(
 					"Source inbound message not found in conversation."
 				);
 			}
@@ -1254,7 +1254,7 @@ class SalesMessageService
 				(string)($sourceMessage["status"] ?? '')
 					!== "RECEIVED"
 			) {
-				throw new \Exception(
+				throw new DraftGenerationDefinitiveException(
 					"Source message must be an inbound message with RECEIVED status."
 				);
 			}

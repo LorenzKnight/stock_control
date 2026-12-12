@@ -31,9 +31,13 @@ class SalesAiDraftJobProcessor
             "completed" => 0,
             "failed" => 0,
             "released" => 0,
+            "recovered" => 0,
             "skipped" => 0,
             "errors" => []
         ];
+
+        $stats["recovered"] =
+            $this->jobs->recoverAbandoned();
 
         for ($i = 0; $i < $limit; $i++) {
             $claimToken = bin2hex(random_bytes(16));
@@ -63,6 +67,16 @@ class SalesAiDraftJobProcessor
                     );
 
                 if ($existingDraft !== null) {
+                    if (
+                        !$this->isValidDraft($existingDraft)
+                    ) {
+                        throw new
+                            DraftGenerationDefinitiveException(
+                                "Existing draft for source " .
+                                "message is not valid."
+                            );
+                    }
+
                     $this->complete(
                         $sourceId,
                         $claimToken,
@@ -79,9 +93,10 @@ class SalesAiDraftJobProcessor
                     $sourceMessage["direction"] !== "INBOUND" ||
                     $sourceMessage["status"] !== "RECEIVED"
                 ) {
-                    throw new \InvalidArgumentException(
-                        "Invalid source inbound message."
-                    );
+                    throw new
+                        DraftGenerationDefinitiveException(
+                            "Invalid source inbound message."
+                        );
                 }
 
                 $conversationId = (int)(
@@ -153,27 +168,28 @@ class SalesAiDraftJobProcessor
         \Throwable $e,
         array &$stats
     ): void {
-        $message = $e->getMessage();
-
         try {
             if (
-                str_contains(
-                    $message,
-                    "already running for this conversation"
-                )
+                $e instanceof
+                    DraftGenerationLockConflictException
             ) {
                 // Advisory lock held elsewhere: retry
                 // soon without consuming an attempt.
-                $this->jobs->releaseWithoutAttempt(
-                    $sourceId,
-                    $claimToken
-                );
-                $stats["released"]++;
+                if (
+                    $this->jobs->releaseWithoutAttempt(
+                        $sourceId,
+                        $claimToken
+                    )
+                ) {
+                    $stats["released"]++;
+                } else {
+                    $stats["skipped"]++;
+                }
             } else {
                 $updated = $this->jobs->recordFailure(
                     $sourceId,
                     $claimToken,
-                    $message,
+                    $this->safeErrorMessage($e),
                     $this->isDefinitive($e)
                 );
 
@@ -186,45 +202,63 @@ class SalesAiDraftJobProcessor
         } catch (\Throwable $jobError) {
             $stats["errors"][] = [
                 "source_id" => $sourceId,
-                "error" => SalesAiDraftJobRepository
-                    ::sanitizeError(
-                        $jobError->getMessage()
-                    )
+                "error" => "Could not update draft job."
             ];
         }
 
         error_log(
             "[AI Sales] Draft job {$sourceId}: " .
-            SalesAiDraftJobRepository::sanitizeError(
-                $message
-            )
+            $this->safeErrorMessage($e)
         );
+    }
+
+    /**
+     * Controlled, safe error text for storage and logs:
+     * our own definitive messages verbatim, everything
+     * else reduced to a sanitized first line so provider
+     * responses, email bodies and credentials are never
+     * persisted.
+     */
+    private function safeErrorMessage(
+        \Throwable $e
+    ): string {
+        if (
+            $e instanceof
+                DraftGenerationDefinitiveException ||
+            $e instanceof
+                DraftGenerationLockConflictException
+        ) {
+            return $e->getMessage();
+        }
+
+        $firstLine = strtok($e->getMessage(), "\n");
+
+        return SalesAiDraftJobRepository::sanitizeError(
+            substr((string)$firstLine, 0, 200)
+        );
+    }
+
+    private function isValidDraft(array $draft): bool
+    {
+        return ($draft["direction"] ?? '') === "OUTBOUND"
+            && in_array(
+                $draft["status"] ?? '',
+                [
+                    "DRAFT",
+                    "PENDING_APPROVAL",
+                    "APPROVED",
+                    "SENT",
+                    "DELIVERED"
+                ],
+                true
+            );
     }
 
     private function isDefinitive(
         \Throwable $e
     ): bool {
-        if ($e instanceof \InvalidArgumentException) {
-            return true;
-        }
-
-        $message = $e->getMessage();
-
-        foreach (
-            [
-                "not found for conversation",
-                "not found for lead",
-                "Sales conversation not found",
-                "Sales lead not found",
-                "Sales company not found",
-                "Invalid source inbound message"
-            ] as $needle
-        ) {
-            if (str_contains($message, $needle)) {
-                return true;
-            }
-        }
-
-        return false;
+        return $e instanceof
+                DraftGenerationDefinitiveException
+            || $e instanceof \InvalidArgumentException;
     }
 }

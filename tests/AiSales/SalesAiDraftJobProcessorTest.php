@@ -1,5 +1,6 @@
 <?php
 
+use App\AiSales\DraftGenerationLockConflictException;
 use App\AiSales\SalesAiDraftJobProcessor;
 use App\AiSales\SalesAiDraftJobRepository;
 use App\AiSales\SalesMessageRepository;
@@ -34,6 +35,8 @@ final class SalesAiDraftJobProcessorTest extends TestCase
 		$jobs = $this->createMock(
 			SalesAiDraftJobRepository::class
 		);
+		$jobs->method('recoverAbandoned')
+			->willReturn(0);
 		$jobs->method('claimNext')
 			->willReturnOnConsecutiveCalls(
 				['source_inbound_message_id' => 7],
@@ -67,7 +70,7 @@ final class SalesAiDraftJobProcessorTest extends TestCase
 		);
 		$service->method('generateAiDraft')
 			->willThrowException(
-				new RuntimeException(
+				new DraftGenerationLockConflictException(
 					'AI draft generation is already ' .
 					'running for this conversation.'
 				)

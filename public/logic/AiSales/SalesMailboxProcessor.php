@@ -153,112 +153,63 @@ class SalesMailboxProcessor
                         continue;
                     }
 
-                    if (!$sql) {
-                        throw new \RuntimeException(
-                            "PostgreSQL connection unavailable."
+                    $body = trim(
+                        (string)$email->getTextBody()
+                    );
+
+                    if ($body === '') {
+                        $body = trim(
+                            strip_tags(
+                                (string)$email->getHTMLBody()
+                            )
                         );
                     }
 
-                    if (!pg_query($sql, "BEGIN")) {
+                    $body = $this->extractReplyText($body);
+
+                    if ($body === '') {
                         throw new \RuntimeException(
-                            "Could not begin transaction."
+                            "Email body is empty."
                         );
                     }
+
+                    $subject = (string)
+                        $email->get("subject");
+
+                    $received = $this
+                        ->registerInboundMessage(
+                            $conversationId,
+                            $body,
+                            $subject,
+                            $messageId
+                        );
+
+                    if ($received === null) {
+                        $stats["skipped"]++;
+                        continue;
+                    }
+
+                    $stats["processed"]++;
 
                     try {
-                        // Prevent concurrent workers from
-                        // processing the same email.
-                        $lock = pg_query_params(
-                            $sql,
-                            "SELECT pg_advisory_xact_lock(
-                                hashtext($1)
-                            )",
-                            [$messageId]
-                        );
-
-                        if ($lock === false) {
-                            throw new \RuntimeException(
-                                "Could not acquire message lock."
-                            );
-                        }
-
-                        $existing = $this->messages
-                            ->findByProviderMessageId(
-                                $messageId
-                            );
-
-                        if ($existing !== null) {
-                            pg_query($sql, "ROLLBACK");
-                            $stats["skipped"]++;
-                            continue;
-                        }
-
-                        $body = trim(
-                            (string)$email->getTextBody()
-                        );
-
-                        if ($body === '') {
-                            $body = trim(
-                                strip_tags(
-                                    (string)$email->getHTMLBody()
-                                )
-                            );
-                        }
-
-						$body = $this->extractReplyText($body);
-
-                        if ($body === '') {
-                            throw new \RuntimeException(
-                                "Email body is empty."
-                            );
-                        }
-
-                        $subject = (string)
-                            $email->get("subject");
-
-                        $received = $this->service
-                            ->receiveMessage(
-                                $conversationId,
-                                $body,
-                                $subject,
-                                "<{$messageId}>"
-                            );
-
-                        // Register the draft job in the
-                        // same transaction as the inbound
-                        // message: both commit or both
-                        // roll back. Generation itself is
-                        // done later by the queue processor,
-                        // never inline here.
-                        $this->draftJobs->enqueue(
-                            (int)$received["sales_message_id"]
-                        );
-
-                        if (!pg_query($sql, "COMMIT")) {
-                            throw new \RuntimeException(
-                                "Could not commit transaction."
-                            );
-                        }
-                        
-						$stats["processed"]++;
-
-						try {
-							$this->notifyNewInboundMessage();
-						} catch (\Throwable $e) {
-							error_log(
-								'[AI Sales WS] ' . $e->getMessage()
-							);
-						}
-
+                        $this->notifyNewInboundMessage();
                     } catch (\Throwable $e) {
-                        pg_query($sql, "ROLLBACK");
-                        throw $e;
+                        error_log(
+                            '[AI Sales WS] ' .
+                            SalesAiDraftJobRepository
+                                ::sanitizeError(
+                                    $e->getMessage()
+                                )
+                        );
                     }
 
                 } catch (\Throwable $e) {
                     $stats["errors"][] = [
                         "message_id" => $messageId,
-                        "error" => $e->getMessage()
+                        "error" => SalesAiDraftJobRepository
+                            ::sanitizeError(
+                                $e->getMessage()
+                            )
                     ];
                 }
             }
@@ -272,6 +223,82 @@ class SalesMailboxProcessor
         return $stats;
     }
 
+
+
+    /**
+     * Register an inbound message and its draft job in
+     * one transaction. Any failure, including enqueue,
+     * rolls back the message and every related change.
+     * Returns null when the message already exists.
+     */
+    public function registerInboundMessage(
+        int $conversationId,
+        string $body,
+        string $subject,
+        string $messageId
+    ): ?array {
+        global $sql;
+
+        if (!$sql) {
+            throw new \RuntimeException(
+                "PostgreSQL connection unavailable."
+            );
+        }
+
+        if (!pg_query($sql, "BEGIN")) {
+            throw new \RuntimeException(
+                "Could not begin transaction."
+            );
+        }
+
+        try {
+            // Prevent concurrent workers from processing
+            // the same email.
+            $lock = pg_query_params(
+                $sql,
+                "SELECT pg_advisory_xact_lock(
+                    hashtext($1)
+                )",
+                [$messageId]
+            );
+
+            if ($lock === false) {
+                throw new \RuntimeException(
+                    "Could not acquire message lock."
+                );
+            }
+
+            $existing = $this->messages
+                ->findByProviderMessageId($messageId);
+
+            if ($existing !== null) {
+                pg_query($sql, "ROLLBACK");
+                return null;
+            }
+
+            $received = $this->service->receiveMessage(
+                $conversationId,
+                $body,
+                $subject,
+                "<{$messageId}>"
+            );
+
+            $this->draftJobs->enqueue(
+                (int)$received["sales_message_id"]
+            );
+
+            if (!pg_query($sql, "COMMIT")) {
+                throw new \RuntimeException(
+                    "Could not commit transaction."
+                );
+            }
+
+            return $received;
+        } catch (\Throwable $e) {
+            pg_query($sql, "ROLLBACK");
+            throw $e;
+        }
+    }
 
 	private function notifyNewInboundMessage(): void
 	{
