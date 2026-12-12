@@ -3124,6 +3124,7 @@ window.loadAiSales = async function () {
 											>
 												Approve
 											</button>
+												<button type="button" class="edit-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">Edit</button>
 												<button type="button" class="discard-sales-message-btn" data-message-id="${message.sales_message_id}">Discard</button>
 												${message.possibly_stale ? '<p><small>Warning: a newer inbound message exists. Review before sending.</small></p>' : ''}
 										</div>
@@ -4285,17 +4286,59 @@ document.addEventListener('click', async (e) => {
 	const editBtn = e.target.closest(
 		'.edit-sales-message-btn');
 	if (editBtn) {
-		const current = editBtn.dataset.current || '';
-		const text = prompt('Edit draft:', current);
-		if (text === null || text.trim() === '') return;
-		await aiSalesManageDraft({
+		const container = editBtn.closest(
+			'.ai-sales-message');
+		if (!container || container.querySelector(
+			'.ai-sales-draft-editor')) return;
+		const editor = document.createElement('div');
+		editor.innerHTML =
+			'<textarea class="ai-sales-draft-editor" ' +
+			'data-message-id="' +
+			editBtn.dataset.messageId + '"></textarea>' +
+			'<button type="button" ' +
+			'class="save-draft-edit-btn">Save</button>' +
+			'<button type="button" ' +
+			'class="cancel-draft-edit-btn">Cancel</button>';
+		container.appendChild(editor);
+		editor.querySelector('textarea').focus();
+		return;
+	}
+	const saveBtn = e.target.closest(
+		'.save-draft-edit-btn');
+	if (saveBtn) {
+		const editor = saveBtn.closest('div');
+		const textarea = editor.querySelector(
+			'.ai-sales-draft-editor');
+		const editButton = document.querySelector(
+			'.edit-sales-message-btn[data-message-id="' +
+			textarea.dataset.messageId + '"]');
+		const data = await aiSalesManageDraft({
 			action: 'edit',
-			sales_message_id: editBtn.dataset.messageId,
-			message: text,
+			sales_message_id: textarea.dataset.messageId,
+			message: textarea.value,
 			expected_updated_at:
-				editBtn.dataset.updatedAt || ''
+				editButton?.dataset.updatedAt || ''
 		});
-		location.reload();
+		if (data.success) {
+			aiSalesEditingMessageId = null;
+			editor.remove();
+			if (typeof loadSalesMessages === 'function'
+				&& window.currentConversationId) {
+				loadSalesMessages(
+					window.currentConversationId);
+			}
+		} else {
+			alert('Edit conflict: the draft changed ' +
+				'since you opened it. Reload the ' +
+				'conversation and review again.');
+		}
+		return;
+	}
+	const cancelBtn = e.target.closest(
+		'.cancel-draft-edit-btn');
+	if (cancelBtn) {
+		aiSalesEditingMessageId = null;
+		cancelBtn.closest('div').remove();
 		return;
 	}
 	const retryBtn = e.target.closest(

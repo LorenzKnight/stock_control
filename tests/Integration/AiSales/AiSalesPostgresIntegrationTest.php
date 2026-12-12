@@ -2528,10 +2528,22 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$repository =
 			new \App\AiSales\SalesMessageRepository();
 
+		$version = pg_fetch_result(pg_query_params(
+			self::$connection,
+			'SELECT updated_at FROM sales_messages ' .
+			'WHERE sales_message_id = $1',
+			[$draftId]
+		), 0, 0);
 		$this->assertTrue($repository->editDraft(
 			$draftId,
 			'Edited text',
-			null
+			$version
+		));
+		// Stale version rejected.
+		$this->assertFalse($repository->editDraft(
+			$draftId,
+			'Stale edit',
+			$version
 		));
 		$row = pg_fetch_assoc(pg_query_params(
 			self::$connection,
@@ -2550,7 +2562,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$repository->discardDraft($draftId)
 		);
 		$this->assertFalse(
-			$repository->editDraft($draftId, 'x', null)
+			$repository->editDraft($draftId, 'x', $version)
 		);
 	}
 

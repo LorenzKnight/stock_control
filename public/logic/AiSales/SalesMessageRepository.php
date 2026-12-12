@@ -1011,7 +1011,7 @@ class SalesMessageRepository
     public function editDraft(
         int $salesMessageId,
         string $message,
-        ?string $expectedUpdatedAt
+        string $expectedUpdatedAt
     ): bool {
         $result = pg_query_params(
             $this->connection(),
@@ -1027,8 +1027,7 @@ class SalesMessageRepository
                AND status IN (
                    'PENDING_APPROVAL', 'APPROVED', 'DRAFT'
                )
-               AND ($3::timestamp IS NULL
-                    OR updated_at = $3::timestamp)
+               AND updated_at = $3::timestamp
              RETURNING sales_message_id",
             [$salesMessageId, $message, $expectedUpdatedAt]
         );
