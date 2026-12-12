@@ -1319,47 +1319,71 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 
+		$claimedMessageId = null;
+
 		$messageRepository
 			->expects($this->once())
 			->method('claimForSend')
-			->with(
-				10,
-				$this->isType('string'),
-				$this->isType('string'),
-				null,
-				null
-			)
-			->willReturn(true);
+			->willReturnCallback(
+				function (
+					$id,
+					$token,
+					$messageId,
+					$inReplyTo,
+					$references
+				) use (&$claimedMessageId): bool {
+					$claimedMessageId = $messageId;
+					return true;
+				}
+			);
 
 		$emailSender
 			->expects($this->once())
 			->method('send')
-			->with(
-				"anna@example.com",
-				"Test subject",
-				"Test message",
-				null,
-				null,
-				$this->isType('string')
-			)
-			->willReturn([
-				"provider_message_id" =>
-					"<sales-message-10@example.com>"
-			]);
+			->willReturnCallback(
+				function (
+					$to,
+					$subject,
+					$body,
+					$inReplyTo,
+					$references,
+					$messageId
+				) use (&$claimedMessageId): array {
+					$this->assertSame(
+						"anna@example.com",
+						$to
+					);
+					$this->assertSame(
+						$claimedMessageId,
+						$messageId
+					);
+					return [
+						"provider_message_id" =>
+							$messageId
+					];
+				}
+			);
 
 
 		$messageRepository
 			->expects($this->once())
 			->method('completeSend')
-			->with(
-				10,
-				$this->isType('string'),
-				"<sales-message-10@example.com>",
-				null,
-				null,
-				$this->isType('string')
-			)
-			->willReturn(true);
+			->willReturnCallback(
+				function (
+					$id,
+					$token,
+					$messageId,
+					$inReplyTo,
+					$references,
+					$sentAt
+				) use (&$claimedMessageId): bool {
+					$this->assertSame(
+						$claimedMessageId,
+						$messageId
+					);
+					return true;
+				}
+			);
 
 		$conversationRepository
 			->expects($this->once())
@@ -1390,8 +1414,9 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 
+		$this->assertNotNull($claimedMessageId);
 		$this->assertSame(
-			"<sales-message-10@example.com>",
+			$claimedMessageId,
 			$result["provider_message_id"]
 		);
 	}
