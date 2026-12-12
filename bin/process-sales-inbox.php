@@ -88,10 +88,8 @@ try {
 
 } catch (Throwable $e) {
     error_log(
-        '[AI Sales Inbox] ' .
-        SalesAiDraftJobRepository::sanitizeError(
-            $e->getMessage()
-        )
+        '[AI Sales Inbox] scheduler failed (' .
+        (new ReflectionClass($e))->getShortName() . ').'
     );
 
     exit(1);

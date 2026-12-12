@@ -231,11 +231,28 @@ class SalesAiDraftJobProcessor
             return $e->getMessage();
         }
 
-        $firstLine = strtok($e->getMessage(), "\n");
+        // Controlled categories only: never persist
+        // provider responses, email bodies or secrets.
+        $message = $e->getMessage();
+        $type = (new \ReflectionClass($e))
+            ->getShortName();
 
-        return SalesAiDraftJobRepository::sanitizeError(
-            substr((string)$firstLine, 0, 200)
-        );
+        if (
+            str_contains($message, 'AI Sales Agent') ||
+            str_contains($message, 'AI provider')
+        ) {
+            return "AI provider request failed ({$type}).";
+        }
+
+        if (
+            str_contains($message, 'PostgreSQL') ||
+            str_contains($message, 'pg_')
+        ) {
+            return "Database operation failed ({$type}).";
+        }
+
+        return "Unexpected draft generation error " .
+            "({$type}).";
     }
 
     private function isValidDraft(array $draft): bool

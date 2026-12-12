@@ -1155,28 +1155,38 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
 		$other = self::connect();
 
-		pg_query(self::$connection, 'BEGIN');
-		$this->assertTrue($jobs->enqueue($sourceId));
-
-		$GLOBALS['sql'] = $other;
-		pg_query(
-			$other,
-			"SET statement_timeout = '300ms'"
-		);
 		try {
-			@$jobs->enqueue($sourceId);
-			$this->fail(
-				'Concurrent enqueue should block on ' .
-				'the uncommitted insert.'
-			);
-		} catch (Throwable $e) {
-			$this->assertTrue(true);
-		}
-		pg_query($other, 'ROLLBACK');
-		$GLOBALS['sql'] = self::$connection;
+			pg_query(self::$connection, 'BEGIN');
+			$this->assertTrue($jobs->enqueue($sourceId));
 
-		pg_query(self::$connection, 'COMMIT');
-		pg_close($other);
+			$GLOBALS['sql'] = $other;
+			pg_query(
+				$other,
+				"SET statement_timeout = '300ms'"
+			);
+
+			$blocked = false;
+			try {
+				@$jobs->enqueue($sourceId);
+			} catch (RuntimeException $e) {
+				$blocked = true;
+				$this->assertSame(
+					'Could not enqueue AI draft ' .
+					'generation.',
+					$e->getMessage()
+				);
+			}
+			$this->assertTrue(
+				$blocked,
+				'Concurrent enqueue must block on the ' .
+				'uncommitted insert and time out.'
+			);
+		} finally {
+			$GLOBALS['sql'] = self::$connection;
+			pg_query($other, 'ROLLBACK');
+			pg_close($other);
+			pg_query(self::$connection, 'COMMIT');
+		}
 
 		$this->assertFalse($jobs->enqueue($sourceId));
 	}
@@ -1333,6 +1343,27 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			'0',
 			pg_fetch_result($count, 0, 0)
 		);
+
+		$lead = pg_query(
+			self::$connection,
+			'SELECT stage FROM sales_leads ' .
+			'WHERE sales_lead_id = 1'
+		);
+		$this->assertSame(
+			'NEW',
+			pg_fetch_result($lead, 0, 0)
+		);
+
+		$conversation = pg_query_params(
+			self::$connection,
+			'SELECT status, last_message_at FROM ' .
+			'sales_conversations WHERE ' .
+			'conversation_id = $1',
+			[$conversationId]
+		);
+		$row = pg_fetch_assoc($conversation);
+		$this->assertSame('OPEN', $row['status']);
+		$this->assertNull($row['last_message_at']);
 	}
 
 	public function testAdvisoryLockConflictReleasesWithoutAttempt(): void
@@ -1403,6 +1434,54 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$row = $this->jobRow($sourceId);
 		$this->assertSame('FAILED', $row['status']);
 		$this->assertSame('3', $row['attempts']);
+	}
+
+
+	public function testAbandonedJobWithDraftCompletesOnLastAttempt(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+
+		// Draft persisted, worker interrupted before
+		// marking COMPLETED, on the last attempt.
+		pg_query(
+			self::$connection,
+			'INSERT INTO sales_messages ' .
+			'(conversation_id, direction, sender_type, ' .
+			'message, status, source_inbound_message_id) ' .
+			"VALUES ({$conversationId}, 'OUTBOUND', 'AI', " .
+			"'Persisted draft.', 'PENDING_APPROVAL', " .
+			"{$sourceId})"
+		);
+		$jobs->claimNext('interrupted-worker');
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_ai_draft_jobs SET attempts = 2, ' .
+			'claimed_at = CURRENT_TIMESTAMP ' .
+			'- INTERVAL \'1000 seconds\' WHERE ' .
+			'source_inbound_message_id = $1',
+			[$sourceId]
+		);
+
+		$agent = $this->createMock(
+			\App\AiSales\AiSalesAgentClient::class
+		);
+		$agent->expects($this->never())
+			->method('generateReply');
+
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			new \App\AiSales\SalesMessageRepository(),
+			$this->realDraftService($conversationId, $agent)
+		);
+
+		$processor->process(10);
+
+		$row = $this->jobRow($sourceId);
+		$this->assertSame('COMPLETED', $row['status']);
+		$this->assertSame('2', $row['attempts']);
 	}
 
 }

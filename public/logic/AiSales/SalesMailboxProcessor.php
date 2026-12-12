@@ -195,21 +195,20 @@ class SalesMailboxProcessor
                         $this->notifyNewInboundMessage();
                     } catch (\Throwable $e) {
                         error_log(
-                            '[AI Sales WS] ' .
-                            SalesAiDraftJobRepository
-                                ::sanitizeError(
-                                    $e->getMessage()
-                                )
+                            '[AI Sales WS] notification ' .
+                            'failed (' .
+                            (new \ReflectionClass($e))
+                                ->getShortName() . ').'
                         );
                     }
 
                 } catch (\Throwable $e) {
                     $stats["errors"][] = [
                         "message_id" => $messageId,
-                        "error" => SalesAiDraftJobRepository
-                            ::sanitizeError(
-                                $e->getMessage()
-                            )
+                        "error" => "Mailbox message " .
+                            "processing failed (" .
+                            (new \ReflectionClass($e))
+                                ->getShortName() . ")."
                     ];
                 }
             }

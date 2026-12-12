@@ -32,8 +32,10 @@ class SalesSchedulerRunner
         } catch (\Throwable $e) {
             $result['mailbox'] = [
                 'errors' => [[
-                    'error' => SalesAiDraftJobRepository
-                        ::sanitizeError($e->getMessage())
+                    'error' => 'Mailbox synchronization ' .
+                        'failed (' .
+                        (new \ReflectionClass($e))
+                            ->getShortName() . ').'
                 ]]
             ];
             $errors[] = $result['mailbox']['errors'][0];
@@ -50,10 +52,10 @@ class SalesSchedulerRunner
             } catch (\Throwable $e) {
                 $result['draft_jobs'] = [
                     'errors' => [[
-                        'error' => SalesAiDraftJobRepository
-                            ::sanitizeError(
-                                $e->getMessage()
-                            )
+                        'error' => 'Draft job processing ' .
+                            'failed (' .
+                            (new \ReflectionClass($e))
+                                ->getShortName() . ').'
                     ]]
                 ];
                 $errors[] =

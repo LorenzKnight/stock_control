@@ -160,9 +160,47 @@ class SalesAiDraftJobRepository
     ): int {
         $result = pg_query_params(
             $this->connection(),
-            "UPDATE sales_ai_draft_jobs
-             SET attempts = attempts + 1,
+            "UPDATE sales_ai_draft_jobs AS job
+             SET attempts = CASE
+                     WHEN EXISTS (
+                         SELECT 1
+                         FROM sales_messages draft
+                         JOIN sales_messages source
+                           ON source.sales_message_id =
+                              job.source_inbound_message_id
+                         WHERE draft.source_inbound_message_id
+                               = job.source_inbound_message_id
+                           AND draft.conversation_id
+                               = source.conversation_id
+                           AND draft.direction = 'OUTBOUND'
+                           AND draft.status IN (
+                               'DRAFT', 'PENDING_APPROVAL',
+                               'APPROVED', 'SENT',
+                               'DELIVERED'
+                           )
+                     )
+                     THEN attempts
+                     ELSE attempts + 1
+                 END,
                  status = CASE
+                     WHEN EXISTS (
+                         SELECT 1
+                         FROM sales_messages draft
+                         JOIN sales_messages source
+                           ON source.sales_message_id =
+                              job.source_inbound_message_id
+                         WHERE draft.source_inbound_message_id
+                               = job.source_inbound_message_id
+                           AND draft.conversation_id
+                               = source.conversation_id
+                           AND draft.direction = 'OUTBOUND'
+                           AND draft.status IN (
+                               'DRAFT', 'PENDING_APPROVAL',
+                               'APPROVED', 'SENT',
+                               'DELIVERED'
+                           )
+                     )
+                     THEN 'COMPLETED'
                      WHEN attempts + 1 >= $2
                      THEN 'FAILED'
                      ELSE 'PENDING'
