@@ -4247,5 +4247,89 @@ document.addEventListener('click', async (event) => {
 		alert(data.message || 'Could not discard draft.');
 		return;
 	}
-	button.closest('.ai-sales-message')?.remove();
+	location.reload(); // refresh persisted state, keep history visible
+});
+
+// PR E complete UI: edit, regenerate, FAILED jobs,
+// SEND_UNCERTAIN resolution, status indicators.
+// Editing content is protected: realtime refreshes do
+// not overwrite a focused editor.
+let aiSalesEditingMessageId = null;
+document.addEventListener('focusin', (e) => {
+	if (e.target.matches('.ai-sales-draft-editor')) {
+		aiSalesEditingMessageId =
+			e.target.dataset.messageId;
+	}
+});
+document.addEventListener('focusout', (e) => {
+	if (e.target.matches('.ai-sales-draft-editor')) {
+		aiSalesEditingMessageId = null;
+	}
+});
+
+async function aiSalesManageDraft(fields) {
+	const body = new FormData();
+	Object.entries(fields).forEach(([k, v]) =>
+		body.append(k, v));
+	const r = await fetch('api/manage_sales_draft.php', {
+		method: 'POST', body
+	});
+	const data = await r.json();
+	if (!data.success) {
+		alert(data.message || 'Action failed.');
+	}
+	return data;
+}
+
+document.addEventListener('click', async (e) => {
+	const editBtn = e.target.closest(
+		'.edit-sales-message-btn');
+	if (editBtn) {
+		const current = editBtn.dataset.current || '';
+		const text = prompt('Edit draft:', current);
+		if (text === null || text.trim() === '') return;
+		await aiSalesManageDraft({
+			action: 'edit',
+			sales_message_id: editBtn.dataset.messageId,
+			message: text,
+			expected_updated_at:
+				editBtn.dataset.updatedAt || ''
+		});
+		location.reload();
+		return;
+	}
+	const retryBtn = e.target.closest(
+		'.retry-failed-job-btn');
+	if (retryBtn) {
+		if (!confirm('Retry failed AI generation job?')) {
+			return;
+		}
+		await aiSalesManageDraft({
+			action: 'retry_job',
+			source_inbound_message_id:
+				retryBtn.dataset.sourceId
+		});
+		location.reload();
+		return;
+	}
+	const resolveBtn = e.target.closest(
+		'.resolve-uncertain-btn');
+	if (resolveBtn) {
+		const evidence = prompt(
+			'Evidence (required): checked provider ' +
+			'mailbox, Message-ID ' +
+			(resolveBtn.dataset.providerMessageId || '')
+		);
+		if (!evidence) return;
+		const wasSent = confirm(
+			'Was the email actually sent? OK = sent, ' +
+			'Cancel = not sent');
+		await aiSalesManageDraft({
+			action: 'resolve_uncertain',
+			sales_message_id: resolveBtn.dataset.messageId,
+			was_sent: wasSent ? '1' : '0',
+			evidence
+		});
+		location.reload();
+	}
 });

@@ -116,16 +116,24 @@ try {
 		);
 	}
 
+	$auditId = $action === "retry_job"
+		? (int)($_POST["source_inbound_message_id"] ?? 0)
+		: $salesMessageId;
 	try {
 		log_activity(
 			$userId,
 			"manage_ai_sales_draft",
 			"AI Sales draft action {$action} " .
-			"for message ID: {$salesMessageId}",
-			"sales_messages",
-			$salesMessageId
+			"for message/job ID: {$auditId}",
+			$action === "retry_job"
+				? "sales_ai_draft_jobs"
+				: "sales_messages",
+			$auditId
 		);
-	} catch (Throwable $ignored) {
+	} catch (Throwable $e) {
+		throw new RuntimeException(
+			"Audit logging failed."
+		);
 	}
 
 	$response = [
