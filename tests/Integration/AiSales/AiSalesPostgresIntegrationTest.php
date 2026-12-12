@@ -1517,8 +1517,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				'channel' => 'EMAIL',
 				'status' => 'OPEN'
 			]);
-		$conversationRepository->method('markWaitingReply')
-			->willReturn(true);
+		$conversationRepository->method('markWaitingReply');
 
 		$leadRepository = $this->createMock(
 			\App\AiSales\SalesLeadRepository::class
@@ -1530,8 +1529,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				'primary_contact_id' => 1,
 				'stage' => 'NEW'
 			]);
-		$leadRepository->method('updateAfterContact')
-			->willReturn(true);
+		$leadRepository->method('updateAfterContact');
 
 		$contactRepository = $this->createMock(
 			\App\AiSales\SalesContactRepository::class
