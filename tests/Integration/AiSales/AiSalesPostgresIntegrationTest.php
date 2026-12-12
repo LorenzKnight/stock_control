@@ -2705,4 +2705,75 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$row['source_inbound_message_id']
 		);
 	}
+	public function testDiscardDraftRejectsStaleVersion(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$this->assertFalse($repository->discardDraft(
+			$draftId, '2000-01-01 00:00:00'
+		));
+		$this->assertTrue($repository->discardDraft(
+			$draftId, $this->versionOf($draftId)
+		));
+	}
+
+	public function testRegenerateDraftPreservesOriginalOnAiFailure(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'source_inbound_message_id = $2 WHERE ' .
+			'sales_message_id = $1',
+			[$draftId, $sourceId]
+		);
+		$before = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT message, status, approved FROM ' .
+			'sales_messages WHERE sales_message_id = $1',
+			[$draftId]
+		));
+		$agent = $this->createMock(
+			\App\AiSales\AiSalesAgentClient::class
+		);
+		$agent->method('generateReply')
+			->willThrowException(
+				new \RuntimeException('AI down')
+			);
+		$service = new \App\AiSales\SalesMessageService(
+			new \App\AiSales\SalesMessageRepository(),
+			new \App\AiSales\SalesConversationRepository(),
+			new \App\AiSales\SalesLeadRepository(),
+			null, null, $agent
+		);
+		try {
+			$service->regenerateDraft(
+				$draftId, $this->versionOf($draftId)
+			);
+			$this->fail('Expected AI failure');
+		} catch (\RuntimeException $e) {
+		}
+		$after = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT message, status, approved FROM ' .
+			'sales_messages WHERE sales_message_id = $1',
+			[$draftId]
+		));
+		$this->assertSame($before, $after);
+		$count = pg_fetch_result(pg_query_params(
+			self::$connection,
+			'SELECT COUNT(*) FROM sales_messages WHERE ' .
+			'source_inbound_message_id = $1',
+			[$sourceId]
+		), 0, 0);
+		$this->assertSame('1', $count);
+	}
 }
