@@ -148,6 +148,24 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			);
 		}
 
+		$port = filter_var(
+			$env['AI_SALES_PG_PORT'],
+			FILTER_VALIDATE_INT,
+			[
+				'options' => [
+					'min_range' => 1,
+					'max_range' => 65535
+				]
+			]
+		);
+
+		if ($port === false) {
+			throw new InvalidArgumentException(
+				'AI_SALES_PG_PORT must be an integer ' .
+				'between 1 and 65535.'
+			);
+		}
+
 		return [
 			'host' => $env['AI_SALES_PG_HOST'],
 			'port' => $env['AI_SALES_PG_PORT'],
@@ -186,8 +204,12 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		// would share one session and advisory locks would
 		// be re-entrant instead of contended.
 		$connection = pg_connect(
-			"host={$host} port={$port} dbname={$dbname} " .
-			"user={$user} password={$password}",
+			'host=' . self::escapeConnectionValue($host) .
+			' port=' . self::escapeConnectionValue($port) .
+			' dbname=' . self::escapeConnectionValue($dbname) .
+			' user=' . self::escapeConnectionValue($user) .
+			' password=' .
+			self::escapeConnectionValue($password),
 			PGSQL_CONNECT_FORCE_NEW
 		);
 
@@ -196,7 +218,43 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			'Could not connect to the test PostgreSQL.'
 		);
 
+		// Verify the effective database before initializing
+		// the schema or running any destructive operation.
+		$result = pg_query(
+			$connection,
+			'SELECT current_database()'
+		);
+
+		self::assertNotFalse(
+			$result,
+			'Could not verify current_database().'
+		);
+
+		self::assertSame(
+			'allstockcontrol_test',
+			pg_fetch_result($result, 0, 0),
+			'Refusing to run destructive integration ' .
+			'tests: effective database is not ' .
+			'allstockcontrol_test.'
+		);
+
 		return $connection;
+	}
+
+
+	/**
+	 * Escape a value for a libpq connection string:
+	 * wrap in single quotes, escaping backslashes and
+	 * single quotes.
+	 */
+	public static function escapeConnectionValue(
+		string $value
+	): string {
+		return "'" . str_replace(
+			['\\', "'"],
+			['\\\\', "\\'"],
+			$value
+		) . "'";
 	}
 
 	private function insertConversation(): int
@@ -325,6 +383,44 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 
 		self::validateTestDatabaseConfig($env);
+	}
+
+
+	public function testGuardRejectsInvalidPort(): void
+	{
+		$env = $this->validGuardEnv();
+		$env['AI_SALES_PG_PORT'] = 'not-a-port';
+
+		$this->expectException(
+			InvalidArgumentException::class
+		);
+
+		self::validateTestDatabaseConfig($env);
+	}
+
+	public function testGuardRejectsOutOfRangePort(): void
+	{
+		$env = $this->validGuardEnv();
+		$env['AI_SALES_PG_PORT'] = '70000';
+
+		$this->expectException(
+			InvalidArgumentException::class
+		);
+
+		self::validateTestDatabaseConfig($env);
+	}
+
+	public function testConnectionValuesAreEscaped(): void
+	{
+		$this->assertSame(
+			"'simple'",
+			self::escapeConnectionValue('simple')
+		);
+
+		$this->assertSame(
+			"'a\\'b\\\\c d'",
+			self::escapeConnectionValue("a'b\\c d")
+		);
 	}
 
 	public function testSchemaInitializesFromDump(): void
