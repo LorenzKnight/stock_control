@@ -639,10 +639,15 @@ class SalesMessageRepository
                  send_claim_token = $2,
                  send_error = NULL,
                  updated_at = CURRENT_TIMESTAMP
-             WHERE sales_message_id = $1
-               AND status = 'APPROVED'
-               AND approved = TRUE
-               AND direction = 'OUTBOUND'
+             WHERE sales_message_id = (
+                 SELECT sales_message_id
+                 FROM sales_messages
+                 WHERE sales_message_id = $1
+                   AND status = 'APPROVED'
+                   AND approved = TRUE
+                   AND direction = 'OUTBOUND'
+                 FOR UPDATE SKIP LOCKED
+             )
              RETURNING sales_message_id",
             [$salesMessageId, $claimToken]
         );
