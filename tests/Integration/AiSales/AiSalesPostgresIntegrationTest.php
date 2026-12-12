@@ -1,0 +1,2581 @@
+<?php
+
+use App\AiSales\AiSalesAgentClient;
+use App\AiSales\SalesCompanyRepository;
+use App\AiSales\SalesContactRepository;
+use App\AiSales\SalesConversationRepository;
+use App\AiSales\SalesLeadRepository;
+use App\AiSales\SalesMessageRepository;
+use App\AiSales\SalesMessageService;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * Integration tests against a real, ephemeral PostgreSQL.
+ *
+ * These tests only run through phpunit.integration.xml, which CI
+ * executes with AI_SALES_PG_TESTS=1 and a throwaway database
+ * service. Missing configuration is a failure, never a skip, so
+ * the suite cannot be silently omitted in CI.
+ */
+final class AiSalesPostgresIntegrationTest extends TestCase
+{
+	private static $connection;
+
+	public static function setUpBeforeClass(): void
+	{
+		// connect() validates the safety guard before any
+		// connection, schema initialization or destructive
+		// operation.
+		self::$connection = self::connect();
+
+		$dump = file_get_contents(
+			dirname(__DIR__, 3) .
+			'/.conf/postgresql/postgresql-dump.sql'
+		);
+
+		self::assertNotFalse(
+			$dump,
+			'Could not read postgresql-dump.sql'
+		);
+
+		$result = pg_query(
+			self::$connection,
+			$dump
+		);
+
+		self::assertNotFalse(
+			$result,
+			'Schema dump failed: ' .
+			pg_last_error(self::$connection)
+		);
+	}
+
+	protected function setUp(): void
+	{
+		$result = pg_query(
+			self::$connection,
+			'TRUNCATE sales_ai_draft_jobs, ' .
+			'sales_message_reads, sales_messages, ' .
+			'sales_activities, sales_conversations, ' .
+			'sales_leads, sales_contacts, ' .
+			'sales_companies, users ' .
+			'RESTART IDENTITY CASCADE'
+		);
+
+		$this->assertNotFalse(
+			$result,
+			pg_last_error(self::$connection)
+		);
+
+		$GLOBALS['sql'] = self::$connection;
+	}
+
+	/**
+	 * Safety guard executed before connecting, initializing
+	 * the schema or running any destructive operation
+	 * (the suite TRUNCATEs tables including users).
+	 *
+	 * Requirements, with no fallback to production-like
+	 * configuration or credentials:
+	 * - AI_SALES_PG_TESTS must be exactly "1".
+	 * - The database name must be exactly
+	 *   "allstockcontrol_test".
+	 * - Host, port, user and password must be provided
+	 *   explicitly through the environment.
+	 * - The host must be local or an explicitly authorized
+	 *   isolated service name.
+	 */
+	public static function validateTestDatabaseConfig(
+		array $env
+	): array {
+		if (($env['AI_SALES_PG_TESTS'] ?? null) !== '1') {
+			throw new InvalidArgumentException(
+				'AI_SALES_PG_TESTS=1 is required for the ' .
+				'PostgreSQL integration suite.'
+			);
+		}
+
+		foreach (
+			[
+				'AI_SALES_PG_HOST',
+				'AI_SALES_PG_PORT',
+				'AI_SALES_PG_DB',
+				'AI_SALES_PG_USER',
+				'AI_SALES_PG_PASSWORD'
+			] as $name
+		) {
+			if (
+				!isset($env[$name]) ||
+				$env[$name] === false ||
+				$env[$name] === ''
+			) {
+				throw new InvalidArgumentException(
+					"{$name} must be set explicitly for " .
+					'the PostgreSQL integration suite; ' .
+					'no fallback configuration is allowed.'
+				);
+			}
+		}
+
+		if ($env['AI_SALES_PG_DB'] !== 'allstockcontrol_test') {
+			throw new InvalidArgumentException(
+				'Refusing to run destructive integration ' .
+				'tests against database "' .
+				$env['AI_SALES_PG_DB'] .
+				'". Only the dedicated test database ' .
+				'"allstockcontrol_test" is allowed.'
+			);
+		}
+
+		$allowedHosts = [
+			'127.0.0.1',
+			'localhost',
+			'::1',
+			'postgres'
+		];
+
+		if (
+			!in_array(
+				$env['AI_SALES_PG_HOST'],
+				$allowedHosts,
+				true
+			)
+		) {
+			throw new InvalidArgumentException(
+				'Refusing to connect to non-local host "' .
+				$env['AI_SALES_PG_HOST'] .
+				'" for destructive integration tests.'
+			);
+		}
+
+		$port = filter_var(
+			$env['AI_SALES_PG_PORT'],
+			FILTER_VALIDATE_INT,
+			[
+				'options' => [
+					'min_range' => 1,
+					'max_range' => 65535
+				]
+			]
+		);
+
+		if ($port === false) {
+			throw new InvalidArgumentException(
+				'AI_SALES_PG_PORT must be an integer ' .
+				'between 1 and 65535.'
+			);
+		}
+
+		return [
+			'host' => $env['AI_SALES_PG_HOST'],
+			'port' => $env['AI_SALES_PG_PORT'],
+			'dbname' => $env['AI_SALES_PG_DB'],
+			'user' => $env['AI_SALES_PG_USER'],
+			'password' => $env['AI_SALES_PG_PASSWORD']
+		];
+	}
+
+	private static function connect()
+	{
+		$config = self::validateTestDatabaseConfig([
+			'AI_SALES_PG_TESTS' =>
+				getenv('AI_SALES_PG_TESTS'),
+			'AI_SALES_PG_HOST' =>
+				getenv('AI_SALES_PG_HOST'),
+			'AI_SALES_PG_PORT' =>
+				getenv('AI_SALES_PG_PORT'),
+			'AI_SALES_PG_DB' =>
+				getenv('AI_SALES_PG_DB'),
+			'AI_SALES_PG_USER' =>
+				getenv('AI_SALES_PG_USER'),
+			'AI_SALES_PG_PASSWORD' =>
+				getenv('AI_SALES_PG_PASSWORD')
+		]);
+
+		$host = $config['host'];
+		$port = $config['port'];
+		$dbname = $config['dbname'];
+		$user = $config['user'];
+		$password = $config['password'];
+
+		// PGSQL_CONNECT_FORCE_NEW is essential: without it
+		// pg_connect() returns the existing connection for
+		// identical parameters, so "independent" connections
+		// would share one session and advisory locks would
+		// be re-entrant instead of contended.
+		$connection = pg_connect(
+			'host=' . self::escapeConnectionValue($host) .
+			' port=' . self::escapeConnectionValue($port) .
+			' dbname=' . self::escapeConnectionValue($dbname) .
+			' user=' . self::escapeConnectionValue($user) .
+			' password=' .
+			self::escapeConnectionValue($password),
+			PGSQL_CONNECT_FORCE_NEW
+		);
+
+		self::assertNotFalse(
+			$connection,
+			'Could not connect to the test PostgreSQL.'
+		);
+
+		// Verify the effective database before initializing
+		// the schema or running any destructive operation.
+		$result = pg_query(
+			$connection,
+			'SELECT current_database()'
+		);
+
+		self::assertNotFalse(
+			$result,
+			'Could not verify current_database().'
+		);
+
+		self::assertSame(
+			'allstockcontrol_test',
+			pg_fetch_result($result, 0, 0),
+			'Refusing to run destructive integration ' .
+			'tests: effective database is not ' .
+			'allstockcontrol_test.'
+		);
+
+		return $connection;
+	}
+
+
+	/**
+	 * Escape a value for a libpq connection string:
+	 * wrap in single quotes, escaping backslashes and
+	 * single quotes.
+	 */
+	public static function escapeConnectionValue(
+		string $value
+	): string {
+		return "'" . str_replace(
+			['\\', "'"],
+			['\\\\', "\\'"],
+			$value
+		) . "'";
+	}
+
+	private function insertConversation(): int
+	{
+		$companyId = $this->insertReturningId(
+			"INSERT INTO sales_companies (company_name) " .
+			"VALUES ('Integration AB') " .
+			'RETURNING sales_company_id'
+		);
+
+		$leadId = $this->insertReturningId(
+			'INSERT INTO sales_leads (sales_company_id) ' .
+			"VALUES ({$companyId}) " .
+			'RETURNING sales_lead_id'
+		);
+
+		return $this->insertReturningId(
+			'INSERT INTO sales_conversations ' .
+			'(sales_lead_id) ' .
+			"VALUES ({$leadId}) " .
+			'RETURNING conversation_id'
+		);
+	}
+
+	private function insertReturningId(string $sql): int
+	{
+		$result = pg_query(
+			self::$connection,
+			$sql
+		);
+
+		$this->assertNotFalse(
+			$result,
+			pg_last_error(self::$connection)
+		);
+
+		return (int)pg_fetch_result($result, 0, 0);
+	}
+
+	private function insertInbound(
+		int $conversationId,
+		string $message = 'Hello.'
+	): int {
+		$escaped = pg_escape_string(
+			self::$connection,
+			$message
+		);
+
+		return $this->insertReturningId(
+			'INSERT INTO sales_messages ' .
+			'(conversation_id, direction, sender_type, ' .
+			'message, status) VALUES ' .
+			"({$conversationId}, 'INBOUND', 'CONTACT', " .
+			"'{$escaped}', 'RECEIVED') " .
+			'RETURNING sales_message_id'
+		);
+	}
+
+	private function validGuardEnv(): array
+	{
+		return [
+			'AI_SALES_PG_TESTS' => '1',
+			'AI_SALES_PG_HOST' => '127.0.0.1',
+			'AI_SALES_PG_PORT' => '5432',
+			'AI_SALES_PG_DB' => 'allstockcontrol_test',
+			'AI_SALES_PG_USER' => 'postgres',
+			'AI_SALES_PG_PASSWORD' => 'postgres'
+		];
+	}
+
+	public function testGuardAcceptsDedicatedLocalTestDatabase(): void
+	{
+		$config = self::validateTestDatabaseConfig(
+			$this->validGuardEnv()
+		);
+
+		$this->assertSame(
+			'allstockcontrol_test',
+			$config['dbname']
+		);
+	}
+
+	public function testGuardRejectsMissingOptInFlag(): void
+	{
+		$env = $this->validGuardEnv();
+		$env['AI_SALES_PG_TESTS'] = '0';
+
+		$this->expectException(
+			InvalidArgumentException::class
+		);
+
+		self::validateTestDatabaseConfig($env);
+	}
+
+	public function testGuardRejectsNonTestDatabaseName(): void
+	{
+		$env = $this->validGuardEnv();
+		$env['AI_SALES_PG_DB'] = 'allstockcontrol';
+
+		$this->expectException(
+			InvalidArgumentException::class
+		);
+
+		self::validateTestDatabaseConfig($env);
+	}
+
+	public function testGuardRejectsNonLocalHost(): void
+	{
+		$env = $this->validGuardEnv();
+		$env['AI_SALES_PG_HOST'] = 'db.example.com';
+
+		$this->expectException(
+			InvalidArgumentException::class
+		);
+
+		self::validateTestDatabaseConfig($env);
+	}
+
+	public function testGuardRejectsMissingExplicitConfiguration(): void
+	{
+		$env = $this->validGuardEnv();
+		unset($env['AI_SALES_PG_PASSWORD']);
+
+		$this->expectException(
+			InvalidArgumentException::class
+		);
+
+		self::validateTestDatabaseConfig($env);
+	}
+
+
+	public function testGuardRejectsInvalidPort(): void
+	{
+		$env = $this->validGuardEnv();
+		$env['AI_SALES_PG_PORT'] = 'not-a-port';
+
+		$this->expectException(
+			InvalidArgumentException::class
+		);
+
+		self::validateTestDatabaseConfig($env);
+	}
+
+	public function testGuardRejectsOutOfRangePort(): void
+	{
+		$env = $this->validGuardEnv();
+		$env['AI_SALES_PG_PORT'] = '70000';
+
+		$this->expectException(
+			InvalidArgumentException::class
+		);
+
+		self::validateTestDatabaseConfig($env);
+	}
+
+	public function testConnectionValuesAreEscaped(): void
+	{
+		$this->assertSame(
+			"'simple'",
+			self::escapeConnectionValue('simple')
+		);
+
+		$this->assertSame(
+			"'a\\'b\\\\c d'",
+			self::escapeConnectionValue("a'b\\c d")
+		);
+	}
+
+	public function testSchemaInitializesFromDump(): void
+	{
+		$result = pg_query(
+			self::$connection,
+			"SELECT indexname FROM pg_indexes WHERE " .
+			"indexname = " .
+			"'idx_sales_messages_source_inbound_unique'"
+		);
+
+		$this->assertSame(
+			1,
+			pg_num_rows($result)
+		);
+	}
+
+	public function testUniquePartialIndexRejectsSecondDraftForSameSource(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+
+		$insertDraft = function () use (
+			$conversationId,
+			$sourceId
+		) {
+			return pg_query(
+				self::$connection,
+				'INSERT INTO sales_messages ' .
+				'(conversation_id, direction, sender_type, ' .
+				'message, status, source_inbound_message_id) ' .
+				'VALUES (' .
+				"{$conversationId}, 'OUTBOUND', 'AI', " .
+				"'Draft.', 'PENDING_APPROVAL', {$sourceId})"
+			);
+		};
+
+		$this->assertNotFalse($insertDraft());
+
+		// Suppress the expected PostgreSQL warning.
+		$second = @$insertDraft();
+
+		$this->assertFalse(
+			$second,
+			'Second draft for the same source must fail.'
+		);
+	}
+
+	public function testAdvisoryLockAcrossIndependentConnections(): void
+	{
+		$other = self::connect();
+		$conversationId = 4242;
+
+		$lock = function ($connection) use (
+			$conversationId
+		): bool {
+			$result = pg_query_params(
+				$connection,
+				'SELECT pg_try_advisory_lock(6953, $1)',
+				[$conversationId]
+			);
+
+			return pg_fetch_result($result, 0, 0) === 't';
+		};
+
+		$unlock = function ($connection) use (
+			$conversationId
+		): bool {
+			$result = pg_query_params(
+				$connection,
+				'SELECT pg_advisory_unlock(6953, $1)',
+				[$conversationId]
+			);
+
+			return pg_fetch_result($result, 0, 0) === 't';
+		};
+
+		$this->assertTrue(
+			$lock(self::$connection)
+		);
+
+		$this->assertFalse(
+			$lock($other),
+			'Second connection must not acquire a held lock.'
+		);
+
+		$this->assertTrue(
+			$unlock(self::$connection)
+		);
+
+		$this->assertTrue(
+			$lock($other),
+			'Lock must be available after explicit release.'
+		);
+
+		$this->assertTrue($unlock($other));
+		pg_close($other);
+	}
+
+	public function testAdvisoryLockReleasedWhenConnectionCloses(): void
+	{
+		$holder = self::connect();
+		$conversationId = 4343;
+
+		$result = pg_query_params(
+			$holder,
+			'SELECT pg_try_advisory_lock(6953, $1)',
+			[$conversationId]
+		);
+
+		$this->assertSame(
+			't',
+			pg_fetch_result($result, 0, 0)
+		);
+
+		pg_close($holder);
+
+		$result = pg_query_params(
+			self::$connection,
+			'SELECT pg_try_advisory_lock(6953, $1)',
+			[$conversationId]
+		);
+
+		$this->assertSame(
+			't',
+			pg_fetch_result($result, 0, 0),
+			'Closing the connection must release the lock.'
+		);
+
+		pg_query_params(
+			self::$connection,
+			'SELECT pg_advisory_unlock(6953, $1)',
+			[$conversationId]
+		);
+	}
+
+	public function testMessageOrderIsDeterministicForSameTimestamp(): void
+	{
+		$conversationId = $this->insertConversation();
+
+		foreach ([30, 10, 20] as $messageId) {
+			$result = pg_query(
+				self::$connection,
+				'INSERT INTO sales_messages ' .
+				'(sales_message_id, conversation_id, ' .
+				'direction, sender_type, message, status, ' .
+				'created_at) VALUES (' .
+				"{$messageId}, {$conversationId}, " .
+				"'INBOUND', 'CONTACT', " .
+				"'Message {$messageId}.', 'RECEIVED', " .
+				"'2026-12-12 10:00:00')"
+			);
+
+			$this->assertNotFalse(
+				$result,
+				pg_last_error(self::$connection)
+			);
+		}
+
+		$repository = new SalesMessageRepository();
+		$result = $repository->findByConversationId(
+			$conversationId
+		);
+
+		$ids = array_map(
+			fn (array $row): int =>
+				(int)$row['sales_message_id'],
+			$result['data']
+		);
+
+		$this->assertSame(
+			[10, 20, 30],
+			$ids
+		);
+	}
+
+	public function testDraftGenerationIsIdempotentInDatabase(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+
+		$conversationRepository = $this->createMock(
+			SalesConversationRepository::class
+		);
+		$conversationRepository
+			->method('findById')
+			->willReturn([
+				'conversation_id' => $conversationId,
+				'sales_lead_id' => 1,
+				'sales_contact_id' => 1,
+				'channel' => 'EMAIL',
+				'subject' => 'Integration',
+				'status' => 'OPEN'
+			]);
+
+		$leadRepository = $this->createMock(
+			SalesLeadRepository::class
+		);
+		$leadRepository
+			->method('findById')
+			->willReturn([
+				'sales_lead_id' => 1,
+				'sales_company_id' => 1,
+				'primary_contact_id' => 1,
+				'market' => 'LATAM',
+				'country' => 'Mexico',
+				'language' => 'es',
+				'stage' => 'NEW'
+			]);
+
+		$companyRepository = $this->createMock(
+			SalesCompanyRepository::class
+		);
+		$companyRepository
+			->method('findById')
+			->willReturn([
+				'sales_company_id' => 1,
+				'company_name' => 'Integration AB',
+				'language' => 'es'
+			]);
+
+		$contactRepository = $this->createMock(
+			SalesContactRepository::class
+		);
+		$contactRepository
+			->method('findById')
+			->willReturn([
+				'sales_contact_id' => 1,
+				'sales_company_id' => 1,
+				'first_name' => 'Integration',
+				'last_name' => 'Contact',
+				'email' => 'contact@example.com',
+				'language' => 'es',
+				'do_not_contact' => false
+			]);
+
+		$agent = $this->createMock(
+			AiSalesAgentClient::class
+		);
+		$agent
+			->expects($this->once())
+			->method('generateReply')
+			->willReturn([
+				'subject' => 'Re: Hello',
+				'message' => 'Draft answer.',
+				'model' => 'integration-test'
+			]);
+
+		$service = new SalesMessageService(
+			new SalesMessageRepository(),
+			$conversationRepository,
+			$leadRepository,
+			$companyRepository,
+			$contactRepository,
+			$agent
+		);
+
+		$first = $service->generateAiDraft(
+			$conversationId,
+			$sourceId
+		);
+
+		$second = $service->generateAiDraft(
+			$conversationId,
+			$sourceId
+		);
+
+		$this->assertTrue($first['created']);
+		$this->assertFalse($second['created']);
+		$this->assertSame(
+			$first['sales_message_id'],
+			$second['sales_message_id']
+		);
+
+		$count = pg_query_params(
+			self::$connection,
+			'SELECT COUNT(*) FROM sales_messages ' .
+			'WHERE source_inbound_message_id = $1',
+			[$sourceId]
+		);
+
+		$this->assertSame(
+			'1',
+			pg_fetch_result($count, 0, 0)
+		);
+	}
+	private function jobRow(int $sourceId): ?array
+	{
+		$result = pg_query_params(
+			self::$connection,
+			'SELECT * FROM sales_ai_draft_jobs ' .
+			'WHERE source_inbound_message_id = $1',
+			[$sourceId]
+		);
+		$row = pg_fetch_assoc($result);
+		return $row === false ? null : $row;
+	}
+
+	private function makeJobDue(int $sourceId): void
+	{
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_ai_draft_jobs ' .
+			'SET next_attempt_at = ' .
+			'CURRENT_TIMESTAMP - INTERVAL \'1 second\' ' .
+			'WHERE source_inbound_message_id = $1',
+			[$sourceId]
+		);
+	}
+
+	public function testEnqueueIsIdempotent(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+
+		$this->assertTrue($jobs->enqueue($sourceId));
+		$this->assertFalse($jobs->enqueue($sourceId));
+		$this->assertSame(
+			'PENDING',
+			$this->jobRow($sourceId)['status']
+		);
+	}
+
+	public function testMessageAndJobRegistrationIsAtomic(): void
+	{
+		$conversationId = $this->insertConversation();
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+
+		pg_query(self::$connection, 'BEGIN');
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs->enqueue($sourceId);
+		pg_query(self::$connection, 'ROLLBACK');
+
+		$this->assertNull($this->jobRow($sourceId));
+
+		$count = pg_query_params(
+			self::$connection,
+			'SELECT COUNT(*) FROM sales_messages ' .
+			'WHERE sales_message_id = $1',
+			[$sourceId]
+		);
+		$this->assertSame(
+			'0',
+			pg_fetch_result($count, 0, 0)
+		);
+
+		pg_query(self::$connection, 'BEGIN');
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs->enqueue($sourceId);
+		pg_query(self::$connection, 'COMMIT');
+
+		$this->assertNotNull($this->jobRow($sourceId));
+	}
+
+	public function testClaimIsExclusiveAcrossWorkers(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+
+		$claimed = $jobs->claimNext('worker-a');
+		$this->assertSame(
+			$sourceId,
+			(int)$claimed['source_inbound_message_id']
+		);
+		$this->assertSame(
+			'PROCESSING',
+			$claimed['status']
+		);
+
+		$this->assertNull($jobs->claimNext('worker-b'));
+	}
+
+	public function testBackoffAndDefinitiveFailureTransitions(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+
+		$jobs->claimNext('w1');
+		$afterFirst = $jobs->recordFailure(
+			$sourceId,
+			'w1',
+			'AI provider timeout'
+		);
+		$this->assertSame('1', $afterFirst['attempts']);
+		$this->assertSame('PENDING', $afterFirst['status']);
+		$delay = strtotime($afterFirst['next_attempt_at'])
+			- time();
+		$this->assertGreaterThanOrEqual(50, $delay);
+		$this->assertLessThanOrEqual(70, $delay);
+
+		$this->makeJobDue($sourceId);
+		$jobs->claimNext('w2');
+		$afterSecond = $jobs->recordFailure(
+			$sourceId,
+			'w2',
+			'AI provider timeout'
+		);
+		$this->assertSame('2', $afterSecond['attempts']);
+		$delay = strtotime($afterSecond['next_attempt_at'])
+			- time();
+		$this->assertGreaterThanOrEqual(110, $delay);
+		$this->assertLessThanOrEqual(130, $delay);
+
+		$this->makeJobDue($sourceId);
+		$jobs->claimNext('w3');
+		$afterThird = $jobs->recordFailure(
+			$sourceId,
+			'w3',
+			'AI provider timeout'
+		);
+		$this->assertSame('3', $afterThird['attempts']);
+		$this->assertSame('FAILED', $afterThird['status']);
+	}
+
+	public function testDefinitiveErrorFailsImmediately(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+		$jobs->claimNext('w1');
+
+		$updated = $jobs->recordFailure(
+			$sourceId,
+			'w1',
+			'Sales contact not found',
+			true
+		);
+
+		$this->assertSame('FAILED', $updated['status']);
+		$this->assertSame('1', $updated['attempts']);
+	}
+
+	public function testAbandonedJobRecoveryAndOldWorkerProtection(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+		$jobs->claimNext('old-worker');
+
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_ai_draft_jobs ' .
+			'SET claimed_at = CURRENT_TIMESTAMP ' .
+			'- INTERVAL \'1000 seconds\' ' .
+			'WHERE source_inbound_message_id = $1',
+			[$sourceId]
+		);
+
+		$this->assertSame(1, $jobs->recoverAbandoned());
+		$recovered = $jobs->claimNext('new-worker');
+		$this->assertSame(
+			$sourceId,
+			(int)$recovered['source_inbound_message_id']
+		);
+
+		$this->assertFalse(
+			$jobs->markCompleted($sourceId, 'old-worker')
+		);
+		$this->assertNull(
+			$jobs->recordFailure(
+				$sourceId,
+				'old-worker',
+				'late failure'
+			)
+		);
+		$this->assertTrue(
+			$jobs->markCompleted($sourceId, 'new-worker')
+		);
+		$this->assertSame(
+			'COMPLETED',
+			$this->jobRow($sourceId)['status']
+		);
+	}
+
+	public function testReleaseWithoutAttemptKeepsAttempts(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+		$jobs->claimNext('w1');
+
+		$this->assertTrue(
+			$jobs->releaseWithoutAttempt($sourceId, 'w1')
+		);
+
+		$row = $this->jobRow($sourceId);
+		$this->assertSame('PENDING', $row['status']);
+		$this->assertSame('0', $row['attempts']);
+	}
+
+	public function testProcessorReconcilesExistingDraft(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+
+		pg_query(
+			self::$connection,
+			'INSERT INTO sales_messages ' .
+			'(conversation_id, direction, sender_type, ' .
+			'message, status, source_inbound_message_id) ' .
+			"VALUES ({$conversationId}, 'OUTBOUND', 'AI', " .
+			"'Existing draft.', 'PENDING_APPROVAL', " .
+			"{$sourceId})"
+		);
+
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+
+		$service = $this->createMock(
+			\App\AiSales\SalesMessageService::class
+		);
+		$service->expects($this->never())
+			->method('generateAiDraft');
+
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			new \App\AiSales\SalesMessageRepository(),
+			$service
+		);
+
+		$stats = $processor->process(10);
+		$this->assertSame(1, $stats['completed']);
+		$this->assertSame(
+			'COMPLETED',
+			$this->jobRow($sourceId)['status']
+		);
+	}
+
+	public function testProcessorRecordsAiProviderFailure(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+
+		$service = $this->createMock(
+			\App\AiSales\SalesMessageService::class
+		);
+		$service->method('generateAiDraft')
+			->willThrowException(
+				new RuntimeException(
+					'AI provider unavailable token=secret123'
+				)
+			);
+
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			new \App\AiSales\SalesMessageRepository(),
+			$service
+		);
+
+		$stats = $processor->process(10);
+		$this->assertSame(1, $stats['failed']);
+
+		$row = $this->jobRow($sourceId);
+		$this->assertSame('PENDING', $row['status']);
+		$this->assertSame('1', $row['attempts']);
+		$this->assertStringNotContainsString(
+			'secret123',
+			$row['last_error']
+		);
+	}
+
+	public function testProcessorHandlesMultipleInboundMessages(): void
+	{
+		$conversationId = $this->insertConversation();
+		$first = $this->insertInbound(
+			$conversationId,
+			'First.'
+		);
+		$second = $this->insertInbound(
+			$conversationId,
+			'Second.'
+		);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($first);
+		$jobs->enqueue($second);
+
+		$seen = [];
+		$service = $this->createMock(
+			\App\AiSales\SalesMessageService::class
+		);
+		$service->method('generateAiDraft')
+			->willReturnCallback(
+				function (
+					int $conversationId,
+					?int $sourceId
+				) use (&$seen): array {
+					$seen[] = $sourceId;
+					return [
+						'sales_message_id' => 900 + $sourceId,
+						'source_inbound_message_id' =>
+							$sourceId,
+						'created' => true
+					];
+				}
+			);
+
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			new \App\AiSales\SalesMessageRepository(),
+			$service
+		);
+
+		$stats = $processor->process(10);
+		$this->assertSame(2, $stats['completed']);
+		sort($seen);
+		$expected = [$first, $second];
+		sort($expected);
+		$this->assertSame($expected, $seen);
+	}
+
+	public function testSchedulerRunsDraftJobProcessor(): void
+	{
+		$bin = file_get_contents(
+			dirname(__DIR__, 3) .
+			'/bin/process-sales-inbox.php'
+		);
+
+		$this->assertStringContainsString(
+			'SalesAiDraftJobProcessor',
+			$bin
+		);
+		$this->assertStringContainsString(
+			'SalesSchedulerRunner',
+			$bin
+		);
+	}
+
+	private function realDraftService(
+		int $conversationId,
+		$agent
+	): \App\AiSales\SalesMessageService {
+		$conversationRepository = $this->createMock(
+			\App\AiSales\SalesConversationRepository::class
+		);
+		$conversationRepository->method('findById')
+			->willReturn([
+				'conversation_id' => $conversationId,
+				'sales_lead_id' => 1,
+				'sales_contact_id' => 1,
+				'channel' => 'EMAIL',
+				'subject' => 'Integration',
+				'status' => 'OPEN'
+			]);
+
+		$leadRepository = $this->createMock(
+			\App\AiSales\SalesLeadRepository::class
+		);
+		$leadRepository->method('findById')
+			->willReturn([
+				'sales_lead_id' => 1,
+				'sales_company_id' => 1,
+				'primary_contact_id' => 1,
+				'market' => 'LATAM',
+				'country' => 'Mexico',
+				'language' => 'es',
+				'stage' => 'NEW'
+			]);
+
+		$companyRepository = $this->createMock(
+			\App\AiSales\SalesCompanyRepository::class
+		);
+		$companyRepository->method('findById')
+			->willReturn([
+				'sales_company_id' => 1,
+				'company_name' => 'Integration AB',
+				'language' => 'es'
+			]);
+
+		$contactRepository = $this->createMock(
+			\App\AiSales\SalesContactRepository::class
+		);
+		$contactRepository->method('findById')
+			->willReturn([
+				'sales_contact_id' => 1,
+				'sales_company_id' => 1,
+				'first_name' => 'Integration',
+				'last_name' => 'Contact',
+				'email' => 'contact@example.com',
+				'language' => 'es',
+				'do_not_contact' => false
+			]);
+
+		return new \App\AiSales\SalesMessageService(
+			new \App\AiSales\SalesMessageRepository(),
+			$conversationRepository,
+			$leadRepository,
+			$companyRepository,
+			$contactRepository,
+			$agent
+		);
+	}
+
+	public function testConcurrentClaimWithIndependentConnections(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+
+		$other = self::connect();
+
+		pg_query(self::$connection, 'BEGIN');
+		$claimed = $jobs->claimNext('worker-a');
+		$this->assertNotNull($claimed);
+
+		// Overlapping transaction on a second connection:
+		// SKIP LOCKED means it cannot claim the same job.
+		$GLOBALS['sql'] = $other;
+		$this->assertNull($jobs->claimNext('worker-b'));
+		$GLOBALS['sql'] = self::$connection;
+
+		pg_query(self::$connection, 'COMMIT');
+		pg_close($other);
+
+		$this->assertNull($jobs->claimNext('worker-b'));
+	}
+
+	public function testConcurrentEnqueueIsIdempotent(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$other = self::connect();
+
+		try {
+			pg_query(self::$connection, 'BEGIN');
+			$this->assertTrue($jobs->enqueue($sourceId));
+
+			$GLOBALS['sql'] = $other;
+			pg_query(
+				$other,
+				"SET statement_timeout = '300ms'"
+			);
+
+			$blocked = false;
+			try {
+				@$jobs->enqueue($sourceId);
+			} catch (RuntimeException $e) {
+				$blocked = true;
+				$this->assertSame(
+					'Could not enqueue AI draft ' .
+					'generation.',
+					$e->getMessage()
+				);
+			}
+			$this->assertTrue(
+				$blocked,
+				'Concurrent enqueue must block on the ' .
+				'uncommitted insert and time out.'
+			);
+		} finally {
+			$GLOBALS['sql'] = self::$connection;
+			pg_query($other, 'ROLLBACK');
+			pg_close($other);
+			pg_query(self::$connection, 'COMMIT');
+		}
+
+		$this->assertFalse($jobs->enqueue($sourceId));
+	}
+
+	public function testRealDraftPersistenceForMultipleInbound(): void
+	{
+		$conversationId = $this->insertConversation();
+		$first = $this->insertInbound(
+			$conversationId,
+			'First question.'
+		);
+		$second = $this->insertInbound(
+			$conversationId,
+			'Second question.'
+		);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($first);
+		$jobs->enqueue($second);
+
+		$agent = $this->createMock(
+			\App\AiSales\AiSalesAgentClient::class
+		);
+		$agent->expects($this->exactly(2))
+			->method('generateReply')
+			->willReturn([
+				'subject' => 'Re: Question',
+				'message' => 'Draft answer.',
+				'model' => 'integration-test'
+			]);
+
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			new \App\AiSales\SalesMessageRepository(),
+			$this->realDraftService($conversationId, $agent)
+		);
+
+		$stats = $processor->process(10);
+		$this->assertSame(2, $stats['completed']);
+
+		foreach ([$first, $second] as $sourceId) {
+			$this->assertSame(
+				'COMPLETED',
+				$this->jobRow($sourceId)['status']
+			);
+
+			$result = pg_query_params(
+				self::$connection,
+				'SELECT * FROM sales_messages WHERE ' .
+				'source_inbound_message_id = $1',
+				[$sourceId]
+			);
+			$this->assertSame(1, pg_num_rows($result));
+			$draft = pg_fetch_assoc($result);
+			$this->assertSame(
+				'PENDING_APPROVAL',
+				$draft['status']
+			);
+			$this->assertSame(
+				$conversationId,
+				(int)$draft['conversation_id']
+			);
+			$this->assertNull($draft['sent_at']);
+		}
+	}
+
+	public function testInvalidExistingDraftIsNotReconciled(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+
+		pg_query(
+			self::$connection,
+			'INSERT INTO sales_messages ' .
+			'(conversation_id, direction, sender_type, ' .
+			'message, status, source_inbound_message_id) ' .
+			"VALUES ({$conversationId}, 'OUTBOUND', 'AI', " .
+			"'Broken draft.', 'FAILED', {$sourceId})"
+		);
+
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+
+		$service = $this->createMock(
+			\App\AiSales\SalesMessageService::class
+		);
+		$service->expects($this->never())
+			->method('generateAiDraft');
+
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			new \App\AiSales\SalesMessageRepository(),
+			$service
+		);
+
+		$stats = $processor->process(10);
+		$this->assertSame(1, $stats['failed']);
+		$this->assertSame(
+			'FAILED',
+			$this->jobRow($sourceId)['status']
+		);
+	}
+
+	public function testMailboxEnqueueFailureRollsBackMessage(): void
+	{
+		$conversationId = $this->insertConversation();
+
+		$service = new \App\AiSales\SalesMessageService(
+			new \App\AiSales\SalesMessageRepository(),
+			new \App\AiSales\SalesConversationRepository(),
+			new \App\AiSales\SalesLeadRepository()
+		);
+
+		$jobs = $this->createMock(
+			\App\AiSales\SalesAiDraftJobRepository::class
+		);
+		$jobs->method('enqueue')
+			->willThrowException(
+				new RuntimeException('enqueue failed')
+			);
+
+		$processor = new \App\AiSales\SalesMailboxProcessor(
+			$this->createMock(
+				\App\AiSales\SalesMailboxClient::class
+			),
+			new \App\AiSales\SalesMessageRepository(),
+			new \App\AiSales\SalesConversationRepository(),
+			new \App\AiSales\SalesContactRepository(),
+			$service,
+			$jobs
+		);
+
+		try {
+			$processor->registerInboundMessage(
+				$conversationId,
+				'Hello from email.',
+				'Subject',
+				'rollback-test@example.com'
+			);
+			$this->fail('Enqueue failure must propagate.');
+		} catch (RuntimeException $e) {
+			$this->assertSame(
+				'enqueue failed',
+				$e->getMessage()
+			);
+		}
+
+		$count = pg_query(
+			self::$connection,
+			'SELECT COUNT(*) FROM sales_messages WHERE ' .
+			"provider_message_id = " .
+			"'<rollback-test@example.com>'"
+		);
+		$this->assertSame(
+			'0',
+			pg_fetch_result($count, 0, 0)
+		);
+
+		$lead = pg_query(
+			self::$connection,
+			'SELECT stage FROM sales_leads ' .
+			'WHERE sales_lead_id = 1'
+		);
+		$this->assertSame(
+			'NEW',
+			pg_fetch_result($lead, 0, 0)
+		);
+
+		$conversation = pg_query_params(
+			self::$connection,
+			'SELECT status, last_message_at FROM ' .
+			'sales_conversations WHERE ' .
+			'conversation_id = $1',
+			[$conversationId]
+		);
+		$row = pg_fetch_assoc($conversation);
+		$this->assertSame('OPEN', $row['status']);
+		$this->assertNull($row['last_message_at']);
+	}
+
+	public function testAdvisoryLockConflictReleasesWithoutAttempt(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+
+		// Another worker holds the conversation lock,
+		// e.g. an active generation past the stale
+		// threshold: no duplicate generation may occur.
+		$other = self::connect();
+		pg_query_params(
+			$other,
+			'SELECT pg_try_advisory_lock(6953, $1)',
+			[$conversationId]
+		);
+
+		$agent = $this->createMock(
+			\App\AiSales\AiSalesAgentClient::class
+		);
+		$agent->expects($this->never())
+			->method('generateReply');
+
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			new \App\AiSales\SalesMessageRepository(),
+			$this->realDraftService($conversationId, $agent)
+		);
+
+		$stats = $processor->process(10);
+
+		pg_query_params(
+			$other,
+			'SELECT pg_advisory_unlock(6953, $1)',
+			[$conversationId]
+		);
+		pg_close($other);
+
+		$this->assertSame(1, $stats['released']);
+		$row = $this->jobRow($sourceId);
+		$this->assertSame('PENDING', $row['status']);
+		$this->assertSame('0', $row['attempts']);
+	}
+
+	public function testRepeatedAbandonmentEndsInFailed(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+
+		for ($i = 0; $i < 3; $i++) {
+			$this->makeJobDue($sourceId);
+			$jobs->claimNext('crashed-worker');
+			pg_query_params(
+				self::$connection,
+				'UPDATE sales_ai_draft_jobs SET ' .
+				'claimed_at = CURRENT_TIMESTAMP ' .
+				'- INTERVAL \'1000 seconds\' WHERE ' .
+				'source_inbound_message_id = $1',
+				[$sourceId]
+			);
+			$jobs->recoverAbandoned();
+		}
+
+		$row = $this->jobRow($sourceId);
+		$this->assertSame('FAILED', $row['status']);
+		$this->assertSame('3', $row['attempts']);
+	}
+
+
+	public function testAbandonedJobWithDraftCompletesOnLastAttempt(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+
+		// Draft persisted, worker interrupted before
+		// marking COMPLETED, on the last attempt.
+		pg_query(
+			self::$connection,
+			'INSERT INTO sales_messages ' .
+			'(conversation_id, direction, sender_type, ' .
+			'message, status, source_inbound_message_id) ' .
+			"VALUES ({$conversationId}, 'OUTBOUND', 'AI', " .
+			"'Persisted draft.', 'PENDING_APPROVAL', " .
+			"{$sourceId})"
+		);
+		$jobs->claimNext('interrupted-worker');
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_ai_draft_jobs SET attempts = 2, ' .
+			'claimed_at = CURRENT_TIMESTAMP ' .
+			'- INTERVAL \'1000 seconds\' WHERE ' .
+			'source_inbound_message_id = $1',
+			[$sourceId]
+		);
+
+		$agent = $this->createMock(
+			\App\AiSales\AiSalesAgentClient::class
+		);
+		$agent->expects($this->never())
+			->method('generateReply');
+
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			new \App\AiSales\SalesMessageRepository(),
+			$this->realDraftService($conversationId, $agent)
+		);
+
+		$processor->process(10);
+
+		$row = $this->jobRow($sourceId);
+		$this->assertSame('COMPLETED', $row['status']);
+		$this->assertSame('2', $row['attempts']);
+	}
+
+	private function insertApprovedDraft(
+		int $conversationId,
+		?int $sourceId = null
+	): int {
+		$result = pg_query_params(
+			self::$connection,
+			'INSERT INTO sales_messages ' .
+			'(conversation_id, direction, sender_type, ' .
+			'subject, message, status, approved, ' .
+			'source_inbound_message_id) VALUES ' .
+			'($1, \'OUTBOUND\', \'AI\', \'Re: Hello\', ' .
+			'\'Draft body.\', \'APPROVED\', TRUE, $2) ' .
+			'RETURNING sales_message_id',
+			[$conversationId, $sourceId]
+		);
+		return (int)pg_fetch_result($result, 0, 0);
+	}
+
+	private function sendService(
+		int $conversationId,
+		$sender
+	): \App\AiSales\SalesMessageService {
+		$conversationRepository = $this->createMock(
+			\App\AiSales\SalesConversationRepository::class
+		);
+		$conversationRepository->method('findById')
+			->willReturn([
+				'conversation_id' => $conversationId,
+				'sales_lead_id' => 1,
+				'sales_contact_id' => 1,
+				'channel' => 'EMAIL',
+				'status' => 'OPEN'
+			]);
+		$conversationRepository
+			->method('markWaitingReplyIfNotNewer')
+			->willReturn(true);
+
+		$leadRepository = $this->createMock(
+			\App\AiSales\SalesLeadRepository::class
+		);
+		$leadRepository->method('findById')
+			->willReturn([
+				'sales_lead_id' => 1,
+				'sales_company_id' => 1,
+				'primary_contact_id' => 1,
+				'stage' => 'NEW'
+			]);
+		$leadRepository
+			->method('updateAfterContactIfNotAdvanced')
+			->willReturn(true);
+
+		$contactRepository = $this->createMock(
+			\App\AiSales\SalesContactRepository::class
+		);
+		$contactRepository->method('findById')
+			->willReturn([
+				'sales_contact_id' => 1,
+				'sales_company_id' => 1,
+				'email' => 'contact@example.com',
+				'do_not_contact' => false
+			]);
+
+		return new \App\AiSales\SalesMessageService(
+			new \App\AiSales\SalesMessageRepository(),
+			$conversationRepository,
+			$leadRepository,
+			null,
+			$contactRepository,
+			null,
+			$sender,
+			static fn (int $userId): bool => $userId === 1
+		);
+	}
+
+	public function testSendClaimIsExclusiveAndRequiresApproval(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$other = self::connect();
+
+		try {
+			pg_query(self::$connection, 'BEGIN');
+			$this->assertTrue(
+				$repository->claimForSend(
+					$draftId,
+					'worker-a'
+				)
+			);
+
+			$GLOBALS['sql'] = $other;
+			$this->assertFalse(
+				$repository->claimForSend(
+					$draftId,
+					'worker-b'
+				)
+			);
+		} finally {
+			$GLOBALS['sql'] = self::$connection;
+			pg_close($other);
+			pg_query(self::$connection, 'COMMIT');
+		}
+
+		$this->assertFalse(
+			$repository->claimForSend(
+				$draftId,
+				'worker-b'
+			)
+		);
+
+		$unapproved = $this->insertInbound(
+			$conversationId
+		);
+		$this->assertFalse(
+			$repository->claimForSend(
+				$unapproved,
+				'worker-a'
+			)
+		);
+
+		$repository->releaseSendLock($draftId);
+	}
+
+	public function testSendThreadsToExactSourceMessage(): void
+	{
+		$conversationId = $this->insertConversation();
+		$oldSource = $this->insertInbound(
+			$conversationId,
+			'Old question.'
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'provider_message_id = $2, ' .
+			'email_references = $3 WHERE ' .
+			'sales_message_id = $1',
+			[
+				$oldSource,
+				'<old@example.com>',
+				'<root@example.com>'
+			]
+		);
+		$this->insertInbound(
+			$conversationId,
+			'Newer question.'
+		);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId,
+			$oldSource
+		);
+
+		$captured = [];
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$sender->method('send')
+			->willReturnCallback(
+				function (
+					$to,
+					$subject,
+					$body,
+					$inReplyTo,
+					$references,
+					$messageId
+				) use (&$captured): array {
+					$captured = [
+						'in_reply_to' => $inReplyTo,
+						'references' => $references,
+						'message_id' => $messageId
+					];
+					return [
+						'provider_message_id' =>
+							$messageId
+					];
+				}
+			);
+
+		$result = $this->sendService(
+			$conversationId,
+			$sender
+		)->sendMessage($draftId);
+
+		$this->assertSame(
+			'<old@example.com>',
+			$captured['in_reply_to']
+		);
+		$this->assertSame(
+			'<root@example.com> <old@example.com>',
+			$captured['references']
+		);
+		$this->assertSame(
+			$captured['message_id'],
+			$result['provider_message_id']
+		);
+
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT * FROM sales_messages WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		));
+		$this->assertSame('SENT', $row['status']);
+		$this->assertSame(
+			'<old@example.com>',
+			$row['in_reply_to_provider_message_id']
+		);
+		$this->assertSame(
+			'<root@example.com> <old@example.com>',
+			$row['email_references']
+		);
+		$this->assertNotNull($row['sent_at']);
+	}
+
+	public function testConfirmedFailureReturnsToApproved(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$sender->method('send')
+			->willThrowException(
+				new \App\AiSales\EmailSendConfirmedFailureException(
+					'failed before acceptance'
+				)
+			);
+
+		try {
+			$this->sendService(
+				$conversationId,
+				$sender
+			)->sendMessage($draftId);
+			$this->fail('Confirmed failure must propagate.');
+		} catch (
+			\App\AiSales\EmailSendConfirmedFailureException $e
+		) {
+			$this->assertTrue(true);
+		}
+
+		$status = pg_fetch_result(pg_query_params(
+			self::$connection,
+			'SELECT status FROM sales_messages WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		), 0, 0);
+		$this->assertSame('APPROVED', $status);
+	}
+
+	public function testUncertainSendIsParkedAndResolvedManually(): void
+	{
+		pg_query(
+			self::$connection,
+			"INSERT INTO users (name) VALUES ('Admin')"
+		);
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$sender->method('send')
+			->willThrowException(
+				new \App\AiSales\EmailSendUncertainException(
+					'outcome uncertain'
+				)
+			);
+
+		$service = $this->sendService(
+			$conversationId,
+			$sender
+		);
+
+		try {
+			$service->sendMessage($draftId);
+			$this->fail('Uncertain failure must propagate.');
+		} catch (
+			\App\AiSales\EmailSendUncertainException $e
+		) {
+			$this->assertTrue(true);
+		}
+
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$this->assertFalse(
+			$repository->claimForSend($draftId, 'retry')
+		);
+
+		$this->assertTrue(
+			$service->resolveUncertainSend(
+				$draftId,
+				true,
+				'<found@allstockcontrol.com>',
+				1,
+				'Verified in provider Sent folder.'
+			)
+		);
+
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT status, provider_message_id FROM ' .
+			'sales_messages WHERE sales_message_id = $1',
+			[$draftId]
+		));
+		$this->assertSame('SENT', $row['status']);
+		$this->assertSame(
+			'<found@allstockcontrol.com>',
+			$row['provider_message_id']
+		);
+	}
+
+	public function testStaleSendingRecoversToUncertain(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		// Simulate crashed worker: claim on another
+		// session, then close it (lock released).
+		$crashed = self::connect();
+		$GLOBALS['sql'] = $crashed;
+		$repository->claimForSend($draftId, 'crashed');
+		$GLOBALS['sql'] = self::$connection;
+		pg_close($crashed);
+
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'send_claimed_at = CURRENT_TIMESTAMP ' .
+			'- INTERVAL \'1000 seconds\' WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		);
+
+		$this->assertSame(
+			1,
+			$repository->recoverStaleSending()
+		);
+
+		$status = pg_fetch_result(pg_query_params(
+			self::$connection,
+			'SELECT status FROM sales_messages WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		), 0, 0);
+		$this->assertSame('SEND_UNCERTAIN', $status);
+	}
+
+	public function testProviderMessageIdIsUnique(): void
+	{
+		$conversationId = $this->insertConversation();
+		$first = $this->insertInbound($conversationId);
+		$second = $this->insertInbound($conversationId);
+
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'provider_message_id = $2 WHERE ' .
+			'sales_message_id = $1',
+			[$first, '<dup@example.com>']
+		);
+
+		$rejected = false;
+		try {
+			@pg_query_params(
+				self::$connection,
+				'UPDATE sales_messages SET ' .
+				'provider_message_id = $2 WHERE ' .
+				'sales_message_id = $1',
+				[$second, '<dup@example.com>']
+			);
+			$rejected = pg_last_error(
+				self::$connection
+			) !== '';
+		} catch (Throwable $e) {
+			$rejected = true;
+		}
+
+		$this->assertTrue($rejected);
+	}
+
+	public function testClaimPersistedBeforeSmtpWithoutOpenTransaction(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$other = self::connect();
+		$observed = [];
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$sender->method('send')
+			->willReturnCallback(
+				function (
+					$to,
+					$subject,
+					$body,
+					$inReplyTo,
+					$references,
+					$messageId
+				) use ($other, $draftId, &$observed): array {
+					// Claim must be visible, committed,
+					// from an independent connection
+					// while SMTP runs.
+					$row = pg_fetch_assoc(
+						pg_query_params(
+							$other,
+							'SELECT status, ' .
+							'provider_message_id FROM ' .
+							'sales_messages WHERE ' .
+							'sales_message_id = $1',
+							[$draftId]
+						)
+					);
+					$observed = $row;
+					$observed['message_id'] = $messageId;
+
+					$tx = pg_query(
+						self::$connection,
+						'SELECT ' .
+						'pg_current_xact_id_if_assigned()'
+					);
+					$observed['open_transaction'] =
+						pg_fetch_result($tx, 0, 0);
+
+					return [
+						'provider_message_id' =>
+							$messageId
+					];
+				}
+			);
+
+		try {
+			$this->sendService(
+				$conversationId,
+				$sender
+			)->sendMessage($draftId);
+		} finally {
+			pg_close($other);
+		}
+
+		$this->assertSame(
+			'SENDING',
+			$observed['status']
+		);
+		$this->assertSame(
+			$observed['message_id'],
+			$observed['provider_message_id']
+		);
+		$this->assertNull(
+			$observed['open_transaction']
+		);
+	}
+
+	public function testInvalidExplicitSourceIsNotSentStandalone(): void
+	{
+		$conversationId = $this->insertConversation();
+		$otherConversation = $this->insertConversation();
+		$foreignSource = $this->insertInbound(
+			$otherConversation
+		);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId,
+			$foreignSource
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$sender->expects($this->never())->method('send');
+
+		$this->expectException(
+			\App\AiSales\DraftGenerationDefinitiveException::class
+		);
+
+		$this->sendService(
+			$conversationId,
+			$sender
+		)->sendMessage($draftId);
+	}
+
+	public function testNormalizedDuplicateProviderIdRejected(): void
+	{
+		$conversationId = $this->insertConversation();
+		$first = $this->insertInbound($conversationId);
+		$second = $this->insertInbound($conversationId);
+
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'provider_message_id = $2 WHERE ' .
+			'sales_message_id = $1',
+			[$first, '<same@example.com>']
+		);
+
+		$rejected = false;
+		try {
+			@pg_query_params(
+				self::$connection,
+				'UPDATE sales_messages SET ' .
+				'provider_message_id = $2 WHERE ' .
+				'sales_message_id = $1',
+				[$second, 'same@example.com']
+			);
+			$rejected = pg_last_error(
+				self::$connection
+			) !== '';
+		} catch (Throwable $e) {
+			$rejected = true;
+		}
+
+		$this->assertTrue($rejected);
+	}
+
+	public function testConcurrentResolutionOnlyOneWins(): void
+	{
+		pg_query(
+			self::$connection,
+			"INSERT INTO users (name) VALUES ('Admin')"
+		);
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$repository->claimForSend($draftId, 'token');
+		$repository->failSend(
+			$draftId,
+			'token',
+			'uncertain',
+			true
+		);
+
+		$this->assertTrue(
+			$repository->resolveUncertainSend(
+				$draftId,
+				true,
+				null,
+				1,
+				'Provider log confirms acceptance.'
+			)
+		);
+		$this->assertFalse(
+			$repository->resolveUncertainSend(
+				$draftId,
+				false,
+				null,
+				1,
+				'Second resolution attempt.'
+			)
+		);
+
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT status, send_resolved_by_user_id, ' .
+			'send_resolution_evidence FROM ' .
+			'sales_messages WHERE sales_message_id = $1',
+			[$draftId]
+		));
+		$this->assertSame('SENT', $row['status']);
+		$this->assertSame(
+			'Provider log confirms acceptance.',
+			$row['send_resolution_evidence']
+		);
+	}
+
+	public function testApproveCannotResurrectUncertainSend(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$repository->claimForSend($draftId, 'token');
+		$repository->failSend(
+			$draftId,
+			'token',
+			'uncertain',
+			true
+		);
+
+		$this->expectException(RuntimeException::class);
+		$repository->approve($draftId, 1);
+	}
+
+	public function testAnchorResolutionRejectsAmbiguity(): void
+	{
+		$firstConversation = $this->insertConversation();
+		$secondConversation = $this->insertConversation();
+
+		$makeSent = function (
+			int $conversationId,
+			string $providerId
+		): int {
+			$id = $this->insertApprovedDraft(
+				$conversationId
+			);
+			pg_query_params(
+				self::$connection,
+				'UPDATE sales_messages SET ' .
+				'status = \'SENT\', ' .
+				'provider_message_id = $2 WHERE ' .
+				'sales_message_id = $1',
+				[$id, $providerId]
+			);
+			return $id;
+		};
+
+		$makeSent(
+			$firstConversation,
+			'<one@example.com>'
+		);
+		$makeSent(
+			$secondConversation,
+			'<two@example.com>'
+		);
+		$inbound = $this->insertInbound(
+			$firstConversation
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'provider_message_id = $2 WHERE ' .
+			'sales_message_id = $1',
+			[$inbound, '<inbound@example.com>']
+		);
+
+		$processor = new \App\AiSales\SalesMailboxProcessor(
+			$this->createMock(
+				\App\AiSales\SalesMailboxClient::class
+			),
+			new \App\AiSales\SalesMessageRepository(),
+			new \App\AiSales\SalesConversationRepository(),
+			new \App\AiSales\SalesContactRepository(),
+			$this->createMock(
+				\App\AiSales\SalesMessageService::class
+			)
+		);
+
+		// Two conversations: ambiguous, no association.
+		$this->assertNull($processor->resolveAnchor(
+			'<two@example.com>',
+			'<one@example.com> <two@example.com>'
+		));
+
+		// Invalid inbound reference does not block a
+		// valid earlier sent anchor.
+		$anchor = $processor->resolveAnchor(
+			'<inbound@example.com>',
+			'<one@example.com> <inbound@example.com>'
+		);
+		$this->assertNotNull($anchor);
+		$this->assertSame(
+			$firstConversation,
+			(int)$anchor['conversation_id']
+		);
+	}
+
+	public function testActiveWorkerLockBlocksRecoveryAndResolution(): void
+	{
+		pg_query(
+			self::$connection,
+			"INSERT INTO users (name) VALUES ('Admin')"
+		);
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$repository->claimForSend($draftId, 'active');
+
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'send_claimed_at = CURRENT_TIMESTAMP ' .
+			'- INTERVAL \'1000 seconds\' WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		);
+
+		// Worker still active (lock held on this
+		// connection): recovery from another
+		// connection must not preempt it.
+		$other = self::connect();
+		$GLOBALS['sql'] = $other;
+		try {
+			$this->assertSame(
+				0,
+				$repository->recoverStaleSending()
+			);
+		} finally {
+			$GLOBALS['sql'] = self::$connection;
+			pg_close($other);
+		}
+
+		$status = pg_fetch_result(pg_query_params(
+			self::$connection,
+			'SELECT status FROM sales_messages WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		), 0, 0);
+		$this->assertSame('SENDING', $status);
+
+		$repository->failSend(
+			$draftId,
+			'active',
+			'uncertain',
+			true
+		);
+	}
+
+	public function testResolutionRequiresAdminAndEvidence(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$repository->claimForSend($draftId, 'token');
+		$repository->failSend(
+			$draftId,
+			'token',
+			'uncertain',
+			true
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$service = $this->sendService(
+			$conversationId,
+			$sender
+		);
+
+		$this->expectException(
+			InvalidArgumentException::class
+		);
+		$service->resolveUncertainSend(
+			$draftId,
+			true
+		);
+	}
+
+	public function testPostSendPendingReconcilesWithoutSmtp(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'status = \'SENT\', sent_at = NOW(), ' .
+			'post_send_pending = TRUE WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$sender->expects($this->never())->method('send');
+
+		$service = $this->sendService(
+			$conversationId,
+			$sender
+		);
+
+		$this->assertSame(
+			1,
+			$service->reconcilePostSendPending()
+		);
+
+		$pending = pg_fetch_result(pg_query_params(
+			self::$connection,
+			'SELECT post_send_pending FROM ' .
+			'sales_messages WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		), 0, 0);
+		$this->assertSame('f', $pending);
+	}
+
+
+	public function testReconciliationProducesCoherentStates(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'status = \'SENT\', sent_at = NOW(), ' .
+			'post_send_pending = TRUE WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$sender->expects($this->never())->method('send');
+
+		$service = new \App\AiSales\SalesMessageService(
+			new \App\AiSales\SalesMessageRepository(),
+			new \App\AiSales\SalesConversationRepository(),
+			new \App\AiSales\SalesLeadRepository(),
+			null,
+			null,
+			null,
+			$sender
+		);
+
+		$this->assertSame(
+			1,
+			$service->reconcilePostSendPending()
+		);
+
+		$message = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT status, post_send_pending FROM ' .
+			'sales_messages WHERE sales_message_id = $1',
+			[$draftId]
+		));
+		$this->assertSame('SENT', $message['status']);
+		$this->assertSame('f', $message['post_send_pending']);
+
+		$conversation = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT status, last_message_at FROM ' .
+			'sales_conversations WHERE ' .
+			'conversation_id = $1',
+			[$conversationId]
+		));
+		$this->assertSame(
+			'WAITING_REPLY',
+			$conversation['status']
+		);
+		$this->assertNotNull(
+			$conversation['last_message_at']
+		);
+
+		$lead = pg_fetch_assoc(pg_query(
+			self::$connection,
+			'SELECT stage, next_action, ' .
+			'last_contact_at FROM sales_leads'
+		));
+		$this->assertSame('CONTACTED', $lead['stage']);
+		$this->assertSame(
+			'Wait for reply',
+			$lead['next_action']
+		);
+		$this->assertNotNull($lead['last_contact_at']);
+	}
+
+	public function testResolutionRejectsUnauthorizedAdmin(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$repository->claimForSend($draftId, 'token');
+		$repository->failSend(
+			$draftId,
+			'token',
+			'uncertain',
+			true
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$service = $this->sendService(
+			$conversationId,
+			$sender
+		);
+
+		$this->expectException(RuntimeException::class);
+		$service->resolveUncertainSend(
+			$draftId,
+			true,
+			null,
+			999,
+			'evidence'
+		);
+	}
+	public function testLockReleasedAfterFailedClaimAndRecovery(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+
+		// Failed claim (already claimed state change):
+		$this->assertTrue(
+			$repository->claimForSend($draftId, 'a')
+		);
+		$repository->failSend($draftId, 'a', 'x', false);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'status = \'DRAFT\' WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		);
+		$this->assertFalse(
+			$repository->claimForSend($draftId, 'b')
+		);
+
+		$other = self::connect();
+		$lock = pg_query_params(
+			$other,
+			'SELECT pg_try_advisory_lock(6954, $1)',
+			[$draftId]
+		);
+		$this->assertSame(
+			't',
+			pg_fetch_result($lock, 0, 0)
+		);
+		pg_query_params(
+			$other,
+			'SELECT pg_advisory_unlock(6954, $1)',
+			[$draftId]
+		);
+		pg_close($other);
+
+		// Recovery of abandoned SENDING must not
+		// leave locks retained.
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'status = \'SENDING\', ' .
+			'send_claimed_at = CURRENT_TIMESTAMP ' .
+			'- INTERVAL \'1000 seconds\' WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		);
+		$this->assertSame(
+			1,
+			$repository->recoverStaleSending()
+		);
+		$other = self::connect();
+		$lock = pg_query_params(
+			$other,
+			'SELECT pg_try_advisory_lock(6954, $1)',
+			[$draftId]
+		);
+		$this->assertSame(
+			't',
+			pg_fetch_result($lock, 0, 0)
+		);
+		pg_query_params(
+			$other,
+			'SELECT pg_advisory_unlock(6954, $1)',
+			[$draftId]
+		);
+		pg_close($other);
+	}
+
+	public function testResolutionUsesKnownAcceptanceDate(): void
+	{
+		pg_query(
+			self::$connection,
+			"INSERT INTO users (name) VALUES ('Admin')"
+		);
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$repository->claimForSend($draftId, 'token');
+		$repository->failSend(
+			$draftId,
+			'token',
+			'uncertain',
+			true,
+			'<id@example.com>',
+			'2026-12-01 10:00:00'
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$service = new \App\AiSales\SalesMessageService(
+			$repository,
+			new \App\AiSales\SalesConversationRepository(),
+			new \App\AiSales\SalesLeadRepository(),
+			null,
+			null,
+			null,
+			$sender,
+			static fn (int $id): bool => $id === 1
+		);
+		$this->assertTrue($service->resolveUncertainSend(
+			$draftId,
+			true,
+			'<id@example.com>',
+			1,
+			'Verified in Sent folder.'
+		));
+
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT status, sent_at, ' .
+			'smtp_accepted_at FROM sales_messages ' .
+			'WHERE sales_message_id = $1',
+			[$draftId]
+		));
+		$this->assertSame('SENT', $row['status']);
+		$this->assertSame(
+			'2026-12-01 10:00:00',
+			$row['sent_at']
+		);
+	}
+	public function testEditDraftInvalidatesApprovalAndDiscard(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+
+		$this->assertTrue($repository->editDraft(
+			$draftId,
+			'Edited text',
+			null
+		));
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT status, approved, message FROM ' .
+			'sales_messages WHERE sales_message_id = $1',
+			[$draftId]
+		));
+		$this->assertSame(
+			'PENDING_APPROVAL',
+			$row['status']
+		);
+		$this->assertSame('f', $row['approved']);
+		$this->assertSame('Edited text', $row['message']);
+
+		$this->assertTrue(
+			$repository->discardDraft($draftId)
+		);
+		$this->assertFalse(
+			$repository->editDraft($draftId, 'x', null)
+		);
+	}
+
+	public function testRetryFailedJobDoesNotDuplicate(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_ai_draft_jobs SET ' .
+			'status = \'FAILED\', attempts = 3 WHERE ' .
+			'source_inbound_message_id = $1',
+			[$sourceId]
+		);
+
+		$this->assertTrue($jobs->retryFailed($sourceId));
+		$this->assertFalse($jobs->retryFailed($sourceId));
+		$count = pg_fetch_result(pg_query_params(
+			self::$connection,
+			'SELECT COUNT(*) FROM sales_ai_draft_jobs ' .
+			'WHERE source_inbound_message_id = $1',
+			[$sourceId]
+		), 0, 0);
+		$this->assertSame('1', $count);
+	}
+}

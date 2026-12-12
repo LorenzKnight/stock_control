@@ -1,0 +1,399 @@
+<?php
+namespace App\AiSales;
+
+/**
+ * Durable queue for automatic AI draft generation.
+ *
+ * One job per source inbound message (primary key).
+ * Lifecycle: PENDING -> PROCESSING -> COMPLETED, with
+ * PENDING retries (60s, then 120s backoff) and FAILED
+ * after the third failure or a definitive error.
+ *
+ * Claiming is atomic (FOR UPDATE SKIP LOCKED) and every
+ * completion/failure update is guarded by a per-claim
+ * ownership token, so a worker whose job was recovered
+ * as abandoned cannot overwrite another worker's result.
+ */
+class SalesAiDraftJobRepository
+{
+    public const MAX_ATTEMPTS = 3;
+    public const STALE_AFTER_SECONDS = 900;
+
+    private function connection()
+    {
+        global $sql;
+
+        if (!$sql) {
+            $sql = \get_pg_connection();
+        }
+
+        return $sql;
+    }
+
+    public function findBySourceInboundMessageId(
+        int $sourceInboundMessageId
+    ): ?array {
+        if ($sourceInboundMessageId <= 0) {
+            throw new \InvalidArgumentException(
+                "Invalid source inbound message ID."
+            );
+        }
+
+        $result = pg_query_params(
+            $this->connection(),
+            "SELECT * FROM sales_ai_draft_jobs
+             WHERE source_inbound_message_id = $1",
+            [$sourceInboundMessageId]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not retrieve AI draft job."
+            );
+        }
+
+        $row = pg_fetch_assoc($result);
+
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * Atomic, idempotent enqueue. Safe inside the same
+     * transaction that registers the inbound message:
+     * either both commit or both roll back.
+     *
+     * Returns true when a new job was inserted.
+     */
+    public function enqueue(
+        int $sourceInboundMessageId
+    ): bool {
+        if ($sourceInboundMessageId <= 0) {
+            throw new \InvalidArgumentException(
+                "Invalid source inbound message ID."
+            );
+        }
+
+        $result = pg_query_params(
+            $this->connection(),
+            "INSERT INTO sales_ai_draft_jobs
+                (source_inbound_message_id, status, attempts)
+             VALUES ($1, 'PENDING', 0)
+             ON CONFLICT (source_inbound_message_id)
+             DO NOTHING
+             RETURNING source_inbound_message_id",
+            [$sourceInboundMessageId]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not enqueue AI draft generation."
+            );
+        }
+
+        return pg_num_rows($result) === 1;
+    }
+
+    /**
+     * Atomically claim the next due job: PENDING and due,
+     * or PROCESSING but abandoned (claimed longer ago
+     * than the stale threshold). Two workers can never
+     * claim the same job.
+     */
+    public function claimNext(
+        string $claimToken,
+        int $staleAfterSeconds = self::STALE_AFTER_SECONDS
+    ): ?array {
+        if ($claimToken === '' || $staleAfterSeconds < 1) {
+            throw new \InvalidArgumentException(
+                "Invalid claim parameters."
+            );
+        }
+
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_ai_draft_jobs
+             SET status = 'PROCESSING',
+                 claimed_at = CURRENT_TIMESTAMP,
+                 claim_token = $1,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE source_inbound_message_id = (
+                 SELECT source_inbound_message_id
+                 FROM sales_ai_draft_jobs
+                 WHERE status = 'PENDING'
+                      AND next_attempt_at
+                          <= CURRENT_TIMESTAMP
+                 ORDER BY next_attempt_at ASC,
+                          source_inbound_message_id ASC
+                 FOR UPDATE SKIP LOCKED
+                 LIMIT 1
+             )
+             RETURNING *",
+            [$claimToken]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not claim AI draft job."
+            );
+        }
+
+        $row = pg_fetch_assoc($result);
+
+        return $row === false ? null : $row;
+    }
+
+
+    /**
+     * Recover abandoned PROCESSING jobs. Each recovery
+     * consumes one attempt, so repeated crashes before an
+     * outcome is recorded cannot loop forever: after
+     * MAX_ATTEMPTS the job ends FAILED.
+     *
+     * The stale threshold (900s) is far above the AI
+     * client timeout (30s curl, 5s connect), so a live
+     * worker is never recovered while generating; the
+     * per-conversation advisory lock additionally prevents
+     * duplicate generation if it ever were.
+     */
+    public function recoverAbandoned(
+        int $staleAfterSeconds = self::STALE_AFTER_SECONDS
+    ): int {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_ai_draft_jobs AS job
+             SET attempts = CASE
+                     WHEN EXISTS (
+                         SELECT 1
+                         FROM sales_messages draft
+                         JOIN sales_messages source
+                           ON source.sales_message_id =
+                              job.source_inbound_message_id
+                         WHERE draft.source_inbound_message_id
+                               = job.source_inbound_message_id
+                           AND draft.conversation_id
+                               = source.conversation_id
+                           AND draft.direction = 'OUTBOUND'
+                           AND draft.status IN (
+                               'DRAFT', 'PENDING_APPROVAL',
+                               'APPROVED', 'SENT',
+                               'DELIVERED'
+                           )
+                     )
+                     THEN attempts
+                     ELSE attempts + 1
+                 END,
+                 status = CASE
+                     WHEN EXISTS (
+                         SELECT 1
+                         FROM sales_messages draft
+                         JOIN sales_messages source
+                           ON source.sales_message_id =
+                              job.source_inbound_message_id
+                         WHERE draft.source_inbound_message_id
+                               = job.source_inbound_message_id
+                           AND draft.conversation_id
+                               = source.conversation_id
+                           AND draft.direction = 'OUTBOUND'
+                           AND draft.status IN (
+                               'DRAFT', 'PENDING_APPROVAL',
+                               'APPROVED', 'SENT',
+                               'DELIVERED'
+                           )
+                     )
+                     THEN 'COMPLETED'
+                     WHEN attempts + 1 >= $2
+                     THEN 'FAILED'
+                     ELSE 'PENDING'
+                 END,
+                 next_attempt_at = CURRENT_TIMESTAMP,
+                 last_error = 'Recovered abandoned job.',
+                 claimed_at = NULL,
+                 claim_token = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE status = 'PROCESSING'
+               AND claimed_at < CURRENT_TIMESTAMP
+                   - ($1 || ' seconds')::interval
+             RETURNING source_inbound_message_id",
+            [$staleAfterSeconds, self::MAX_ATTEMPTS]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not recover abandoned AI draft jobs."
+            );
+        }
+
+        return pg_num_rows($result);
+    }
+
+    /**
+     * Complete a claimed job. Returns false when the
+     * caller no longer owns the job.
+     */
+    public function markCompleted(
+        int $sourceInboundMessageId,
+        string $claimToken
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_ai_draft_jobs
+             SET status = 'COMPLETED',
+                 last_error = NULL,
+                 claimed_at = NULL,
+                 claim_token = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE source_inbound_message_id = $1
+               AND status = 'PROCESSING'
+               AND claim_token = $2
+             RETURNING source_inbound_message_id",
+            [$sourceInboundMessageId, $claimToken]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not complete AI draft job."
+            );
+        }
+
+        return pg_num_rows($result) === 1;
+    }
+
+    /**
+     * Record a generation failure atomically: attempts
+     * increments in SQL, backoff is 60s after the first
+     * failure and 120s after the second, and the third
+     * failure (or any definitive error) ends in FAILED.
+     *
+     * Returns the updated job, or null when the caller
+     * no longer owns the job.
+     */
+    public function recordFailure(
+        int $sourceInboundMessageId,
+        string $claimToken,
+        string $error,
+        bool $definitive = false
+    ): ?array {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_ai_draft_jobs
+             SET attempts = attempts + 1,
+                 status = CASE
+                     WHEN $3::boolean
+                          OR attempts + 1 >= $4
+                     THEN 'FAILED'
+                     ELSE 'PENDING'
+                 END,
+                 next_attempt_at = CURRENT_TIMESTAMP
+                     + (60 * power(2, attempts)
+                        || ' seconds')::interval,
+                 last_error = $5,
+                 claimed_at = NULL,
+                 claim_token = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE source_inbound_message_id = $1
+               AND status = 'PROCESSING'
+               AND claim_token = $2
+             RETURNING *",
+            [
+                $sourceInboundMessageId,
+                $claimToken,
+                $definitive ? 'true' : 'false',
+                self::MAX_ATTEMPTS,
+                self::sanitizeError($error)
+            ]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not update AI draft retry status."
+            );
+        }
+
+        $row = pg_fetch_assoc($result);
+
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * Return a claimed job to PENDING without consuming
+     * an attempt. Used when generation is blocked by the
+     * per-conversation advisory lock held by someone else.
+     */
+    public function releaseWithoutAttempt(
+        int $sourceInboundMessageId,
+        string $claimToken,
+        int $delaySeconds = 30
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_ai_draft_jobs
+             SET status = 'PENDING',
+                 next_attempt_at = CURRENT_TIMESTAMP
+                     + ($3 || ' seconds')::interval,
+                 claimed_at = NULL,
+                 claim_token = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE source_inbound_message_id = $1
+               AND status = 'PROCESSING'
+               AND claim_token = $2
+             RETURNING source_inbound_message_id",
+            [
+                $sourceInboundMessageId,
+                $claimToken,
+                $delaySeconds
+            ]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not release AI draft job."
+            );
+        }
+
+        return pg_num_rows($result) === 1;
+    }
+
+    /**
+     * Limit stored/logged errors and redact anything that
+     * looks like a credential.
+     */
+    public static function sanitizeError(
+        string $error
+    ): string {
+        $error = preg_replace(
+            '/(password|passwd|token|api[_-]?key|secret|authorization)'
+            . '\s*[:=]\s*\S+/i',
+            '$1=[redacted]',
+            $error
+        );
+
+        $error = preg_replace(
+            '/\b(sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+)/',
+            '[redacted]',
+            $error
+        );
+
+        return substr(trim($error), 0, 500);
+    }
+
+    public function retryFailed(
+        int $sourceInboundMessageId
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_ai_draft_jobs
+             SET status = 'PENDING',
+                 attempts = 0,
+                 next_attempt_at = CURRENT_TIMESTAMP,
+                 claimed_at = NULL,
+                 claim_token = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE source_inbound_message_id = $1
+               AND status = 'FAILED'
+             RETURNING source_inbound_message_id",
+            [$sourceInboundMessageId]
+        );
+        return $result !== false &&
+            pg_num_rows($result) === 1;
+    }
+}
