@@ -386,6 +386,14 @@ class SalesMessageService
 						?? null
 					);
 
+				if ($inReplyTo === null) {
+					throw new
+						DraftGenerationDefinitiveException(
+							"Source inbound message has " .
+							"no valid Message-ID."
+						);
+				}
+
 				// Historical chain fallback: when the
 				// source has no References, rebuild
 				// from its In-Reply-To.
@@ -575,8 +583,13 @@ class SalesMessageService
 			// stays SENT and cannot be resent.
 			global $sql;
 
-			if ($sql) {
-				pg_query($sql, "BEGIN");
+			if (
+				$sql &&
+				!pg_query($sql, "BEGIN")
+			) {
+				throw new \RuntimeException(
+					"Could not begin finalization."
+				);
 			}
 
 			try {
@@ -594,14 +607,27 @@ class SalesMessageService
 						"Wait for reply"
 					);
 
-				if ($sql) {
-					pg_query($sql, "COMMIT");
+				$this->repository
+					->clearPostSendPending(
+						$salesMessageId
+					);
+
+				if (
+					$sql &&
+					!pg_query($sql, "COMMIT")
+				) {
+					throw new \RuntimeException(
+						"Could not commit finalization."
+					);
 				}
 			} catch (\Throwable $e) {
 				if ($sql) {
 					pg_query($sql, "ROLLBACK");
 				}
 
+				// post_send_pending stays TRUE for
+				// scheduler reconciliation; the SENT
+				// message can never be resent.
 				error_log(
 					"[AI Sales] Send finalized but " .
 					"conversation/lead update failed " .
@@ -1844,42 +1870,159 @@ class SalesMessageService
             );
         }
 
-        // Only SEND_UNCERTAIN is resolvable, so an
-        // active SENDING worker can never be preempted
-        // by a premature manual resolution. Absence
-        // from a Sent folder alone is not proof of
-        // non-acceptance; the admin records evidence.
-        $resolved = $this->repository
-            ->resolveUncertainSend(
-                $salesMessageId,
-                $wasSent,
-                SalesEmailSender::normalizeMessageId(
-                    $providerMessageId
-                ),
-                $resolvedByUserId,
-                $evidence
+        if (
+            $resolvedByUserId === null ||
+            $resolvedByUserId <= 0 ||
+            trim((string)$evidence) === ''
+        ) {
+            throw new \InvalidArgumentException(
+                "Manual resolution requires an " .
+                "identified administrator and " .
+                "operational evidence."
+            );
+        }
+
+        // An active send worker holds this lock; a
+        // premature resolution cannot preempt it.
+        if (
+            !$this->repository->tryAcquireSendLock(
+                $salesMessageId
+            )
+        ) {
+            throw new \RuntimeException(
+                "Send is still in progress; manual " .
+                "resolution is not allowed yet."
+            );
+        }
+
+        global $sql;
+
+        try {
+            if ($sql && !pg_query($sql, "BEGIN")) {
+                throw new \RuntimeException(
+                    "Could not begin resolution."
+                );
+            }
+
+            try {
+                $resolved = $this->repository
+                    ->resolveUncertainSend(
+                        $salesMessageId,
+                        $wasSent,
+                        SalesEmailSender
+                            ::normalizeMessageId(
+                                $providerMessageId
+                            ),
+                        $resolvedByUserId,
+                        trim((string)$evidence)
+                    );
+
+                if ($resolved && $wasSent) {
+                    $message = $this->repository
+                        ->findById($salesMessageId);
+
+                    if ($message !== null) {
+                        $sentAt = (string)(
+                            $message["sent_at"]
+                            ?? date("Y-m-d H:i:s")
+                        );
+                        $conversationId = (int)(
+                            $message["conversation_id"]
+                            ?? 0
+                        );
+
+                        $this->conversationRepository
+                            ->markWaitingReplyIfNotNewer(
+                                $conversationId,
+                                $sentAt
+                            );
+
+                        $conversation = $this
+                            ->conversationRepository
+                            ->findById($conversationId);
+
+                        $leadId = (int)(
+                            $conversation[
+                                "sales_lead_id"
+                            ] ?? 0
+                        );
+
+                        if ($leadId > 0) {
+                            $this->leadRepository
+                                ->updateAfterContactIfNotAdvanced(
+                                    $leadId,
+                                    $sentAt,
+                                    null,
+                                    "Wait for reply"
+                                );
+                        }
+
+                        $this->repository
+                            ->clearPostSendPending(
+                                $salesMessageId
+                            );
+                    }
+                }
+
+                if ($sql && !pg_query($sql, "COMMIT")) {
+                    throw new \RuntimeException(
+                        "Could not commit resolution."
+                    );
+                }
+            } catch (\Throwable $e) {
+                if ($sql) {
+                    pg_query($sql, "ROLLBACK");
+                }
+                throw $e;
+            }
+
+            return $resolved;
+        } finally {
+            $this->repository->releaseSendLock(
+                $salesMessageId
+            );
+        }
+    }
+
+    /**
+     * Reconcile conversation/lead updates pending
+     * after a confirmed send. Never calls SMTP.
+     */
+    public function reconcilePostSendPending(
+        int $limit = 50
+    ): int {
+        $pending = $this->repository
+            ->findPostSendPending($limit);
+        $reconciled = 0;
+
+        foreach ($pending as $row) {
+            $messageId = (int)$row["sales_message_id"];
+            $conversationId = (int)(
+                $row["conversation_id"] ?? 0
+            );
+            $sentAt = (string)(
+                $row["sent_at"]
+                ?? date("Y-m-d H:i:s")
             );
 
-        if ($resolved && $wasSent) {
-            $message = $this->repository
-                ->findById($salesMessageId);
+            global $sql;
 
-            if ($message !== null) {
-                $now = date("Y-m-d H:i:s");
-                $conversationId = (int)(
-                    $message["conversation_id"] ?? 0
+            if ($sql && !pg_query($sql, "BEGIN")) {
+                throw new \RuntimeException(
+                    "Could not begin reconciliation."
                 );
+            }
 
+            try {
                 $this->conversationRepository
                     ->markWaitingReplyIfNotNewer(
                         $conversationId,
-                        $now
+                        $sentAt
                     );
 
                 $conversation = $this
                     ->conversationRepository
                     ->findById($conversationId);
-
                 $leadId = (int)(
                     $conversation["sales_lead_id"] ?? 0
                 );
@@ -1888,15 +2031,31 @@ class SalesMessageService
                     $this->leadRepository
                         ->updateAfterContactIfNotAdvanced(
                             $leadId,
-                            $now,
+                            $sentAt,
                             null,
                             "Wait for reply"
                         );
                 }
+
+                $this->repository
+                    ->clearPostSendPending($messageId);
+
+                if ($sql && !pg_query($sql, "COMMIT")) {
+                    throw new \RuntimeException(
+                        "Could not commit reconciliation."
+                    );
+                }
+
+                $reconciled++;
+            } catch (\Throwable $e) {
+                if ($sql) {
+                    pg_query($sql, "ROLLBACK");
+                }
+                throw $e;
             }
         }
 
-        return $resolved;
+        return $reconciled;
     }
 
 

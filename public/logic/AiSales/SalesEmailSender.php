@@ -273,9 +273,22 @@ class SalesEmailSender
 
 			// Use exactly the Message-ID persisted with
 			// the send claim before SMTP was called.
-			$mail->MessageID =
-				self::normalizeMessageId($messageId)
-				?? self::generateMessageId($fromEmail);
+			if ($messageId !== null) {
+				$normalizedMessageId =
+					self::normalizeMessageId($messageId);
+
+				if ($normalizedMessageId === null) {
+					throw new
+						EmailSendConfirmedFailureException(
+							'Invalid persisted Message-ID.'
+						);
+				}
+
+				$mail->MessageID = $normalizedMessageId;
+			} else {
+				$mail->MessageID =
+					self::generateMessageId($fromEmail);
+			}
 
 			$normalizedInReplyTo =
 				self::normalizeMessageId($inReplyTo);

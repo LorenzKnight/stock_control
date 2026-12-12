@@ -634,6 +634,23 @@ class SalesMessageRepository
         ?string $inReplyTo = null,
         ?string $references = null
     ): bool {
+        // Session advisory lock held for the whole send
+        // attempt (namespace 6954, independent from AI
+        // generation locks). Recovery and manual
+        // resolution cannot preempt an active worker.
+        $lock = pg_query_params(
+            $this->connection(),
+            "SELECT pg_try_advisory_lock(6954, $1)",
+            [$salesMessageId]
+        );
+
+        if (
+            $lock === false ||
+            pg_fetch_result($lock, 0, 0) !== 't'
+        ) {
+            return false;
+        }
+
         $result = pg_query_params(
             $this->connection(),
             "UPDATE sales_messages
@@ -643,6 +660,11 @@ class SalesMessageRepository
                  provider_message_id = $3,
                  in_reply_to_provider_message_id = $4,
                  email_references = $5,
+                 send_attempt_history =
+                     COALESCE(
+                         send_attempt_history || ' ',
+                         ''
+                     ) || COALESCE($3, ''),
                  send_error = NULL,
                  updated_at = CURRENT_TIMESTAMP
              WHERE sales_message_id = (
@@ -665,12 +687,41 @@ class SalesMessageRepository
         );
 
         if ($result === false) {
+            $this->releaseSendLock($salesMessageId);
             throw new \RuntimeException(
                 "Could not claim sales message for sending."
             );
         }
 
-        return pg_num_rows($result) === 1;
+        if (pg_num_rows($result) !== 1) {
+            $this->releaseSendLock($salesMessageId);
+            return false;
+        }
+
+        return true;
+    }
+
+    public function releaseSendLock(
+        int $salesMessageId
+    ): void {
+        pg_query_params(
+            $this->connection(),
+            "SELECT pg_advisory_unlock(6954, $1)",
+            [$salesMessageId]
+        );
+    }
+
+    public function tryAcquireSendLock(
+        int $salesMessageId
+    ): bool {
+        $lock = pg_query_params(
+            $this->connection(),
+            "SELECT pg_try_advisory_lock(6954, $1)",
+            [$salesMessageId]
+        );
+
+        return $lock !== false &&
+            pg_fetch_result($lock, 0, 0) === 't';
     }
 
     public function completeSend(
@@ -692,6 +743,7 @@ class SalesMessageRepository
                  send_claimed_at = NULL,
                  send_claim_token = NULL,
                  send_error = NULL,
+                 post_send_pending = TRUE,
                  updated_at = CURRENT_TIMESTAMP
              WHERE sales_message_id = $1
                AND status = 'SENDING'
@@ -713,7 +765,10 @@ class SalesMessageRepository
             );
         }
 
-        return pg_num_rows($result) === 1;
+        $completed = pg_num_rows($result) === 1;
+        $this->releaseSendLock($salesMessageId);
+
+        return $completed;
     }
 
     /**
@@ -761,7 +816,10 @@ class SalesMessageRepository
             );
         }
 
-        return pg_num_rows($result) === 1;
+        $updated = pg_num_rows($result) === 1;
+        $this->releaseSendLock($salesMessageId);
+
+        return $updated;
     }
 
     /**
@@ -784,6 +842,9 @@ class SalesMessageRepository
              WHERE status = 'SENDING'
                AND send_claimed_at < CURRENT_TIMESTAMP
                    - ($1 || ' seconds')::interval
+               AND pg_try_advisory_lock(
+                   6954, sales_message_id
+               )
              RETURNING sales_message_id",
             [$staleAfterSeconds]
         );
@@ -794,7 +855,15 @@ class SalesMessageRepository
             );
         }
 
-        return pg_num_rows($result);
+        $recovered = pg_fetch_all($result) ?: [];
+
+        foreach ($recovered as $row) {
+            $this->releaseSendLock(
+                (int)$row['sales_message_id']
+            );
+        }
+
+        return count($recovered);
     }
 
     /**
@@ -819,9 +888,14 @@ class SalesMessageRepository
                  ),
                  sent_at = CASE WHEN $2::boolean
                      THEN COALESCE(
-                         sent_at, CURRENT_TIMESTAMP
+                         sent_at,
+                         send_claimed_at,
+                         CURRENT_TIMESTAMP
                      )
                      ELSE sent_at END,
+                 post_send_pending = CASE
+                     WHEN $2::boolean THEN TRUE
+                     ELSE post_send_pending END,
                  send_error = NULL,
                  send_resolved_by_user_id = $4,
                  send_resolved_at = CURRENT_TIMESTAMP,
@@ -848,5 +922,47 @@ class SalesMessageRepository
         }
 
         return pg_num_rows($result) === 1;
+    }
+
+    public function findPostSendPending(
+        int $limit = 50
+    ): array {
+        $result = pg_query_params(
+            $this->connection(),
+            "SELECT sales_message_id, conversation_id,
+                    sent_at
+             FROM sales_messages
+             WHERE post_send_pending = TRUE
+               AND status IN ('SENT', 'DELIVERED')
+             ORDER BY sent_at ASC
+             LIMIT $1",
+            [$limit]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not list post-send pending."
+            );
+        }
+
+        return pg_fetch_all($result) ?: [];
+    }
+
+    public function clearPostSendPending(
+        int $salesMessageId
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_messages
+             SET post_send_pending = FALSE,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE sales_message_id = $1
+               AND post_send_pending = TRUE
+             RETURNING sales_message_id",
+            [$salesMessageId]
+        );
+
+        return $result !== false &&
+            pg_num_rows($result) === 1;
     }
 }

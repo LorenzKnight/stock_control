@@ -235,7 +235,7 @@ class SalesConversationRepository
 			 WHERE conversation_id = $1
 			   AND (
 			       last_message_at IS NULL
-			       OR last_message_at <= $2
+			       OR last_message_at < $2
 			   )
 			 RETURNING conversation_id",
 			[$conversationId, $lastMessageAt]
