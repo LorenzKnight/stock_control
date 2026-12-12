@@ -11,4 +11,8 @@ down:
 	docker compose down
 
 migrate:
-	cat ./.conf/postgresql/postgresql-dump.sql | docker compose exec -T postgres-db psql --user=admin stock_control_db
+	@if [ "$$(docker compose exec -T postgres-db psql -U admin -d stock_control_db -At -v ON_ERROR_STOP=1 -c "SELECT to_regclass('public.users') IS NOT NULL;")" = "f" ]; then \
+		echo "Initializing database schema..."; \
+		docker compose exec -T postgres-db psql -U admin -d stock_control_db -v ON_ERROR_STOP=1 < .conf/postgresql/postgresql-dump.sql; \
+	fi
+	./bin/migrate-database.sh docker
