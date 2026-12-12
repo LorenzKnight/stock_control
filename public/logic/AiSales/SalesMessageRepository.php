@@ -4,6 +4,8 @@ namespace App\AiSales;
 
 class SalesMessageRepository
 {
+    private array $heldSendLocks = [];
+
 	public function findByConversationId(
 		int $conversationId
 	): array {
@@ -699,12 +701,18 @@ class SalesMessageRepository
             return false;
         }
 
+        $this->heldSendLocks[$salesMessageId] = true;
+
         return true;
     }
 
     public function releaseSendLock(
         int $salesMessageId
     ): void {
+        if (empty($this->heldSendLocks[$salesMessageId])) {
+            return;
+        }
+        unset($this->heldSendLocks[$salesMessageId]);
         // After a SQL error the transaction is aborted
         // and every command is ignored; roll back first
         // so the unlock actually executes.
@@ -731,8 +739,14 @@ class SalesMessageRepository
             [$salesMessageId]
         );
 
-        return $lock !== false &&
+        $acquired = $lock !== false &&
             pg_fetch_result($lock, 0, 0) === 't';
+
+        if ($acquired) {
+            $this->heldSendLocks[$salesMessageId] = true;
+        }
+
+        return $acquired;
     }
 
     public function completeSend(
@@ -772,6 +786,7 @@ class SalesMessageRepository
         );
 
         if ($result === false) {
+            $this->releaseSendLock($salesMessageId);
             throw new \RuntimeException(
                 "Could not persist sent sales message."
             );
@@ -794,7 +809,8 @@ class SalesMessageRepository
         string $claimToken,
         string $error,
         bool $uncertain,
-        ?string $providerMessageId = null
+        ?string $providerMessageId = null,
+        ?string $smtpAcceptedAt = null
     ): bool {
         $result = pg_query_params(
             $this->connection(),
@@ -804,6 +820,9 @@ class SalesMessageRepository
                      ELSE 'APPROVED' END,
                  provider_message_id = COALESCE(
                      $5, provider_message_id
+                 ),
+                 smtp_accepted_at = COALESCE(
+                     $6, smtp_accepted_at
                  ),
                  send_error = $3,
                  send_claimed_at = NULL,
@@ -818,11 +837,13 @@ class SalesMessageRepository
                 $claimToken,
                 substr($error, 0, 500),
                 $uncertain ? 'true' : 'false',
-                $providerMessageId
+                $providerMessageId,
+                $smtpAcceptedAt
             ]
         );
 
         if ($result === false) {
+            $this->releaseSendLock($salesMessageId);
             throw new \RuntimeException(
                 "Could not update sales message send state."
             );
@@ -941,7 +962,8 @@ class SalesMessageRepository
         $result = pg_query_params(
             $this->connection(),
             "SELECT sales_message_id, conversation_id,
-                    sent_at
+                    sent_at, smtp_accepted_at,
+                    send_attempt_started_at
              FROM sales_messages
              WHERE post_send_pending = TRUE
                AND status IN ('SENT', 'DELIVERED')

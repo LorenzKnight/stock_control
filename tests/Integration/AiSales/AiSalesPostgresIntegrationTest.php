@@ -2293,13 +2293,45 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$sender = $this->createMock(
 			\App\AiSales\SalesEmailSender::class
 		);
-		$service = $this->sendService(
-			$conversationId,
+		$sender->expects($this->never())->method('send');
+
+		$service = new \App\AiSales\SalesMessageService(
+			new \App\AiSales\SalesMessageRepository(),
+			new \App\AiSales\SalesConversationRepository(),
+			new \App\AiSales\SalesLeadRepository(),
+			null,
+			null,
+			null,
 			$sender
 		);
+
 		$this->assertSame(
 			1,
 			$service->reconcilePostSendPending()
+		);
+
+		$message = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT status, post_send_pending FROM ' .
+			'sales_messages WHERE sales_message_id = $1',
+			[$draftId]
+		));
+		$this->assertSame('SENT', $message['status']);
+		$this->assertSame('f', $message['post_send_pending']);
+
+		$conversation = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT status, last_message_at FROM ' .
+			'sales_conversations WHERE ' .
+			'conversation_id = $1',
+			[$conversationId]
+		));
+		$this->assertSame(
+			'WAITING_REPLY',
+			$conversation['status']
+		);
+		$this->assertNotNull(
+			$conversation['last_message_at']
 		);
 
 		$lead = pg_fetch_assoc(pg_query(
@@ -2307,29 +2339,12 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			'SELECT stage, next_action, ' .
 			'last_contact_at FROM sales_leads'
 		));
-		// Lead repository is mocked in sendService;
-		// verify stage argument via real repository:
-		$leadRepo =
-			new \App\AiSales\SalesLeadRepository();
-		$leadId = (int)pg_fetch_result(pg_query(
-			self::$connection,
-			'SELECT sales_lead_id FROM sales_leads'
-		), 0, 0);
-		$leadRepo->updateAfterContactIfNotAdvanced(
-			$leadId,
-			date('Y-m-d H:i:s', time() + 60),
-			'CONTACTED',
-			'Wait for reply'
-		);
-		$lead = pg_fetch_assoc(pg_query(
-			self::$connection,
-			'SELECT stage, next_action FROM sales_leads'
-		));
 		$this->assertSame('CONTACTED', $lead['stage']);
 		$this->assertSame(
 			'Wait for reply',
 			$lead['next_action']
 		);
+		$this->assertNotNull($lead['last_contact_at']);
 	}
 
 	public function testResolutionRejectsUnauthorizedAdmin(): void

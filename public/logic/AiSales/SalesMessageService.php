@@ -536,7 +536,8 @@ class SalesMessageService
 						"failed; manual resolution " .
 						"required.",
 						true,
-						$providerMessageId
+						$providerMessageId,
+						$now
 					);
 				} catch (\Throwable $ignored) {
 					// Stale SENDING recovery will park
@@ -1956,20 +1957,27 @@ class SalesMessageService
                         ->findById($salesMessageId);
 
                     if ($message !== null) {
-                        $sentAt = (string)(
-                            $message["sent_at"]
-                            ?? date("Y-m-d H:i:s")
-                        );
+                        // Unknown send date: use the
+                        // attempt start only as ordering
+                        // reference, never as sent_at.
+                        $sentAt = $message["sent_at"]
+                            ?? $message["smtp_accepted_at"]
+                            ?? $message[
+                                "send_attempt_started_at"
+                            ]
+                            ?? null;
                         $conversationId = (int)(
                             $message["conversation_id"]
                             ?? 0
                         );
 
-                        $this->conversationRepository
-                            ->markWaitingReplyIfNotNewer(
-                                $conversationId,
-                                $sentAt
-                            );
+                        if ($sentAt !== null) {
+                            $this->conversationRepository
+                                ->markWaitingReplyIfNotNewer(
+                                    $conversationId,
+                                    (string)$sentAt
+                                );
+                        }
 
                         $conversation = $this
                             ->conversationRepository
@@ -1981,11 +1989,11 @@ class SalesMessageService
                             ] ?? 0
                         );
 
-                        if ($leadId > 0) {
+                        if ($leadId > 0 && $sentAt !== null) {
                             $this->leadRepository
                                 ->updateAfterContactIfNotAdvanced(
                                     $leadId,
-                                    $sentAt,
+                                    (string)$sentAt,
                                     "CONTACTED",
                                     "Wait for reply"
                                 );
@@ -2034,10 +2042,10 @@ class SalesMessageService
             $conversationId = (int)(
                 $row["conversation_id"] ?? 0
             );
-            $sentAt = (string)(
-                $row["sent_at"]
-                ?? date("Y-m-d H:i:s")
-            );
+            $sentAt = $row["sent_at"]
+                ?? $row["smtp_accepted_at"]
+                ?? $row["send_attempt_started_at"]
+                ?? null;
 
             global $sql;
 
@@ -2048,11 +2056,13 @@ class SalesMessageService
             }
 
             try {
-                $this->conversationRepository
-                    ->markWaitingReplyIfNotNewer(
-                        $conversationId,
-                        $sentAt
-                    );
+                if ($sentAt !== null) {
+                    $this->conversationRepository
+                        ->markWaitingReplyIfNotNewer(
+                            $conversationId,
+                            (string)$sentAt
+                        );
+                }
 
                 $conversation = $this
                     ->conversationRepository
@@ -2061,11 +2071,11 @@ class SalesMessageService
                     $conversation["sales_lead_id"] ?? 0
                 );
 
-                if ($leadId > 0) {
+                if ($leadId > 0 && $sentAt !== null) {
                     $this->leadRepository
                         ->updateAfterContactIfNotAdvanced(
                             $leadId,
-                            $sentAt,
+                            (string)$sentAt,
                             "CONTACTED",
                             "Wait for reply"
                         );
