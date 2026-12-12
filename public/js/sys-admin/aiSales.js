@@ -3144,7 +3144,7 @@ window.loadAiSales = async function () {
 												Approve
 											</button>
 												<button type="button" class="edit-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">Edit</button>
-												<button type="button" class="regenerate-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}" >Regenerate</button><button type="button" class="discard-sales-message-btn" data-message-id="${message.sales_message_id}">Discard</button>
+												<button type="button" class="regenerate-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}" >Regenerate</button><button type="button" class="discard-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}" >Discard</button>
 												${message.possibly_stale ? '<p><small>Warning: a newer inbound message exists. Review before sending.</small></p>' : ''}
 										</div>
 									`

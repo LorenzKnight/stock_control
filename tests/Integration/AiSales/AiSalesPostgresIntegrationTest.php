@@ -2651,4 +2651,58 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$draftId, $adminId, $this->versionOf($draftId)
 		);
 	}
+	public function testRegenerateDraftPreservesSource(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'source_inbound_message_id = $2 WHERE ' .
+			'sales_message_id = $1',
+			[$draftId, $sourceId]
+		);
+		$agent = $this->createMock(
+			\App\AiSales\AiSalesAgentClient::class
+		);
+		$agent->expects($this->once())
+			->method('generateReply')
+			->willReturn([
+				'message' => 'Regenerated text',
+				'subject' => 'Re',
+				'model' => 'test'
+			]);
+		$service = new \App\AiSales\SalesMessageService(
+			new \App\AiSales\SalesMessageRepository(),
+			new \App\AiSales\SalesConversationRepository(),
+			new \App\AiSales\SalesLeadRepository(),
+			null,
+			null,
+			$agent
+		);
+		// Stale version rejected before AI.
+		$this->assertFalse($service->regenerateDraft(
+			$draftId, '2000-01-01 00:00:00'
+		));
+		$this->assertTrue($service->regenerateDraft(
+			$draftId, $this->versionOf($draftId)
+		));
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT message, status, approved, ' .
+			'source_inbound_message_id FROM ' .
+			'sales_messages WHERE sales_message_id = $1',
+			[$draftId]
+		));
+		$this->assertSame('Regenerated text', $row['message']);
+		$this->assertSame('PENDING_APPROVAL', $row['status']);
+		$this->assertSame('f', $row['approved']);
+		$this->assertSame(
+			(string)$sourceId,
+			$row['source_inbound_message_id']
+		);
+	}
 }
