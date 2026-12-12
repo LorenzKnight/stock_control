@@ -1639,87 +1639,10 @@ class SalesMessageService
 				);
 
 
-			$messageContext = [];
-
-			foreach ($messages as $message) {
-				$direction =
-					(string)(
-						$message["direction"]
-							?? ''
-					);
-
-				$status =
-					(string)(
-						$message["status"]
-							?? ''
-					);
-
-
-				if (
-					$direction === "OUTBOUND" &&
-					!in_array(
-						$status,
-						[
-							"SENT",
-							"DELIVERED"
-						],
-						true
-					)
-				) {
-					continue;
-				}
-
-				if ($direction === "OUTBOUND") {
-					// A draft created before the source message
-					// but sent after it was not part of the
-					// conversation when the source arrived.
-					// Compare the effective send time, not the
-					// creation time.
-					$sentAt = $message["sent_at"] ?? null;
-					$sourceCreatedAt =
-						$sourceMessage["created_at"] ?? null;
-
-					if (
-						$sentAt !== null &&
-						$sourceCreatedAt !== null &&
-						strtotime((string)$sentAt) >
-							strtotime((string)$sourceCreatedAt)
-					) {
-						continue;
-					}
-				}
-
-
-				if (
-					$direction === "INBOUND" &&
-					$status !== "RECEIVED"
-				) {
-					continue;
-				}
-
-
-				$messageContext[] = [
-					"direction" =>
-						$direction,
-
-					"sender_type" =>
-						(string)(
-							$message["sender_type"]
-								?? ''
-						),
-
-					"subject" =>
-						$message["subject"]
-							?? null,
-
-					"message" =>
-						(string)(
-							$message["message"]
-								?? ''
-						)
-				];
-			}
-
+			$messageContext = $this->buildDraftMessageContext(
+				$messages,
+				$sourceMessage ?? null
+			);
 
 			if (empty($messageContext)) {
 				throw new \Exception(
@@ -2217,8 +2140,10 @@ class SalesMessageService
 					$contact,
 					$lead,
 					$conversation,
-					$messages
-				));
+					$this->buildDraftMessageContext(
+					$messages,
+					$source
+				)));
 			return $this->repository->editDraft(
 				$salesMessageId,
 				(string)$generated["message"],
@@ -2309,5 +2234,93 @@ class SalesMessageService
 		"messages" =>
 			$messageContext
 	];
+	}
+	private function buildDraftMessageContext(
+		array $messages,
+		?array $sourceMessage
+	): array {
+	$messageContext = [];
+
+	foreach ($messages as $message) {
+		$direction =
+			(string)(
+				$message["direction"]
+					?? ''
+			);
+
+		$status =
+			(string)(
+				$message["status"]
+					?? ''
+			);
+
+
+		if (
+			$direction === "OUTBOUND" &&
+			!in_array(
+				$status,
+				[
+					"SENT",
+					"DELIVERED"
+				],
+				true
+			)
+		) {
+			continue;
+		}
+
+		if ($direction === "OUTBOUND") {
+			// A draft created before the source message
+			// but sent after it was not part of the
+			// conversation when the source arrived.
+			// Compare the effective send time, not the
+			// creation time.
+			$sentAt = $message["sent_at"] ?? null;
+			$sourceCreatedAt =
+				$sourceMessage["created_at"] ?? null;
+
+			if (
+				$sentAt !== null &&
+				$sourceCreatedAt !== null &&
+				strtotime((string)$sentAt) >
+					strtotime((string)$sourceCreatedAt)
+			) {
+				continue;
+			}
+		}
+
+
+		if (
+			$direction === "INBOUND" &&
+			$status !== "RECEIVED"
+		) {
+			continue;
+		}
+
+
+		$messageContext[] = [
+			"direction" =>
+				$direction,
+
+			"sender_type" =>
+				(string)(
+					$message["sender_type"]
+						?? ''
+				),
+
+			"subject" =>
+				$message["subject"]
+					?? null,
+
+			"message" =>
+				(string)(
+					$message["message"]
+						?? ''
+				)
+		];
+	}
+
+
+		return $messageContext;
 	}
 }
