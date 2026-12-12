@@ -77,9 +77,17 @@ try {
 			$leadRepository
 		);
 
+	$expectedUpdatedAt =
+		$_POST["expected_updated_at"] ?? "";
+	if ($expectedUpdatedAt === "") {
+		throw new InvalidArgumentException(
+			"expected_updated_at is required."
+		);
+	}
 	$service->approveMessage(
 		$salesMessageId,
-		$userId
+		$userId,
+		$expectedUpdatedAt
 	);
 
 	try {

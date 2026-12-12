@@ -2858,6 +2858,9 @@ window.loadAiSales = async function () {
 		salesCompanyId,
 		salesContactId = null
 	) {
+		if (aiSalesEditingMessageId) {
+			return; // protect draft being edited
+		}
 		const messagesContainer = document.getElementById(`ai-sales-messages-${conversationId}`);
 
 		if (!messagesContainer) {
@@ -4300,6 +4303,11 @@ document.addEventListener('click', async (e) => {
 			'<button type="button" ' +
 			'class="cancel-draft-edit-btn">Cancel</button>';
 		container.appendChild(editor);
+		editor.querySelector('textarea').value =
+			container.querySelector(
+				'.ai-sales-message-text')?.textContent || '';
+		aiSalesEditingMessageId =
+			editBtn.dataset.messageId;
 		editor.querySelector('textarea').focus();
 		return;
 	}

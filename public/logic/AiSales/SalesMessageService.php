@@ -167,7 +167,8 @@ class SalesMessageService
 
 
 	public function sendMessage(
-		int $salesMessageId
+		int $salesMessageId,
+		?string $expectedUpdatedAt = null
 	): array {
 		if ($salesMessageId <= 0) {
 			throw new \InvalidArgumentException(
@@ -484,7 +485,8 @@ class SalesMessageService
 					$claimToken,
 					$providerMessageId,
 					$inReplyTo,
-					$references
+					$references,
+					$expectedUpdatedAt
 				)
 			) {
 				throw new \RuntimeException(
@@ -2147,7 +2149,8 @@ class SalesMessageService
 
     public function approveMessage(
 		int $salesMessageId,
-		int $approvedByUserId
+		int $approvedByUserId,
+		?string $expectedUpdatedAt = null
 	): void {
 		if ($salesMessageId <= 0) {
 			throw new \InvalidArgumentException(
@@ -2192,7 +2195,8 @@ class SalesMessageService
 
 		$this->repository->approve(
 			$salesMessageId,
-			$approvedByUserId
+			$approvedByUserId,
+			$expectedUpdatedAt
 		);
 	}
 }
