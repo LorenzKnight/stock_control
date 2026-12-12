@@ -3124,6 +3124,8 @@ window.loadAiSales = async function () {
 											>
 												Approve
 											</button>
+												<button type="button" class="discard-sales-message-btn" data-message-id="${message.sales_message_id}">Discard</button>
+												${message.possibly_stale ? '<p><small>Warning: a newer inbound message exists. Review before sending.</small></p>' : ''}
 										</div>
 									`
 									: ''
