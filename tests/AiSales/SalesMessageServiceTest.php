@@ -1861,11 +1861,11 @@ final class SalesMessageServiceTest extends TestCase
 
 		$conversationRepository
 			->expects($this->once())
-			->method('markWaitingReply')
+			->method('markWaitingReply');
 
 		$leadRepository
 			->expects($this->once())
-			->method('updateAfterContact')
+			->method('updateAfterContact');
 
 		$service =
 			new SalesMessageService(
