@@ -1,0 +1,429 @@
+<?php
+
+use App\AiSales\AiSalesAgentClient;
+use App\AiSales\SalesCompanyRepository;
+use App\AiSales\SalesContactRepository;
+use App\AiSales\SalesConversationRepository;
+use App\AiSales\SalesLeadRepository;
+use App\AiSales\SalesMessageRepository;
+use App\AiSales\SalesMessageService;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * Integration tests against a real, ephemeral PostgreSQL.
+ *
+ * These tests only run through phpunit.integration.xml, which CI
+ * executes with AI_SALES_PG_TESTS=1 and a throwaway database
+ * service. Missing configuration is a failure, never a skip, so
+ * the suite cannot be silently omitted in CI.
+ */
+final class AiSalesPostgresIntegrationTest extends TestCase
+{
+	private static $connection;
+
+	public static function setUpBeforeClass(): void
+	{
+		if (getenv('AI_SALES_PG_TESTS') !== '1') {
+			self::fail(
+				'AI_SALES_PG_TESTS=1 is required for the ' .
+				'PostgreSQL integration suite.'
+			);
+		}
+
+		self::$connection = self::connect();
+
+		$dump = file_get_contents(
+			dirname(__DIR__, 3) .
+			'/.conf/postgresql/postgresql-dump.sql'
+		);
+
+		self::assertNotFalse(
+			$dump,
+			'Could not read postgresql-dump.sql'
+		);
+
+		$result = pg_query(
+			self::$connection,
+			$dump
+		);
+
+		self::assertNotFalse(
+			$result,
+			'Schema dump failed: ' .
+			pg_last_error(self::$connection)
+		);
+	}
+
+	protected function setUp(): void
+	{
+		$result = pg_query(
+			self::$connection,
+			'TRUNCATE sales_ai_draft_jobs, ' .
+			'sales_message_reads, sales_messages, ' .
+			'sales_activities, sales_conversations, ' .
+			'sales_leads, sales_contacts, ' .
+			'sales_companies, users ' .
+			'RESTART IDENTITY CASCADE'
+		);
+
+		$this->assertNotFalse(
+			$result,
+			pg_last_error(self::$connection)
+		);
+
+		$GLOBALS['sql'] = self::$connection;
+	}
+
+	private static function connect()
+	{
+		$host = getenv('AI_SALES_PG_HOST') ?: '127.0.0.1';
+		$port = getenv('AI_SALES_PG_PORT') ?: '5432';
+		$dbname = getenv('AI_SALES_PG_DB')
+			?: 'allstockcontrol_test';
+		$user = getenv('AI_SALES_PG_USER') ?: 'postgres';
+		$password = getenv('AI_SALES_PG_PASSWORD')
+			?: 'postgres';
+
+		$connection = pg_connect(
+			"host={$host} port={$port} dbname={$dbname} " .
+			"user={$user} password={$password}"
+		);
+
+		self::assertNotFalse(
+			$connection,
+			'Could not connect to the test PostgreSQL.'
+		);
+
+		return $connection;
+	}
+
+	private function insertConversation(): int
+	{
+		$companyId = $this->insertReturningId(
+			"INSERT INTO sales_companies (company_name) " .
+			"VALUES ('Integration AB') " .
+			'RETURNING sales_company_id'
+		);
+
+		$leadId = $this->insertReturningId(
+			'INSERT INTO sales_leads (sales_company_id) ' .
+			"VALUES ({$companyId}) " .
+			'RETURNING sales_lead_id'
+		);
+
+		return $this->insertReturningId(
+			'INSERT INTO sales_conversations ' .
+			'(sales_lead_id) ' .
+			"VALUES ({$leadId}) " .
+			'RETURNING conversation_id'
+		);
+	}
+
+	private function insertReturningId(string $sql): int
+	{
+		$result = pg_query(
+			self::$connection,
+			$sql
+		);
+
+		$this->assertNotFalse(
+			$result,
+			pg_last_error(self::$connection)
+		);
+
+		return (int)pg_fetch_result($result, 0, 0);
+	}
+
+	private function insertInbound(
+		int $conversationId,
+		string $message = 'Hello.'
+	): int {
+		$escaped = pg_escape_string(
+			self::$connection,
+			$message
+		);
+
+		return $this->insertReturningId(
+			'INSERT INTO sales_messages ' .
+			'(conversation_id, direction, sender_type, ' .
+			'message, status) VALUES ' .
+			"({$conversationId}, 'INBOUND', 'CONTACT', " .
+			"'{$escaped}', 'RECEIVED') " .
+			'RETURNING sales_message_id'
+		);
+	}
+
+	public function testSchemaInitializesFromDump(): void
+	{
+		$result = pg_query(
+			self::$connection,
+			"SELECT indexname FROM pg_indexes WHERE " .
+			"indexname = " .
+			"'idx_sales_messages_source_inbound_unique'"
+		);
+
+		$this->assertSame(
+			1,
+			pg_num_rows($result)
+		);
+	}
+
+	public function testUniquePartialIndexRejectsSecondDraftForSameSource(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+
+		$insertDraft = function () use (
+			$conversationId,
+			$sourceId
+		) {
+			return pg_query(
+				self::$connection,
+				'INSERT INTO sales_messages ' .
+				'(conversation_id, direction, sender_type, ' .
+				'message, status, source_inbound_message_id) ' .
+				'VALUES (' .
+				"{$conversationId}, 'OUTBOUND', 'AI', " .
+				"'Draft.', 'PENDING_APPROVAL', {$sourceId})"
+			);
+		};
+
+		$this->assertNotFalse($insertDraft());
+
+		// Suppress the expected PostgreSQL warning.
+		$second = @$insertDraft();
+
+		$this->assertFalse(
+			$second,
+			'Second draft for the same source must fail.'
+		);
+	}
+
+	public function testAdvisoryLockAcrossIndependentConnections(): void
+	{
+		$other = self::connect();
+		$conversationId = 4242;
+
+		$lock = function ($connection) use (
+			$conversationId
+		): bool {
+			$result = pg_query_params(
+				$connection,
+				'SELECT pg_try_advisory_lock(6953, $1)',
+				[$conversationId]
+			);
+
+			return pg_fetch_result($result, 0, 0) === 't';
+		};
+
+		$unlock = function ($connection) use (
+			$conversationId
+		): bool {
+			$result = pg_query_params(
+				$connection,
+				'SELECT pg_advisory_unlock(6953, $1)',
+				[$conversationId]
+			);
+
+			return pg_fetch_result($result, 0, 0) === 't';
+		};
+
+		$this->assertTrue(
+			$lock(self::$connection)
+		);
+
+		$this->assertFalse(
+			$lock($other),
+			'Second connection must not acquire a held lock.'
+		);
+
+		$this->assertTrue(
+			$unlock(self::$connection)
+		);
+
+		$this->assertTrue(
+			$lock($other),
+			'Lock must be available after explicit release.'
+		);
+
+		$this->assertTrue($unlock($other));
+		pg_close($other);
+	}
+
+	public function testAdvisoryLockReleasedWhenConnectionCloses(): void
+	{
+		$holder = self::connect();
+		$conversationId = 4343;
+
+		$result = pg_query_params(
+			$holder,
+			'SELECT pg_try_advisory_lock(6953, $1)',
+			[$conversationId]
+		);
+
+		$this->assertSame(
+			't',
+			pg_fetch_result($result, 0, 0)
+		);
+
+		pg_close($holder);
+
+		$result = pg_query_params(
+			self::$connection,
+			'SELECT pg_try_advisory_lock(6953, $1)',
+			[$conversationId]
+		);
+
+		$this->assertSame(
+			't',
+			pg_fetch_result($result, 0, 0),
+			'Closing the connection must release the lock.'
+		);
+
+		pg_query_params(
+			self::$connection,
+			'SELECT pg_advisory_unlock(6953, $1)',
+			[$conversationId]
+		);
+	}
+
+	public function testMessageOrderIsDeterministicForSameTimestamp(): void
+	{
+		$conversationId = $this->insertConversation();
+
+		foreach ([30, 10, 20] as $messageId) {
+			$result = pg_query(
+				self::$connection,
+				'INSERT INTO sales_messages ' .
+				'(sales_message_id, conversation_id, ' .
+				'direction, sender_type, message, status, ' .
+				'created_at) VALUES (' .
+				"{$messageId}, {$conversationId}, " .
+				"'INBOUND', 'CONTACT', " .
+				"'Message {$messageId}.', 'RECEIVED', " .
+				"'2026-12-12 10:00:00')"
+			);
+
+			$this->assertNotFalse(
+				$result,
+				pg_last_error(self::$connection)
+			);
+		}
+
+		$repository = new SalesMessageRepository();
+		$result = $repository->findByConversationId(
+			$conversationId
+		);
+
+		$ids = array_map(
+			fn (array $row): int =>
+				(int)$row['sales_message_id'],
+			$result['data']
+		);
+
+		$this->assertSame(
+			[10, 20, 30],
+			$ids
+		);
+	}
+
+	public function testDraftGenerationIsIdempotentInDatabase(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+
+		$conversationRepository = $this->createMock(
+			SalesConversationRepository::class
+		);
+		$conversationRepository
+			->method('findById')
+			->willReturn([
+				'conversation_id' => $conversationId,
+				'sales_lead_id' => 1,
+				'sales_contact_id' => null,
+				'channel' => 'EMAIL',
+				'subject' => 'Integration',
+				'status' => 'OPEN'
+			]);
+
+		$leadRepository = $this->createMock(
+			SalesLeadRepository::class
+		);
+		$leadRepository
+			->method('findById')
+			->willReturn([
+				'sales_lead_id' => 1,
+				'sales_company_id' => 1,
+				'primary_contact_id' => null,
+				'market' => 'LATAM',
+				'country' => 'Mexico',
+				'language' => 'es',
+				'stage' => 'NEW'
+			]);
+
+		$companyRepository = $this->createMock(
+			SalesCompanyRepository::class
+		);
+		$companyRepository
+			->method('findById')
+			->willReturn([
+				'sales_company_id' => 1,
+				'company_name' => 'Integration AB',
+				'language' => 'es'
+			]);
+
+		$contactRepository = $this->createMock(
+			SalesContactRepository::class
+		);
+
+		$agent = $this->createMock(
+			AiSalesAgentClient::class
+		);
+		$agent
+			->expects($this->once())
+			->method('generateReply')
+			->willReturn([
+				'subject' => 'Re: Hello',
+				'message' => 'Draft answer.',
+				'model' => 'integration-test'
+			]);
+
+		$service = new SalesMessageService(
+			new SalesMessageRepository(),
+			$conversationRepository,
+			$leadRepository,
+			$companyRepository,
+			$contactRepository,
+			$agent
+		);
+
+		$first = $service->generateAiDraft(
+			$conversationId,
+			$sourceId
+		);
+
+		$second = $service->generateAiDraft(
+			$conversationId,
+			$sourceId
+		);
+
+		$this->assertTrue($first['created']);
+		$this->assertFalse($second['created']);
+		$this->assertSame(
+			$first['sales_message_id'],
+			$second['sales_message_id']
+		);
+
+		$count = pg_query_params(
+			self::$connection,
+			'SELECT COUNT(*) FROM sales_messages ' .
+			'WHERE source_inbound_message_id = $1',
+			[$sourceId]
+		);
+
+		$this->assertSame(
+			'1',
+			pg_fetch_result($count, 0, 0)
+		);
+	}
+}
