@@ -1655,7 +1655,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$result = $this->sendService(
 			$conversationId,
 			$sender
-		)->sendMessage($draftId);
+		)->sendMessage($draftId, $this->versionOf($draftId));
 
 		$this->assertSame(
 			'<old@example.com>',
@@ -1709,7 +1709,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$this->sendService(
 				$conversationId,
 				$sender
-			)->sendMessage($draftId);
+			)->sendMessage($draftId, $this->versionOf($draftId));
 			$this->fail('Confirmed failure must propagate.');
 		} catch (
 			\App\AiSales\EmailSendConfirmedFailureException $e
@@ -1753,7 +1753,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 
 		try {
-			$service->sendMessage($draftId);
+			$service->sendMessage($draftId, $this->versionOf($draftId));
 			$this->fail('Uncertain failure must propagate.');
 		} catch (
 			\App\AiSales\EmailSendUncertainException $e
@@ -1919,7 +1919,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$this->sendService(
 				$conversationId,
 				$sender
-			)->sendMessage($draftId);
+			)->sendMessage($draftId, $this->versionOf($draftId));
 		} finally {
 			pg_close($other);
 		}
@@ -1961,7 +1961,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$this->sendService(
 			$conversationId,
 			$sender
-		)->sendMessage($draftId);
+		)->sendMessage($draftId, $this->versionOf($draftId));
 	}
 
 	public function testNormalizedDuplicateProviderIdRejected(): void
