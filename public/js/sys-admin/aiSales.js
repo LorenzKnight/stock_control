@@ -3123,7 +3123,7 @@ window.loadAiSales = async function () {
 											<button
 												type="button"
 												class="button-style-agree approve-sales-message-btn"
-												data-message-id="${message.sales_message_id}"
+												data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}"
 											>
 												Approve
 											</button>
@@ -3350,6 +3350,10 @@ window.loadAiSales = async function () {
 				'sales_message_id',
 				salesMessageId
 			);
+			formData.append(
+				'expected_updated_at',
+				button.dataset.updatedAt || ''
+			);
 
 			const response = await fetch(
 				'api/approve_sales_message.php',
@@ -3413,6 +3417,10 @@ window.loadAiSales = async function () {
 			formData.append(
 				'sales_message_id',
 				salesMessageId
+			);
+			formData.append(
+				'expected_updated_at',
+				button.dataset.updatedAt || ''
 			);
 
 			const response = await fetch(
@@ -4263,11 +4271,6 @@ document.addEventListener('focusin', (e) => {
 	if (e.target.matches('.ai-sales-draft-editor')) {
 		aiSalesEditingMessageId =
 			e.target.dataset.messageId;
-	}
-});
-document.addEventListener('focusout', (e) => {
-	if (e.target.matches('.ai-sales-draft-editor')) {
-		aiSalesEditingMessageId = null;
 	}
 });
 

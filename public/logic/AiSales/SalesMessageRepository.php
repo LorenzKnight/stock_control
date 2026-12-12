@@ -171,7 +171,7 @@ class SalesMessageRepository
 	public function approve(
 		int $salesMessageId,
 		int $approvedByUserId,
-		?string $expectedUpdatedAt = null
+		string $expectedUpdatedAt
 	): void {
 		// Guarded transition: SENDING, SEND_UNCERTAIN
 		// and SENT can never return to APPROVED here.
@@ -640,7 +640,7 @@ class SalesMessageRepository
         ?string $providerMessageId = null,
         ?string $inReplyTo = null,
         ?string $references = null,
-        ?string $expectedUpdatedAt = null
+        string $expectedUpdatedAt
     ): bool {
         // Session advisory lock held for the whole send
         // attempt (namespace 6954, independent from AI
@@ -690,8 +690,7 @@ class SalesMessageRepository
                    AND status = 'APPROVED'
                    AND approved = TRUE
                    AND direction = 'OUTBOUND'
-                   AND ($6::timestamp IS NULL
-                        OR updated_at = $6::timestamp)
+                   AND updated_at = $6::timestamp
                  FOR UPDATE SKIP LOCKED
              )
              RETURNING sales_message_id",

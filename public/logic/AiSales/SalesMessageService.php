@@ -168,7 +168,7 @@ class SalesMessageService
 
 	public function sendMessage(
 		int $salesMessageId,
-		?string $expectedUpdatedAt = null
+		string $expectedUpdatedAt
 	): array {
 		if ($salesMessageId <= 0) {
 			throw new \InvalidArgumentException(
@@ -2150,7 +2150,7 @@ class SalesMessageService
     public function approveMessage(
 		int $salesMessageId,
 		int $approvedByUserId,
-		?string $expectedUpdatedAt = null
+		string $expectedUpdatedAt
 	): void {
 		if ($salesMessageId <= 0) {
 			throw new \InvalidArgumentException(

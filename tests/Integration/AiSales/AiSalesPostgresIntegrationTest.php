@@ -1571,18 +1571,12 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		try {
 			pg_query(self::$connection, 'BEGIN');
 			$this->assertTrue(
-				$repository->claimForSend(
-					$draftId,
-					'worker-a'
-				)
+				$repository->claimForSend($draftId, 'worker-a', null, null, null, $this->versionOf($draftId))
 			);
 
 			$GLOBALS['sql'] = $other;
 			$this->assertFalse(
-				$repository->claimForSend(
-					$draftId,
-					'worker-b'
-				)
+				$repository->claimForSend($draftId, 'worker-b', null, null, null, $this->versionOf($draftId))
 			);
 		} finally {
 			$GLOBALS['sql'] = self::$connection;
@@ -1591,20 +1585,14 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		}
 
 		$this->assertFalse(
-			$repository->claimForSend(
-				$draftId,
-				'worker-b'
-			)
+			$repository->claimForSend($draftId, 'worker-b', null, null, null, $this->versionOf($draftId))
 		);
 
 		$unapproved = $this->insertInbound(
 			$conversationId
 		);
 		$this->assertFalse(
-			$repository->claimForSend(
-				$unapproved,
-				'worker-a'
-			)
+			$repository->claimForSend($unapproved, 'worker-a', null, null, null, $this->versionOf($unapproved))
 		);
 
 		$repository->releaseSendLock($draftId);
@@ -1776,7 +1764,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$repository =
 			new \App\AiSales\SalesMessageRepository();
 		$this->assertFalse(
-			$repository->claimForSend($draftId, 'retry')
+			$repository->claimForSend($draftId, 'retry', null, null, null, $this->versionOf($draftId))
 		);
 
 		$this->assertTrue(
@@ -1814,7 +1802,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		// session, then close it (lock released).
 		$crashed = self::connect();
 		$GLOBALS['sql'] = $crashed;
-		$repository->claimForSend($draftId, 'crashed');
+		$repository->claimForSend($draftId, 'crashed', null, null, null, $this->versionOf($draftId));
 		$GLOBALS['sql'] = self::$connection;
 		pg_close($crashed);
 
@@ -2021,7 +2009,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 		$repository =
 			new \App\AiSales\SalesMessageRepository();
-		$repository->claimForSend($draftId, 'token');
+		$repository->claimForSend($draftId, 'token', null, null, null, $this->versionOf($draftId));
 		$repository->failSend(
 			$draftId,
 			'token',
@@ -2070,7 +2058,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 		$repository =
 			new \App\AiSales\SalesMessageRepository();
-		$repository->claimForSend($draftId, 'token');
+		$repository->claimForSend($draftId, 'token', null, null, null, $this->versionOf($draftId));
 		$repository->failSend(
 			$draftId,
 			'token',
@@ -2079,7 +2067,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 
 		$this->expectException(RuntimeException::class);
-		$repository->approve($draftId, 1);
+		$repository->approve($draftId, 1, $this->versionOf($draftId));
 	}
 
 	public function testAnchorResolutionRejectsAmbiguity(): void
@@ -2167,7 +2155,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 		$repository =
 			new \App\AiSales\SalesMessageRepository();
-		$repository->claimForSend($draftId, 'active');
+		$repository->claimForSend($draftId, 'active', null, null, null, $this->versionOf($draftId));
 
 		pg_query_params(
 			self::$connection,
@@ -2217,7 +2205,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 		$repository =
 			new \App\AiSales\SalesMessageRepository();
-		$repository->claimForSend($draftId, 'token');
+		$repository->claimForSend($draftId, 'token', null, null, null, $this->versionOf($draftId));
 		$repository->failSend(
 			$draftId,
 			'token',
@@ -2363,7 +2351,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 		$repository =
 			new \App\AiSales\SalesMessageRepository();
-		$repository->claimForSend($draftId, 'token');
+		$repository->claimForSend($draftId, 'token', null, null, null, $this->versionOf($draftId));
 		$repository->failSend(
 			$draftId,
 			'token',
@@ -2399,7 +2387,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 
 		// Failed claim (already claimed state change):
 		$this->assertTrue(
-			$repository->claimForSend($draftId, 'a')
+			$repository->claimForSend($draftId, 'a', null, null, null, $this->versionOf($draftId))
 		);
 		$repository->failSend($draftId, 'a', 'x', false);
 		pg_query_params(
@@ -2410,7 +2398,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			[$draftId]
 		);
 		$this->assertFalse(
-			$repository->claimForSend($draftId, 'b')
+			$repository->claimForSend($draftId, 'b', null, null, null, $this->versionOf($draftId))
 		);
 
 		$other = self::connect();
@@ -2475,7 +2463,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 		$repository =
 			new \App\AiSales\SalesMessageRepository();
-		$repository->claimForSend($draftId, 'token');
+		$repository->claimForSend($draftId, 'token', null, null, null, $this->versionOf($draftId));
 		$repository->failSend(
 			$draftId,
 			'token',
@@ -2519,6 +2507,16 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$row['sent_at']
 		);
 	}
+	private function versionOf(int $id): string
+	{
+		return (string)pg_fetch_result(pg_query_params(
+			self::$connection,
+			'SELECT updated_at FROM sales_messages ' .
+			'WHERE sales_message_id = $1',
+			[$id]
+		), 0, 0);
+	}
+
 	public function testEditDraftInvalidatesApprovalAndDiscard(): void
 	{
 		$conversationId = $this->insertConversation();
@@ -2589,5 +2587,30 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			[$sourceId]
 		), 0, 0);
 		$this->assertSame('1', $count);
+	}
+	public function testApproveAndClaimRejectStaleVersion(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$stale = '2000-01-01 00:00:00';
+
+		// Claim with stale version rejected (no SMTP).
+		$this->assertFalse($repository->claimForSend(
+			$draftId, 'tok', null, null, null, $stale
+		));
+
+		// Edit during SENDING rejected.
+		$this->assertTrue($repository->claimForSend(
+			$draftId, 'tok', null, null, null,
+			$this->versionOf($draftId)
+		));
+		$this->assertFalse($repository->editDraft(
+			$draftId, 'x', $this->versionOf($draftId)
+		));
+		$repository->releaseSendLock($draftId);
 	}
 }
