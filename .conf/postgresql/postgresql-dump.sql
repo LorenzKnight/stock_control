@@ -719,10 +719,23 @@ CREATE TABLE IF NOT EXISTS sales_messages (
 	subject VARCHAR(500) NULL,
 	message TEXT NOT NULL,
 	provider_message_id VARCHAR(500) NULL,
+	in_reply_to_provider_message_id VARCHAR(500) NULL,
+	email_references TEXT NULL,
+	send_claimed_at TIMESTAMP NULL,
+	send_claim_token VARCHAR(64) NULL,
+	send_error TEXT NULL,
+	send_resolved_by_user_id INTEGER NULL
+		REFERENCES users(user_id) ON DELETE SET NULL,
+	send_resolved_at TIMESTAMP NULL,
+	send_resolution_evidence TEXT NULL,
+	send_attempt_history TEXT NULL,
+	post_send_pending BOOLEAN NOT NULL DEFAULT FALSE,
+	send_attempt_started_at TIMESTAMP NULL,
+	smtp_accepted_at TIMESTAMP NULL,
 	source_inbound_message_id INTEGER NULL
 		REFERENCES sales_messages(sales_message_id)
 		ON DELETE SET NULL,
-	status VARCHAR(30) DEFAULT 'DRAFT', -- DRAFT | PENDING_APPROVAL | APPROVED | SENT | DELIVERED | RECEIVED | FAILED
+	status VARCHAR(30) DEFAULT 'DRAFT', -- DRAFT | PENDING_APPROVAL | APPROVED | SENDING | SEND_UNCERTAIN | SENT | DELIVERED | RECEIVED | FAILED
 	ai_generated BOOLEAN DEFAULT FALSE,
 	ai_model VARCHAR(100) NULL,
 	approved BOOLEAN DEFAULT FALSE,
@@ -739,6 +752,14 @@ CREATE TABLE IF NOT EXISTS sales_messages (
 		FOREIGN KEY (approved_by_user_id) REFERENCES users(user_id)
 		ON DELETE SET NULL
 );
+
+
+CREATE UNIQUE INDEX IF NOT EXISTS
+	idx_sales_messages_provider_message_unique
+ON sales_messages (
+	trim(both '<>' from provider_message_id)
+)
+WHERE provider_message_id IS NOT NULL;
 
 
 -- AI SALES: Automatic AI draft generation jobs

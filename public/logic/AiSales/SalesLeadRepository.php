@@ -196,4 +196,55 @@ class SalesLeadRepository
 			);
 		}
 	}
+
+	/**
+	 * Record contact without overwriting a more
+	 * advanced stage (e.g. REPLIED) reached meanwhile.
+	 */
+	public function updateAfterContactIfNotAdvanced(
+		int $salesLeadId,
+		string $lastContactAt,
+		?string $stage = null,
+		?string $nextAction = null
+	): bool {
+		global $sql;
+
+		if (!$sql) {
+			$sql = \get_pg_connection();
+		}
+
+		$result = pg_query_params(
+			$sql,
+			"UPDATE sales_leads
+			 SET last_contact_at = $2,
+			     stage = COALESCE($3, stage),
+			     next_action = COALESCE(
+			         $4, next_action
+			     ),
+			     updated_at = $2
+			 WHERE sales_lead_id = $1
+			   AND stage IN (
+			       'NEW', 'RESEARCHING', 'CONTACTED'
+			   )
+			   AND (
+			       last_contact_at IS NULL
+			       OR last_contact_at < $2
+			   )
+			 RETURNING sales_lead_id",
+			[
+				$salesLeadId,
+				$lastContactAt,
+				$stage,
+				$nextAction
+			]
+		);
+
+		if ($result === false) {
+			throw new \RuntimeException(
+				"Could not update sales lead."
+			);
+		}
+
+		return pg_num_rows($result) === 1;
+	}
 }

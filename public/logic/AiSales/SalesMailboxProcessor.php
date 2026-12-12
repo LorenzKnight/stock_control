@@ -70,19 +70,28 @@ class SalesMailboxProcessor
                     (string)$headers->get("in_reply_to")
                 );
 
+                $references = trim(
+                    (string)$headers->get("references")
+                );
+
                 if (
                     $messageId === '' ||
-                    $inReplyTo === ''
+                    ($inReplyTo === '' &&
+                     $references === '')
                 ) {
                     $stats["skipped"]++;
                     continue;
                 }
 
                 try {
-                    $original = $this->messages
-                        ->findByProviderMessageId(
-                            $inReplyTo
-                        );
+                    $original = $this->resolveAnchor(
+                        $inReplyTo !== ''
+                            ? $inReplyTo
+                            : null,
+                        $references !== ''
+                            ? $references
+                            : null
+                    );
 
                     if ($original === null) {
 						$stats["skipped"]++;
@@ -181,7 +190,13 @@ class SalesMailboxProcessor
                             $conversationId,
                             $body,
                             $subject,
-                            $messageId
+                            $messageId,
+                            $inReplyTo !== ''
+                                ? $inReplyTo
+                                : null,
+                            $references !== ''
+                                ? $references
+                                : null
                         );
 
                     if ($received === null) {
@@ -234,7 +249,9 @@ class SalesMailboxProcessor
         int $conversationId,
         string $body,
         string $subject,
-        string $messageId
+        string $messageId,
+        ?string $inReplyTo = null,
+        ?string $references = null
     ): ?array {
         global $sql;
 
@@ -279,7 +296,9 @@ class SalesMailboxProcessor
                 $conversationId,
                 $body,
                 $subject,
-                "<{$messageId}>"
+                "<{$messageId}>",
+                $inReplyTo,
+                $references
             );
 
             $this->draftJobs->enqueue(
@@ -421,6 +440,80 @@ class SalesMailboxProcessor
 			: $body;
 	}
 
+
+
+    /**
+     * Resolve the conversation anchor from threading
+     * headers. Headers are manipulable: only a message
+     * we actually sent can anchor, invalid references
+     * are skipped, and anchors spanning multiple
+     * conversations are ambiguous and rejected.
+     */
+    public function resolveAnchor(
+        ?string $inReplyTo,
+        ?string $references
+    ): ?array {
+        $candidateIds = [];
+
+        if ($inReplyTo !== null && $inReplyTo !== '') {
+            $candidateIds[] = $this->normalizeId(
+                $inReplyTo
+            );
+        }
+
+        $referenceIds = preg_split(
+            '/\s+/',
+            trim((string)$references)
+        ) ?: [];
+
+        foreach (
+            array_reverse($referenceIds) as $referenceId
+        ) {
+            $candidateIds[] = $this->normalizeId(
+                $referenceId
+            );
+        }
+
+        $anchorConversations = [];
+
+        foreach (
+            array_unique($candidateIds) as $candidateId
+        ) {
+            if ($candidateId === '') {
+                continue;
+            }
+
+            $candidate = $this->messages
+                ->findByProviderMessageId($candidateId);
+
+            if (
+                $candidate === null ||
+                !$this->isSentOutbound($candidate)
+            ) {
+                continue;
+            }
+
+            $anchorConversations[
+                (int)$candidate["conversation_id"]
+            ] = $candidate;
+        }
+
+        if (count($anchorConversations) !== 1) {
+            return null;
+        }
+
+        return reset($anchorConversations);
+    }
+
+    public function isSentOutbound(array $message): bool
+    {
+        return ($message["direction"] ?? '') === "OUTBOUND"
+            && in_array(
+                $message["status"] ?? '',
+                ["SENT", "DELIVERED"],
+                true
+            );
+    }
 
     private function normalizeId(string $id): string
     {

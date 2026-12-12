@@ -75,7 +75,19 @@ try {
     // job failure never invalidates registered messages.
     $outcome = (new SalesSchedulerRunner())->run(
         fn (bool $dry) => $processor->process(50, $dry),
-        fn () => $jobProcessor->process(50),
+        function () use ($jobProcessor, $messages, $service) {
+            // Recover interrupted sends to
+            // SEND_UNCERTAIN; never initiates a send.
+            $recovered = $messages->recoverStaleSending();
+
+            $stats = $jobProcessor->process(50);
+            $stats['post_send_reconciled'] =
+                $service->reconcilePostSendPending();
+            $stats['recovered_uncertain_sends'] =
+                $recovered;
+
+            return $stats;
+        },
         $dryRun
     );
 
