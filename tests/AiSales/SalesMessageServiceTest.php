@@ -459,8 +459,7 @@ final class SalesMessageServiceTest extends TestCase
 
 		$service->approveMessage(
 			0,
-			1
-		);
+			1, '2026-01-01 00:00:00');
 	}
 
 
@@ -502,8 +501,7 @@ final class SalesMessageServiceTest extends TestCase
 
 		$service->approveMessage(
 			10,
-			0
-		);
+			0, '2026-01-01 00:00:00');
 	}
 
 
@@ -551,8 +549,7 @@ final class SalesMessageServiceTest extends TestCase
 
 		$service->approveMessage(
 			10,
-			1
-		);
+			1, '2026-01-01 00:00:00');
 	}
 
 
@@ -602,8 +599,7 @@ final class SalesMessageServiceTest extends TestCase
 
 		$service->approveMessage(
 			10,
-			1
-		);
+			1, '2026-01-01 00:00:00');
 	}
 
 
@@ -656,8 +652,7 @@ final class SalesMessageServiceTest extends TestCase
 
 		$service->approveMessage(
 			10,
-			1
-		);
+			1, '2026-01-01 00:00:00');
 	}
 
 
@@ -710,8 +705,7 @@ final class SalesMessageServiceTest extends TestCase
 
 		$service->approveMessage(
 			10,
-			7
-		);
+			7, '2026-01-01 00:00:00');
 	}
 
 
@@ -752,8 +746,7 @@ final class SalesMessageServiceTest extends TestCase
 		);
 
 		$service->sendMessage(
-			0
-		);
+			0, '2026-01-01 00:00:00');
 	}
 
 
@@ -800,8 +793,7 @@ final class SalesMessageServiceTest extends TestCase
 		);
 
 		$service->sendMessage(
-			10
-		);
+			10, '2026-01-01 00:00:00');
 	}
 
 
@@ -851,8 +843,7 @@ final class SalesMessageServiceTest extends TestCase
 		);
 
 		$service->sendMessage(
-			10
-		);
+			10, '2026-01-01 00:00:00');
 	}
 
 
@@ -902,8 +893,7 @@ final class SalesMessageServiceTest extends TestCase
 		);
 
 		$service->sendMessage(
-			10
-		);
+			10, '2026-01-01 00:00:00');
 	}
 
 
@@ -953,8 +943,7 @@ final class SalesMessageServiceTest extends TestCase
 		);
 
 		$service->sendMessage(
-			10
-		);
+			10, '2026-01-01 00:00:00');
 	}
 
 
@@ -1007,8 +996,7 @@ final class SalesMessageServiceTest extends TestCase
 		);
 
 		$service->sendMessage(
-			10
-		);
+			10, '2026-01-01 00:00:00');
 	}
 
 
@@ -1061,8 +1049,7 @@ final class SalesMessageServiceTest extends TestCase
 		);
 
 		$service->sendMessage(
-			10
-		);
+			10, '2026-01-01 00:00:00');
 	}
 
 
@@ -1121,8 +1108,7 @@ final class SalesMessageServiceTest extends TestCase
 		);
 
 		$service->sendMessage(
-			10
-		);
+			10, '2026-01-01 00:00:00');
 	}
 
 
@@ -1181,8 +1167,7 @@ final class SalesMessageServiceTest extends TestCase
 		);
 
 		$service->sendMessage(
-			10
-		);
+			10, '2026-01-01 00:00:00');
 	}
 
 
@@ -1256,8 +1241,7 @@ final class SalesMessageServiceTest extends TestCase
 
 
 		$service->sendMessage(
-			10
-		);
+			10, '2026-01-01 00:00:00');
 	}
 
 
@@ -1410,8 +1394,7 @@ final class SalesMessageServiceTest extends TestCase
 
 		$result =
 			$service->sendMessage(
-				10
-			);
+				10, '2026-01-01 00:00:00');
 
 
 		$this->assertNotNull($claimedMessageId);
@@ -1535,8 +1518,7 @@ final class SalesMessageServiceTest extends TestCase
 
 
 		$service->sendMessage(
-			10
-		);
+			10, '2026-01-01 00:00:00');
 	}
 
 
@@ -1642,8 +1624,7 @@ final class SalesMessageServiceTest extends TestCase
 
 		$result =
 			$service->sendMessage(
-				10
-			);
+				10, '2026-01-01 00:00:00');
 
 		$this->assertSame(
 			10,
@@ -1744,8 +1725,7 @@ final class SalesMessageServiceTest extends TestCase
 
 		$result =
 			$service->sendMessage(
-				10
-			);
+				10, '2026-01-01 00:00:00');
 
 		$this->assertSame(
 			"RESEARCHING",
@@ -1826,8 +1806,7 @@ final class SalesMessageServiceTest extends TestCase
 
 		$result =
 			$service->sendMessage(
-				10
-			);
+				10, '2026-01-01 00:00:00');
 
 		$this->assertSame(
 			"INTERESTED",
@@ -1901,8 +1880,7 @@ final class SalesMessageServiceTest extends TestCase
 
 		$result =
 			$service->sendMessage(
-				10
-			);
+				10, '2026-01-01 00:00:00');
 
 		$this->assertSame(
 			"CONTACTED",
@@ -2033,8 +2011,7 @@ final class SalesMessageServiceTest extends TestCase
 
 		$result =
 			$service->sendMessage(
-				10
-			);
+				10, '2026-01-01 00:00:00');
 
 		$this->assertNotNull(
 			$messageTimestamp
