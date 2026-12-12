@@ -13,6 +13,21 @@ jobs:
       matrix:
         php: ['8.3', '8.4']
 
+    services:
+      postgres:
+        image: postgres:14-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: allstockcontrol_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,6 +37,7 @@ jobs:
         with:
           php-version: ${{ matrix.php }}
           coverage: none
+          extensions: pgsql
 
       - name: Install dependencies
         run: composer install --prefer-dist --no-interaction --no-progress
@@ -51,6 +67,19 @@ jobs:
       - name: PHPUnit
         run: vendor/bin/phpunit --testdox
 
+      - name: PostgreSQL integration tests
+        env:
+          AI_SALES_PG_TESTS: '1'
+          AI_SALES_PG_HOST: 127.0.0.1
+          AI_SALES_PG_PORT: '5432'
+          AI_SALES_PG_DB: allstockcontrol_test
+          AI_SALES_PG_USER: postgres
+          AI_SALES_PG_PASSWORD: postgres
+        run: >-
+          vendor/bin/phpunit
+          --configuration phpunit.integration.xml
+          --testdox
+          
       - name: PHPStan
         run: vendor/bin/phpstan analyse --no-progress --error-format=github
 
