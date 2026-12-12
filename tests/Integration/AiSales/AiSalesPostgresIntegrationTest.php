@@ -1484,4 +1484,375 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$this->assertSame('2', $row['attempts']);
 	}
 
+	private function insertApprovedDraft(
+		int $conversationId,
+		?int $sourceId = null
+	): int {
+		$result = pg_query_params(
+			self::$connection,
+			'INSERT INTO sales_messages ' .
+			'(conversation_id, direction, sender_type, ' .
+			'subject, message, status, approved, ' .
+			'source_inbound_message_id) VALUES ' .
+			'($1, \'OUTBOUND\', \'AI\', \'Re: Hello\', ' .
+			'\'Draft body.\', \'APPROVED\', TRUE, $2) ' .
+			'RETURNING sales_message_id',
+			[$conversationId, $sourceId]
+		);
+		return (int)pg_fetch_result($result, 0, 0);
+	}
+
+	private function sendService(
+		int $conversationId,
+		$sender
+	): \App\AiSales\SalesMessageService {
+		$conversationRepository = $this->createMock(
+			\App\AiSales\SalesConversationRepository::class
+		);
+		$conversationRepository->method('findById')
+			->willReturn([
+				'conversation_id' => $conversationId,
+				'sales_lead_id' => 1,
+				'sales_contact_id' => 1,
+				'channel' => 'EMAIL',
+				'status' => 'OPEN'
+			]);
+		$conversationRepository->method('markWaitingReply')
+			->willReturn(true);
+
+		$leadRepository = $this->createMock(
+			\App\AiSales\SalesLeadRepository::class
+		);
+		$leadRepository->method('findById')
+			->willReturn([
+				'sales_lead_id' => 1,
+				'sales_company_id' => 1,
+				'primary_contact_id' => 1,
+				'stage' => 'NEW'
+			]);
+		$leadRepository->method('updateAfterContact')
+			->willReturn(true);
+
+		$contactRepository = $this->createMock(
+			\App\AiSales\SalesContactRepository::class
+		);
+		$contactRepository->method('findById')
+			->willReturn([
+				'sales_contact_id' => 1,
+				'sales_company_id' => 1,
+				'email' => 'contact@example.com',
+				'do_not_contact' => false
+			]);
+
+		return new \App\AiSales\SalesMessageService(
+			new \App\AiSales\SalesMessageRepository(),
+			$conversationRepository,
+			$leadRepository,
+			null,
+			$contactRepository,
+			null,
+			$sender
+		);
+	}
+
+	public function testSendClaimIsExclusiveAndRequiresApproval(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$other = self::connect();
+
+		try {
+			pg_query(self::$connection, 'BEGIN');
+			$this->assertTrue(
+				$repository->claimForSend(
+					$draftId,
+					'worker-a'
+				)
+			);
+
+			$GLOBALS['sql'] = $other;
+			$this->assertFalse(
+				$repository->claimForSend(
+					$draftId,
+					'worker-b'
+				)
+			);
+		} finally {
+			$GLOBALS['sql'] = self::$connection;
+			pg_close($other);
+			pg_query(self::$connection, 'COMMIT');
+		}
+
+		$this->assertFalse(
+			$repository->claimForSend(
+				$draftId,
+				'worker-b'
+			)
+		);
+
+		$unapproved = $this->insertInbound(
+			$conversationId
+		);
+		$this->assertFalse(
+			$repository->claimForSend(
+				$unapproved,
+				'worker-a'
+			)
+		);
+	}
+
+	public function testSendThreadsToExactSourceMessage(): void
+	{
+		$conversationId = $this->insertConversation();
+		$oldSource = $this->insertInbound(
+			$conversationId,
+			'Old question.'
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'provider_message_id = $2, ' .
+			'email_references = $3 WHERE ' .
+			'sales_message_id = $1',
+			[
+				$oldSource,
+				'<old@example.com>',
+				'<root@example.com>'
+			]
+		);
+		$this->insertInbound(
+			$conversationId,
+			'Newer question.'
+		);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId,
+			$oldSource
+		);
+
+		$captured = [];
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$sender->method('send')
+			->willReturnCallback(
+				function (
+					$to,
+					$subject,
+					$body,
+					$inReplyTo,
+					$references
+				) use (&$captured): array {
+					$captured = [
+						'in_reply_to' => $inReplyTo,
+						'references' => $references
+					];
+					return [
+						'provider_message_id' =>
+							'<reply@allstockcontrol.com>'
+					];
+				}
+			);
+
+		$result = $this->sendService(
+			$conversationId,
+			$sender
+		)->sendMessage($draftId);
+
+		$this->assertSame(
+			'<old@example.com>',
+			$captured['in_reply_to']
+		);
+		$this->assertSame(
+			'<root@example.com> <old@example.com>',
+			$captured['references']
+		);
+		$this->assertSame(
+			'<reply@allstockcontrol.com>',
+			$result['provider_message_id']
+		);
+
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT * FROM sales_messages WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		));
+		$this->assertSame('SENT', $row['status']);
+		$this->assertSame(
+			'<old@example.com>',
+			$row['in_reply_to_provider_message_id']
+		);
+		$this->assertSame(
+			'<root@example.com> <old@example.com>',
+			$row['email_references']
+		);
+		$this->assertNotNull($row['sent_at']);
+	}
+
+	public function testConfirmedFailureReturnsToApproved(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$sender->method('send')
+			->willThrowException(
+				new \App\AiSales\EmailSendConfirmedFailureException(
+					'failed before acceptance'
+				)
+			);
+
+		try {
+			$this->sendService(
+				$conversationId,
+				$sender
+			)->sendMessage($draftId);
+			$this->fail('Confirmed failure must propagate.');
+		} catch (
+			\App\AiSales\EmailSendConfirmedFailureException $e
+		) {
+			$this->assertTrue(true);
+		}
+
+		$status = pg_fetch_result(pg_query_params(
+			self::$connection,
+			'SELECT status FROM sales_messages WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		), 0, 0);
+		$this->assertSame('APPROVED', $status);
+	}
+
+	public function testUncertainSendIsParkedAndResolvedManually(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$sender->method('send')
+			->willThrowException(
+				new \App\AiSales\EmailSendUncertainException(
+					'outcome uncertain'
+				)
+			);
+
+		$service = $this->sendService(
+			$conversationId,
+			$sender
+		);
+
+		try {
+			$service->sendMessage($draftId);
+			$this->fail('Uncertain failure must propagate.');
+		} catch (
+			\App\AiSales\EmailSendUncertainException $e
+		) {
+			$this->assertTrue(true);
+		}
+
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$this->assertFalse(
+			$repository->claimForSend($draftId, 'retry')
+		);
+
+		$this->assertTrue(
+			$service->resolveUncertainSend(
+				$draftId,
+				true,
+				'<found@allstockcontrol.com>'
+			)
+		);
+
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT status, provider_message_id FROM ' .
+			'sales_messages WHERE sales_message_id = $1',
+			[$draftId]
+		));
+		$this->assertSame('SENT', $row['status']);
+		$this->assertSame(
+			'<found@allstockcontrol.com>',
+			$row['provider_message_id']
+		);
+	}
+
+	public function testStaleSendingRecoversToUncertain(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$repository->claimForSend($draftId, 'crashed');
+
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'send_claimed_at = CURRENT_TIMESTAMP ' .
+			'- INTERVAL \'1000 seconds\' WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		);
+
+		$this->assertSame(
+			1,
+			$repository->recoverStaleSending()
+		);
+
+		$status = pg_fetch_result(pg_query_params(
+			self::$connection,
+			'SELECT status FROM sales_messages WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		), 0, 0);
+		$this->assertSame('SEND_UNCERTAIN', $status);
+	}
+
+	public function testProviderMessageIdIsUnique(): void
+	{
+		$conversationId = $this->insertConversation();
+		$first = $this->insertInbound($conversationId);
+		$second = $this->insertInbound($conversationId);
+
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'provider_message_id = $2 WHERE ' .
+			'sales_message_id = $1',
+			[$first, '<dup@example.com>']
+		);
+
+		$rejected = false;
+		try {
+			@pg_query_params(
+				self::$connection,
+				'UPDATE sales_messages SET ' .
+				'provider_message_id = $2 WHERE ' .
+				'sales_message_id = $1',
+				[$second, '<dup@example.com>']
+			);
+			$rejected = pg_last_error(
+				self::$connection
+			) !== '';
+		} catch (Throwable $e) {
+			$rejected = true;
+		}
+
+		$this->assertTrue($rejected);
+	}
+
 }

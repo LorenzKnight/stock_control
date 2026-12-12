@@ -24,6 +24,10 @@ class SalesMessageRepository
 				"approved",
 				"approved_by_user_id",
 				"approved_at",
+				"provider_message_id",
+				"source_inbound_message_id",
+				"in_reply_to_provider_message_id",
+				"email_references",
 				"sent_at",
 				"received_at",
 				"created_at",
@@ -123,6 +127,10 @@ class SalesMessageRepository
 				"approved",
 				"approved_by_user_id",
 				"approved_at",
+				"provider_message_id",
+				"source_inbound_message_id",
+				"in_reply_to_provider_message_id",
+				"email_references",
 				"sent_at",
 				"received_at",
 				"created_at",
@@ -602,4 +610,217 @@ class SalesMessageRepository
 			);
 		}
 	}
+
+    private function connection()
+    {
+        global $sql;
+
+        if (!$sql) {
+            $sql = \get_pg_connection();
+        }
+
+        return $sql;
+    }
+
+    /**
+     * Atomically claim an approved message for sending.
+     * Only one concurrent request can win; the message
+     * moves APPROVED -> SENDING.
+     */
+    public function claimForSend(
+        int $salesMessageId,
+        string $claimToken
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_messages
+             SET status = 'SENDING',
+                 send_claimed_at = CURRENT_TIMESTAMP,
+                 send_claim_token = $2,
+                 send_error = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE sales_message_id = $1
+               AND status = 'APPROVED'
+               AND approved = TRUE
+               AND direction = 'OUTBOUND'
+             RETURNING sales_message_id",
+            [$salesMessageId, $claimToken]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not claim sales message for sending."
+            );
+        }
+
+        return pg_num_rows($result) === 1;
+    }
+
+    public function completeSend(
+        int $salesMessageId,
+        string $claimToken,
+        ?string $providerMessageId,
+        ?string $inReplyTo,
+        ?string $references,
+        string $sentAt
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_messages
+             SET status = 'SENT',
+                 provider_message_id = $3,
+                 in_reply_to_provider_message_id = $4,
+                 email_references = $5,
+                 sent_at = $6,
+                 send_claimed_at = NULL,
+                 send_claim_token = NULL,
+                 send_error = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE sales_message_id = $1
+               AND status = 'SENDING'
+               AND send_claim_token = $2
+             RETURNING sales_message_id",
+            [
+                $salesMessageId,
+                $claimToken,
+                $providerMessageId,
+                $inReplyTo,
+                $references,
+                $sentAt
+            ]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not persist sent sales message."
+            );
+        }
+
+        return pg_num_rows($result) === 1;
+    }
+
+    /**
+     * Confirmed pre-send failure returns the message to
+     * APPROVED for a later manual retry. Uncertain
+     * outcome parks it in SEND_UNCERTAIN, which is never
+     * retried automatically.
+     */
+    public function failSend(
+        int $salesMessageId,
+        string $claimToken,
+        string $error,
+        bool $uncertain,
+        ?string $providerMessageId = null
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_messages
+             SET status = CASE WHEN $4::boolean
+                     THEN 'SEND_UNCERTAIN'
+                     ELSE 'APPROVED' END,
+                 provider_message_id = COALESCE(
+                     $5, provider_message_id
+                 ),
+                 send_error = $3,
+                 send_claimed_at = NULL,
+                 send_claim_token = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE sales_message_id = $1
+               AND status = 'SENDING'
+               AND send_claim_token = $2
+             RETURNING sales_message_id",
+            [
+                $salesMessageId,
+                $claimToken,
+                substr($error, 0, 500),
+                $uncertain ? 'true' : 'false',
+                $providerMessageId
+            ]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not update sales message send state."
+            );
+        }
+
+        return pg_num_rows($result) === 1;
+    }
+
+    /**
+     * Interrupted SENDING claims become SEND_UNCERTAIN:
+     * the provider may have accepted the message, so it
+     * must be resolved manually, never resent blindly.
+     */
+    public function recoverStaleSending(
+        int $staleAfterSeconds = 900
+    ): int {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_messages
+             SET status = 'SEND_UNCERTAIN',
+                 send_error =
+                     'Send interrupted; outcome unknown.',
+                 send_claimed_at = NULL,
+                 send_claim_token = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE status = 'SENDING'
+               AND send_claimed_at < CURRENT_TIMESTAMP
+                   - ($1 || ' seconds')::interval
+             RETURNING sales_message_id",
+            [$staleAfterSeconds]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not recover interrupted sends."
+            );
+        }
+
+        return pg_num_rows($result);
+    }
+
+    /**
+     * Manual resolution of an uncertain send after
+     * checking the provider mailbox: confirmed sent, or
+     * confirmed not sent and back to APPROVED.
+     */
+    public function resolveUncertainSend(
+        int $salesMessageId,
+        bool $wasSent,
+        ?string $providerMessageId = null
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_messages
+             SET status = CASE WHEN $2::boolean
+                     THEN 'SENT' ELSE 'APPROVED' END,
+                 provider_message_id = COALESCE(
+                     $3, provider_message_id
+                 ),
+                 sent_at = CASE WHEN $2::boolean
+                     THEN COALESCE(
+                         sent_at, CURRENT_TIMESTAMP
+                     )
+                     ELSE sent_at END,
+                 send_error = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE sales_message_id = $1
+               AND status = 'SEND_UNCERTAIN'
+             RETURNING sales_message_id",
+            [
+                $salesMessageId,
+                $wasSent ? 'true' : 'false',
+                $providerMessageId
+            ]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not resolve uncertain send."
+            );
+        }
+
+        return pg_num_rows($result) === 1;
+    }
 }

@@ -70,19 +70,63 @@ class SalesMailboxProcessor
                     (string)$headers->get("in_reply_to")
                 );
 
+                $references = trim(
+                    (string)$headers->get("references")
+                );
+
                 if (
                     $messageId === '' ||
-                    $inReplyTo === ''
+                    ($inReplyTo === '' &&
+                     $references === '')
                 ) {
                     $stats["skipped"]++;
                     continue;
                 }
 
                 try {
-                    $original = $this->messages
-                        ->findByProviderMessageId(
-                            $inReplyTo
-                        );
+                    $original = $inReplyTo !== ''
+                        ? $this->messages
+                            ->findByProviderMessageId(
+                                $inReplyTo
+                            )
+                        : null;
+
+                    if ($original === null) {
+                        // Fall back to the References
+                        // chain, newest first.
+                        $referenceIds = preg_split(
+                            '/\s+/',
+                            $references
+                        ) ?: [];
+
+                        foreach (
+                            array_reverse($referenceIds)
+                            as $referenceId
+                        ) {
+                            $candidate = $this->messages
+                                ->findByProviderMessageId(
+                                    $this->normalizeId(
+                                        $referenceId
+                                    )
+                                );
+
+                            if ($candidate !== null) {
+                                $original = $candidate;
+                                break;
+                            }
+                        }
+                    }
+
+                    // Headers are manipulable: only a
+                    // message we actually sent can anchor
+                    // a conversation, and the sender check
+                    // below must also pass.
+                    if (
+                        $original !== null &&
+                        !$this->isSentOutbound($original)
+                    ) {
+                        $original = null;
+                    }
 
                     if ($original === null) {
 						$stats["skipped"]++;
@@ -181,7 +225,13 @@ class SalesMailboxProcessor
                             $conversationId,
                             $body,
                             $subject,
-                            $messageId
+                            $messageId,
+                            $inReplyTo !== ''
+                                ? $inReplyTo
+                                : null,
+                            $references !== ''
+                                ? $references
+                                : null
                         );
 
                     if ($received === null) {
@@ -234,7 +284,9 @@ class SalesMailboxProcessor
         int $conversationId,
         string $body,
         string $subject,
-        string $messageId
+        string $messageId,
+        ?string $inReplyTo = null,
+        ?string $references = null
     ): ?array {
         global $sql;
 
@@ -279,7 +331,9 @@ class SalesMailboxProcessor
                 $conversationId,
                 $body,
                 $subject,
-                "<{$messageId}>"
+                "<{$messageId}>",
+                $inReplyTo,
+                $references
             );
 
             $this->draftJobs->enqueue(
@@ -421,6 +475,16 @@ class SalesMailboxProcessor
 			: $body;
 	}
 
+
+    public function isSentOutbound(array $message): bool
+    {
+        return ($message["direction"] ?? '') === "OUTBOUND"
+            && in_array(
+                $message["status"] ?? '',
+                ["SENT", "DELIVERED"],
+                true
+            );
+    }
 
     private function normalizeId(string $id): string
     {

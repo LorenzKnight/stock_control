@@ -236,6 +236,9 @@ class SalesMessageService
 		$providerMessageId =
 			null;
 
+		$now = null;
+		$sentPersisted = false;
+
 
 		if ($this->emailSender !== null) {
 
@@ -344,26 +347,139 @@ class SalesMessageService
 			}
 
 
-			$delivery =
-				$this->emailSender->send(
+			// Threading references the exact source
+			// inbound message, not the latest mail in
+			// the conversation.
+			$inReplyTo = null;
+			$references = null;
+			$sourceId = (int)(
+				$message["source_inbound_message_id"] ?? 0
+			);
+
+			if ($sourceId > 0) {
+				$source = $this->repository
+					->findById($sourceId);
+
+				if (
+					$source !== null &&
+					(int)($source["conversation_id"] ?? 0)
+						=== $conversationId
+				) {
+					$inReplyTo = SalesEmailSender
+						::normalizeMessageId(
+							$source["provider_message_id"]
+							?? null
+						);
+					$references = SalesEmailSender
+						::buildReferences(
+							$source["email_references"]
+							?? null,
+							$inReplyTo
+						);
+				}
+			}
+
+			// Atomic claim: only one concurrent request
+			// can send this approved message. No
+			// transaction is held during SMTP delivery.
+			$claimToken = bin2hex(random_bytes(16));
+
+			if (
+				!$this->repository->claimForSend(
+					$salesMessageId,
+					$claimToken
+				)
+			) {
+				throw new \RuntimeException(
+					"Sales message is already being " .
+					"sent or is no longer approved."
+				);
+			}
+
+			try {
+				$delivery = $this->emailSender->send(
 					$email,
 					$subject,
-					$messageBody
+					$messageBody,
+					$inReplyTo,
+					$references
 				);
-
+			} catch (
+				EmailSendConfirmedFailureException $e
+			) {
+				$this->repository->failSend(
+					$salesMessageId,
+					$claimToken,
+					"Email delivery failed before " .
+					"provider acceptance.",
+					false
+				);
+				throw $e;
+			} catch (EmailSendUncertainException $e) {
+				$this->repository->failSend(
+					$salesMessageId,
+					$claimToken,
+					"Email delivery outcome is " .
+					"uncertain; manual resolution " .
+					"required.",
+					true
+				);
+				throw $e;
+			}
 
 			$providerMessageId =
-				isset(
+				SalesEmailSender::normalizeMessageId(
 					$delivery["provider_message_id"]
-				)
-					? trim(
-						(string)$delivery["provider_message_id"]
-					)
-					: null;
+					?? null
+				);
 
-			if ($providerMessageId === '') {
-				$providerMessageId = null;
+			$now = date("Y-m-d H:i:s");
+
+			try {
+				$completed = $this->repository
+					->completeSend(
+						$salesMessageId,
+						$claimToken,
+						$providerMessageId,
+						$inReplyTo,
+						$references,
+						$now
+					);
+			} catch (\Throwable $e) {
+				// Sent successfully but local persistence
+				// failed: park as uncertain with the
+				// provider ID, never resend blindly.
+				try {
+					$this->repository->failSend(
+						$salesMessageId,
+						$claimToken,
+						"Sent but local persistence " .
+						"failed; manual resolution " .
+						"required.",
+						true,
+						$providerMessageId
+					);
+				} catch (\Throwable $ignored) {
+					// Stale SENDING recovery will park
+					// it as SEND_UNCERTAIN.
+				}
+
+				throw new EmailSendUncertainException(
+					"Email sent but local persistence " .
+					"failed; manual resolution required.",
+					0,
+					$e
+				);
 			}
+
+			if (!$completed) {
+				throw new EmailSendUncertainException(
+					"Email sent but send claim was " .
+					"lost; manual resolution required."
+				);
+			}
+
+			$sentPersisted = true;
 		}
 
 		$newStage = null;
@@ -382,13 +498,15 @@ class SalesMessageService
 		}
 
 		$now =
-			date("Y-m-d H:i:s");
+			$now ?? date("Y-m-d H:i:s");
 
-		$this->repository->markAsSent(
-			$salesMessageId,
-			$now,
-			$providerMessageId
-		);
+		if (empty($sentPersisted)) {
+			$this->repository->markAsSent(
+				$salesMessageId,
+				$now,
+				$providerMessageId
+			);
+		}
 
 		$this->conversationRepository
 			->markWaitingReply(
@@ -434,7 +552,9 @@ class SalesMessageService
 		int $conversationId,
 		string $message,
 		?string $subject = null,
-		?string $providerMessageId = null
+		?string $providerMessageId = null,
+		?string $inReplyTo = null,
+		?string $references = null
 	): array {
 		if ($conversationId <= 0) {
 			throw new \InvalidArgumentException(
@@ -539,6 +659,17 @@ class SalesMessageService
 
 				"provider_message_id" =>
 					$providerMessageId,
+
+				"in_reply_to_provider_message_id" =>
+					SalesEmailSender::normalizeMessageId(
+						$inReplyTo
+					),
+
+				"email_references" =>
+					SalesEmailSender::buildReferences(
+						$references,
+						null
+					),
 
 				"status" =>
 					"RECEIVED",
@@ -1606,6 +1737,32 @@ class SalesMessageService
 			$value === 1 ||
 			$value === "1";
 	}
+
+
+    /**
+     * Manual resolution of a SEND_UNCERTAIN message
+     * after checking the provider mailbox. Uncertain
+     * sends are never retried automatically.
+     */
+    public function resolveUncertainSend(
+        int $salesMessageId,
+        bool $wasSent,
+        ?string $providerMessageId = null
+    ): bool {
+        if ($salesMessageId <= 0) {
+            throw new \InvalidArgumentException(
+                "Invalid sales message ID."
+            );
+        }
+
+        return $this->repository->resolveUncertainSend(
+            $salesMessageId,
+            $wasSent,
+            SalesEmailSender::normalizeMessageId(
+                $providerMessageId
+            )
+        );
+    }
 
 
     public function approveMessage(
