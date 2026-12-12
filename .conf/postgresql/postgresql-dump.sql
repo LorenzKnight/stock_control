@@ -730,6 +730,8 @@ CREATE TABLE IF NOT EXISTS sales_messages (
 	send_resolution_evidence TEXT NULL,
 	send_attempt_history TEXT NULL,
 	post_send_pending BOOLEAN NOT NULL DEFAULT FALSE,
+	send_attempt_started_at TIMESTAMP NULL,
+	smtp_accepted_at TIMESTAMP NULL,
 	source_inbound_message_id INTEGER NULL
 		REFERENCES sales_messages(sales_message_id)
 		ON DELETE SET NULL,

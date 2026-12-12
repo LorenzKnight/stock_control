@@ -18,6 +18,8 @@ class SalesMessageService
 
 	private ?SalesEmailSender $emailSender;
 
+	private $adminAuthorizer;
+
 	public function __construct(
 		SalesMessageRepository $repository,
 		SalesConversationRepository $conversationRepository,
@@ -25,7 +27,8 @@ class SalesMessageService
 		?SalesCompanyRepository $companyRepository = null,
 		?SalesContactRepository $contactRepository = null,
 		?AiSalesAgentClient $aiSalesAgentClient = null,
-		?SalesEmailSender $emailSender = null
+		?SalesEmailSender $emailSender = null,
+		?callable $adminAuthorizer = null
 	) {
 		$this->repository =
 			$repository;
@@ -47,6 +50,21 @@ class SalesMessageService
 
 		$this->emailSender =
 			$emailSender;
+
+		$this->adminAuthorizer = $adminAuthorizer
+			?? static function (int $userId): bool {
+				return function_exists(
+					'check_user_permission'
+				) && (
+					check_user_permission(
+						$userId,
+						'root_access'
+					) || check_user_permission(
+						$userId,
+						'system_admin'
+					)
+				);
+			};
 	}
 
 	public function getMessagesByConversation(
@@ -479,6 +497,11 @@ class SalesMessageService
 					"uncertain; manual resolution " .
 					"required.",
 					true
+				);
+				throw $e;
+			} catch (\Throwable $e) {
+				$this->repository->releaseSendLock(
+					$salesMessageId
 				);
 				throw $e;
 			}
@@ -1882,6 +1905,17 @@ class SalesMessageService
             );
         }
 
+        if (
+            !($this->adminAuthorizer)(
+                $resolvedByUserId
+            )
+        ) {
+            throw new \RuntimeException(
+                "Manual resolution requires an " .
+                "authorized administrator."
+            );
+        }
+
         // An active send worker holds this lock; a
         // premature resolution cannot preempt it.
         if (
@@ -1952,7 +1986,7 @@ class SalesMessageService
                                 ->updateAfterContactIfNotAdvanced(
                                     $leadId,
                                     $sentAt,
-                                    null,
+                                    "CONTACTED",
                                     "Wait for reply"
                                 );
                         }
@@ -2032,7 +2066,7 @@ class SalesMessageService
                         ->updateAfterContactIfNotAdvanced(
                             $leadId,
                             $sentAt,
-                            null,
+                            "CONTACTED",
                             "Wait for reply"
                         );
                 }

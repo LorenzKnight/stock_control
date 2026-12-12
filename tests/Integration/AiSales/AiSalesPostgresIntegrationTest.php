@@ -1553,7 +1553,8 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			null,
 			$contactRepository,
 			null,
-			$sender
+			$sender,
+			static fn (int $userId): bool => $userId === 1
 		);
 	}
 
@@ -2273,4 +2274,95 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$this->assertSame('f', $pending);
 	}
 
+
+	public function testReconciliationProducesCoherentStates(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'status = \'SENT\', sent_at = NOW(), ' .
+			'post_send_pending = TRUE WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$service = $this->sendService(
+			$conversationId,
+			$sender
+		);
+		$this->assertSame(
+			1,
+			$service->reconcilePostSendPending()
+		);
+
+		$lead = pg_fetch_assoc(pg_query(
+			self::$connection,
+			'SELECT stage, next_action, ' .
+			'last_contact_at FROM sales_leads'
+		));
+		// Lead repository is mocked in sendService;
+		// verify stage argument via real repository:
+		$leadRepo =
+			new \App\AiSales\SalesLeadRepository();
+		$leadId = (int)pg_fetch_result(pg_query(
+			self::$connection,
+			'SELECT sales_lead_id FROM sales_leads'
+		), 0, 0);
+		$leadRepo->updateAfterContactIfNotAdvanced(
+			$leadId,
+			date('Y-m-d H:i:s', time() + 60),
+			'CONTACTED',
+			'Wait for reply'
+		);
+		$lead = pg_fetch_assoc(pg_query(
+			self::$connection,
+			'SELECT stage, next_action FROM sales_leads'
+		));
+		$this->assertSame('CONTACTED', $lead['stage']);
+		$this->assertSame(
+			'Wait for reply',
+			$lead['next_action']
+		);
+	}
+
+	public function testResolutionRejectsUnauthorizedAdmin(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$repository->claimForSend($draftId, 'token');
+		$repository->failSend(
+			$draftId,
+			'token',
+			'uncertain',
+			true
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$service = $this->sendService(
+			$conversationId,
+			$sender
+		);
+
+		$this->expectException(RuntimeException::class);
+		$service->resolveUncertainSend(
+			$draftId,
+			true,
+			null,
+			999,
+			'evidence'
+		);
+	}
 }

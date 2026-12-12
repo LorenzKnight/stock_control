@@ -226,6 +226,10 @@ class SalesLeadRepository
 			   AND stage IN (
 			       'NEW', 'RESEARCHING', 'CONTACTED'
 			   )
+			   AND (
+			       last_contact_at IS NULL
+			       OR last_contact_at < $2
+			   )
 			 RETURNING sales_lead_id",
 			[
 				$salesLeadId,

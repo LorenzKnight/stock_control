@@ -656,6 +656,7 @@ class SalesMessageRepository
             "UPDATE sales_messages
              SET status = 'SENDING',
                  send_claimed_at = CURRENT_TIMESTAMP,
+                 send_attempt_started_at = CURRENT_TIMESTAMP,
                  send_claim_token = $2,
                  provider_message_id = $3::varchar,
                  in_reply_to_provider_message_id = $4,
@@ -750,6 +751,7 @@ class SalesMessageRepository
                  in_reply_to_provider_message_id = $4,
                  email_references = $5,
                  sent_at = $6,
+                 smtp_accepted_at = $6,
                  send_claimed_at = NULL,
                  send_claim_token = NULL,
                  send_error = NULL,
@@ -899,8 +901,7 @@ class SalesMessageRepository
                  sent_at = CASE WHEN $2::boolean
                      THEN COALESCE(
                          sent_at,
-                         send_claimed_at,
-                         CURRENT_TIMESTAMP
+                         smtp_accepted_at
                      )
                      ELSE sent_at END,
                  post_send_pending = CASE
