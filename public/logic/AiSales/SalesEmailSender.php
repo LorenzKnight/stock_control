@@ -22,8 +22,8 @@ class SalesEmailSender
 		// injection; accept historical IDs with or
 		// without a domain part.
 		$atom = "[A-Za-z0-9!#$%&'*+\-/=?^_`{|}~]+";
-		$pattern = '#^' . $atom . '(\.' . $atom . ')*' .
-			'(@[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)?$#';
+		$pattern = ':^' . $atom . '(\.' . $atom . ')*' .
+			'(@[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)?$:';
 
 		if (preg_match($pattern, $id) !== 1) {
 			return null;
