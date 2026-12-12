@@ -4266,6 +4266,10 @@ document.addEventListener('click', async (event) => {
 		'sales_message_id',
 		button.dataset.messageId
 	);
+	body.append(
+		'expected_updated_at',
+		button.dataset.updatedAt || ''
+	);
 	const response = await fetch(
 		'api/manage_sales_draft.php',
 		{ method: 'POST', body }

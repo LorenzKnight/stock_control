@@ -2557,7 +2557,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$this->assertSame('Edited text', $row['message']);
 
 		$this->assertTrue(
-			$repository->discardDraft($draftId)
+			$repository->discardDraft($draftId, $this->versionOf($draftId))
 		);
 		$this->assertFalse(
 			$repository->editDraft($draftId, 'x', $version)

@@ -2206,32 +2206,71 @@ class SalesMessageService
 		$draft = $this->repository->findById(
 			$salesMessageId
 		);
-		if ($draft === null) {
-			throw new \InvalidArgumentException(
-				"Draft not found."
-			);
+		if (
+			$draft === null ||
+			!in_array(
+				$draft["status"] ?? '',
+				["PENDING_APPROVAL", "APPROVED", "DRAFT"],
+				true
+			) ||
+			(string)($draft["updated_at"] ?? '') !==
+				$expectedUpdatedAt
+		) {
+			return false;
 		}
+		$sourceId = (int)(
+			$draft["source_inbound_message_id"] ?? 0
+		);
 		$conversationId =
 			(int)$draft["conversation_id"];
-		$messages = $this->getMessagesByConversation(
+		$source = $sourceId > 0
+			? $this->repository->findById($sourceId)
+			: null;
+		if (
+			$source === null ||
+			(int)$source["conversation_id"] !==
+				$conversationId ||
+			$source["direction"] !== "INBOUND" ||
+			$source["status"] !== "RECEIVED"
+		) {
+			return false;
+		}
+		if (!$this->repository->acquireAiDraftLock(
 			$conversationId
-		);
-		$this->aiSalesAgentClient ??=
-			new AiSalesAgentClient();
-		$generated = $this->aiSalesAgentClient
-			->generateReply([
-				"conversation" => [
-					"conversation_id" => $conversationId
-				],
-				"messages" => $messages
-			]);
-		// Only replace after successful generation;
-		// editDraft is version-checked, preserves
-		// source/uniqueness and invalidates approval.
-		return $this->repository->editDraft(
-			$salesMessageId,
-			(string)$generated["message"],
-			$expectedUpdatedAt
-		);
+		)) {
+			throw new DraftGenerationLockConflictException(
+				"AI draft generation is already running."
+			);
+		}
+		try {
+			$messages = array_values(array_filter(
+				$this->getMessagesByConversation(
+					$conversationId
+				),
+				fn ($m) =>
+					$m["sales_message_id"] <= $sourceId
+			));
+			$this->aiSalesAgentClient ??=
+				new AiSalesAgentClient();
+			$generated = $this->aiSalesAgentClient
+				->generateReply([
+					"conversation" => [
+						"conversation_id" =>
+							$conversationId,
+						"source_inbound_message_id" =>
+							$sourceId
+					],
+					"messages" => $messages
+				]);
+			return $this->repository->editDraft(
+				$salesMessageId,
+				(string)$generated["message"],
+				$expectedUpdatedAt
+			);
+		} finally {
+			$this->repository->releaseAiDraftLock(
+				$conversationId
+			);
+		}
 	}
 }

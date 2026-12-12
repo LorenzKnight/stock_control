@@ -1045,7 +1045,8 @@ class SalesMessageRepository
     }
 
     public function discardDraft(
-        int $salesMessageId
+        int $salesMessageId,
+        string $expectedUpdatedAt
     ): bool {
         $result = pg_query_params(
             $this->connection(),
@@ -1058,8 +1059,9 @@ class SalesMessageRepository
                AND status IN (
                    'PENDING_APPROVAL', 'APPROVED', 'DRAFT'
                )
+               AND updated_at = $2::timestamp
              RETURNING sales_message_id",
-            [$salesMessageId]
+            [$salesMessageId, $expectedUpdatedAt]
         );
         return $result !== false &&
             pg_num_rows($result) === 1;

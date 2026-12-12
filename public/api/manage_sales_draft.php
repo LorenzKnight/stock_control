@@ -62,7 +62,14 @@ try {
 					"Invalid sales message ID."
 				);
 			}
-			$ok = $repository->discardDraft($salesMessageId);
+			$ok = $repository->discardDraft(
+				$salesMessageId,
+				($_POST["expected_updated_at"] ?? "") !== ""
+					? $_POST["expected_updated_at"]
+					: throw new InvalidArgumentException(
+						"expected_updated_at is required."
+					)
+			);
 			break;
 
 		case "retry_job":
@@ -147,8 +154,11 @@ try {
 			$auditId
 		);
 	} catch (Throwable $e) {
-		throw new RuntimeException(
-			"Audit logging failed."
+		// Change already persisted; do not report
+		// failure to the administrator.
+		error_log(
+			"[AI Sales] audit log failed: " .
+			get_class($e)
 		);
 	}
 
