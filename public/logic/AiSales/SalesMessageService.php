@@ -470,102 +470,114 @@ class SalesMessageService
 			}
 
 			try {
-				$delivery = $this->emailSender->send(
-					$email,
-					$subject,
-					$messageBody,
-					$inReplyTo,
-					$references,
-					$providerMessageId
-				);
-			} catch (
-				EmailSendConfirmedFailureException $e
-			) {
-				$this->repository->failSend(
-					$salesMessageId,
-					$claimToken,
-					"Email delivery failed before " .
-					"provider acceptance.",
-					false
-				);
-				throw $e;
-			} catch (EmailSendUncertainException $e) {
-				$this->repository->failSend(
-					$salesMessageId,
-					$claimToken,
-					"Email delivery outcome is " .
-					"uncertain; manual resolution " .
-					"required.",
-					true
-				);
-				throw $e;
-			} catch (\Throwable $e) {
-				$this->repository->releaseSendLock(
-					$salesMessageId
-				);
-				throw $e;
-			}
-
-			$providerMessageId =
-				SalesEmailSender::normalizeMessageId(
-					$delivery["provider_message_id"]
-					?? null
-				) ?? $providerMessageId;
-
-			$now = date("Y-m-d H:i:s");
-
-			try {
-				$completed = $this->repository
-					->completeSend(
-						$salesMessageId,
-						$claimToken,
-						$providerMessageId,
+				try {
+					$delivery = $this->emailSender->send(
+						$email,
+						$subject,
+						$messageBody,
 						$inReplyTo,
 						$references,
-						$now
+						$providerMessageId
 					);
-			} catch (\Throwable $e) {
-				// Sent successfully but local persistence
-				// failed: park as uncertain with the
-				// provider ID, never resend blindly.
-				try {
+				} catch (
+					EmailSendConfirmedFailureException $e
+				) {
 					$this->repository->failSend(
 						$salesMessageId,
 						$claimToken,
-						"Sent but local persistence " .
-						"failed; manual resolution " .
-						"required.",
-						true,
-						$providerMessageId,
-						$now
+						"Email delivery failed before " .
+						"provider acceptance.",
+						false
 					);
-				} catch (\Throwable $ignored) {
-					// Stale SENDING recovery will park
-					// it as SEND_UNCERTAIN.
+					throw $e;
+				} catch (EmailSendUncertainException $e) {
+					$this->repository->failSend(
+						$salesMessageId,
+						$claimToken,
+						"Email delivery outcome is " .
+						"uncertain; manual resolution " .
+						"required.",
+						true
+					);
+					throw $e;
+				} catch (\Throwable $e) {
+					$this->repository->releaseSendLock(
+						$salesMessageId
+					);
+					throw $e;
 				}
 
-				throw new EmailSendUncertainException(
-					"Email sent but local persistence " .
-					"failed; manual resolution required.",
-					0,
-					$e
-				);
-			}
+				$providerMessageId =
+					SalesEmailSender::normalizeMessageId(
+						$delivery["provider_message_id"]
+						?? null
+					) ?? $providerMessageId;
 
-			if (!$completed) {
+				$now = date("Y-m-d H:i:s");
+
+				try {
+					$completed = $this->repository
+						->completeSend(
+							$salesMessageId,
+							$claimToken,
+							$providerMessageId,
+							$inReplyTo,
+							$references,
+							$now
+						);
+				} catch (\Throwable $e) {
+					// Sent successfully but local persistence
+					// failed: park as uncertain with the
+					// provider ID, never resend blindly.
+					try {
+						$this->repository->failSend(
+							$salesMessageId,
+							$claimToken,
+							"Sent but local persistence " .
+							"failed; manual resolution " .
+							"required.",
+							true,
+							$providerMessageId,
+							$now
+						);
+					} catch (\Throwable $ignored) {
+						// Stale SENDING recovery will park
+						// it as SEND_UNCERTAIN.
+					}
+
+					throw new EmailSendUncertainException(
+						"Email sent but local persistence " .
+						"failed; manual resolution required.",
+						0,
+						$e
+					);
+				}
+
+				if (!$completed) {
+					$this->repository->releaseSendLock(
+						$salesMessageId
+					);
+					throw new EmailSendUncertainException(
+						"Email sent but send claim was " .
+						"lost; manual resolution required."
+					);
+				}
+
+				$sentPersisted = true;
 				$this->repository->releaseSendLock(
 					$salesMessageId
 				);
-				throw new EmailSendUncertainException(
-					"Email sent but send claim was " .
-					"lost; manual resolution required."
-				);
+			} finally {
+				// Centralized release: exactly once,
+				// same PostgreSQL session, original
+				// exception preserved.
+				try {
+					$this->repository->releaseSendLock(
+						$salesMessageId
+					);
+				} catch (\Throwable $ignored) {
+				}
 			}
-
-			$sentPersisted = true;
-			$this->repository->releaseSendLock(
-				$salesMessageId
-			);
 		}
 
 		$newStage = null;

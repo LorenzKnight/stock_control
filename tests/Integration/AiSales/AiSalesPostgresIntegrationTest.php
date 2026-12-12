@@ -52,10 +52,6 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 
 	protected function setUp(): void
 	{
-		pg_query(
-			self::$connection,
-			'SELECT pg_advisory_unlock_all()'
-		);
 		$result = pg_query(
 			self::$connection,
 			'TRUNCATE sales_ai_draft_jobs, ' .
@@ -1610,6 +1606,8 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				'worker-a'
 			)
 		);
+
+		$repository->releaseSendLock($draftId);
 	}
 
 	public function testSendThreadsToExactSourceMessage(): void
@@ -1812,7 +1810,13 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 		$repository =
 			new \App\AiSales\SalesMessageRepository();
+		// Simulate crashed worker: claim on another
+		// session, then close it (lock released).
+		$crashed = self::connect();
+		$GLOBALS['sql'] = $crashed;
 		$repository->claimForSend($draftId, 'crashed');
+		$GLOBALS['sql'] = self::$connection;
+		pg_close($crashed);
 
 		pg_query_params(
 			self::$connection,
@@ -2409,6 +2413,38 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$repository->claimForSend($draftId, 'b')
 		);
 
+		$other = self::connect();
+		$lock = pg_query_params(
+			$other,
+			'SELECT pg_try_advisory_lock(6954, $1)',
+			[$draftId]
+		);
+		$this->assertSame(
+			't',
+			pg_fetch_result($lock, 0, 0)
+		);
+		pg_query_params(
+			$other,
+			'SELECT pg_advisory_unlock(6954, $1)',
+			[$draftId]
+		);
+		pg_close($other);
+
+		// Recovery of abandoned SENDING must not
+		// leave locks retained.
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'status = \'SENDING\', ' .
+			'send_claimed_at = CURRENT_TIMESTAMP ' .
+			'- INTERVAL \'1000 seconds\' WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		);
+		$this->assertSame(
+			1,
+			$repository->recoverStaleSending()
+		);
 		$other = self::connect();
 		$lock = pg_query_params(
 			$other,

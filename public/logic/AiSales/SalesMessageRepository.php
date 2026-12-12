@@ -644,6 +644,10 @@ class SalesMessageRepository
         // attempt (namespace 6954, independent from AI
         // generation locks). Recovery and manual
         // resolution cannot preempt an active worker.
+        if (isset($this->heldSendLocks[$salesMessageId])) {
+            return false;
+        }
+
         $lock = pg_query_params(
             $this->connection(),
             "SELECT pg_try_advisory_lock(6954, $1)",
@@ -657,7 +661,8 @@ class SalesMessageRepository
             return false;
         }
 
-        $this->heldSendLocks[$salesMessageId] = true;
+        $this->heldSendLocks[$salesMessageId] =
+            $this->connection();
 
         $result = pg_query_params(
             $this->connection(),
@@ -716,19 +721,21 @@ class SalesMessageRepository
         if (empty($this->heldSendLocks[$salesMessageId])) {
             return;
         }
+        $lockConnection =
+            $this->heldSendLocks[$salesMessageId];
         unset($this->heldSendLocks[$salesMessageId]);
         // After a SQL error the transaction is aborted
         // and every command is ignored; roll back first
         // so the unlock actually executes.
         if (
-            pg_transaction_status($this->connection())
+            pg_transaction_status($lockConnection)
                 === PGSQL_TRANSACTION_INERROR
         ) {
-            pg_query($this->connection(), "ROLLBACK");
+            pg_query($lockConnection, "ROLLBACK");
         }
 
         pg_query_params(
-            $this->connection(),
+            $lockConnection,
             "SELECT pg_advisory_unlock(6954, $1)",
             [$salesMessageId]
         );
@@ -747,7 +754,8 @@ class SalesMessageRepository
             pg_fetch_result($lock, 0, 0) === 't';
 
         if ($acquired) {
-            $this->heldSendLocks[$salesMessageId] = true;
+            $this->heldSendLocks[$salesMessageId] =
+            $this->connection();
         }
 
         return $acquired;
@@ -892,7 +900,8 @@ class SalesMessageRepository
 
         foreach ($recovered as $row) {
             $recoveredId = (int)$row['sales_message_id'];
-            $this->heldSendLocks[$recoveredId] = true;
+            $this->heldSendLocks[$recoveredId] =
+                $this->connection();
             $this->releaseSendLock($recoveredId);
         }
 
