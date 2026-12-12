@@ -1319,13 +1319,21 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 
+		$messageRepository
+			->expects($this->once())
+			->method('claimForSend')
+			->with(10, $this->isType('string'))
+			->willReturn(true);
+
 		$emailSender
 			->expects($this->once())
 			->method('send')
 			->with(
 				"anna@example.com",
 				"Test subject",
-				"Test message"
+				"Test message",
+				null,
+				null
 			)
 			->willReturn([
 				"provider_message_id" =>
@@ -1335,12 +1343,16 @@ final class SalesMessageServiceTest extends TestCase
 
 		$messageRepository
 			->expects($this->once())
-			->method('markAsSent')
+			->method('completeSend')
 			->with(
 				10,
 				$this->isType('string'),
-				"<sales-message-10@example.com>"
-			);
+				"<sales-message-10@example.com>",
+				null,
+				null,
+				$this->isType('string')
+			)
+			->willReturn(true);
 
 		$conversationRepository
 			->expects($this->once())
@@ -1429,14 +1441,29 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 
+		$messageRepository
+			->method('claimForSend')
+			->willReturn(true);
+
 		$emailSender
 			->expects($this->once())
 			->method('send')
 			->willThrowException(
-				new RuntimeException(
+				new \App\AiSales\EmailSendConfirmedFailureException(
 					"SMTP delivery failed."
 				)
 			);
+
+		$messageRepository
+			->expects($this->once())
+			->method('failSend')
+			->with(
+				10,
+				$this->isType('string'),
+				$this->isType('string'),
+				false
+			)
+			->willReturn(true);
 
 
 		$messageRepository
