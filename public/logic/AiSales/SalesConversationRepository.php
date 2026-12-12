@@ -211,4 +211,42 @@ class SalesConversationRepository
 			);
 		}
 	}
+
+	/**
+	 * Mark waiting for reply without overwriting a
+	 * newer inbound state received while sending.
+	 */
+	public function markWaitingReplyIfNotNewer(
+		int $conversationId,
+		string $lastMessageAt
+	): bool {
+		global $sql;
+
+		if (!$sql) {
+			$sql = \get_pg_connection();
+		}
+
+		$result = pg_query_params(
+			$sql,
+			"UPDATE sales_conversations
+			 SET status = 'WAITING_REPLY',
+			     last_message_at = $2,
+			     updated_at = $2
+			 WHERE conversation_id = $1
+			   AND (
+			       last_message_at IS NULL
+			       OR last_message_at <= $2
+			   )
+			 RETURNING conversation_id",
+			[$conversationId, $lastMessageAt]
+		);
+
+		if ($result === false) {
+			throw new \RuntimeException(
+				"Could not update sales conversation."
+			);
+		}
+
+		return pg_num_rows($result) === 1;
+	}
 }

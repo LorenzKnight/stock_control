@@ -166,26 +166,26 @@ class SalesMessageRepository
 		int $salesMessageId,
 		int $approvedByUserId
 	): void {
-		$result = \update_table(
-			"sales_messages",
-			[
-				"status" => "APPROVED",
-				"approved" => true,
-				"approved_by_user_id" => $approvedByUserId,
-				"approved_at" => date("Y-m-d H:i:s"),
-				"updated_at" => date("Y-m-d H:i:s")
-			],
-			[
-				"sales_message_id" => $salesMessageId
-			],
-			[
-				"return_type" => "array"
-			]
+		// Guarded transition: SENDING, SEND_UNCERTAIN
+		// and SENT can never return to APPROVED here.
+		$result = pg_query_params(
+			$this->connection(),
+			"UPDATE sales_messages
+			 SET status = 'APPROVED',
+			     approved = TRUE,
+			     approved_by_user_id = $2,
+			     approved_at = CURRENT_TIMESTAMP,
+			     updated_at = CURRENT_TIMESTAMP
+			 WHERE sales_message_id = $1
+			   AND status = 'PENDING_APPROVAL'
+			   AND direction = 'OUTBOUND'
+			 RETURNING sales_message_id",
+			[$salesMessageId, $approvedByUserId]
 		);
 
 		if (
-			!is_array($result) ||
-			empty($result["success"])
+			$result === false ||
+			pg_num_rows($result) !== 1
 		) {
 			throw new \RuntimeException(
 				"Could not approve sales message."
@@ -629,7 +629,10 @@ class SalesMessageRepository
      */
     public function claimForSend(
         int $salesMessageId,
-        string $claimToken
+        string $claimToken,
+        ?string $providerMessageId = null,
+        ?string $inReplyTo = null,
+        ?string $references = null
     ): bool {
         $result = pg_query_params(
             $this->connection(),
@@ -637,6 +640,9 @@ class SalesMessageRepository
              SET status = 'SENDING',
                  send_claimed_at = CURRENT_TIMESTAMP,
                  send_claim_token = $2,
+                 provider_message_id = $3,
+                 in_reply_to_provider_message_id = $4,
+                 email_references = $5,
                  send_error = NULL,
                  updated_at = CURRENT_TIMESTAMP
              WHERE sales_message_id = (
@@ -649,7 +655,13 @@ class SalesMessageRepository
                  FOR UPDATE SKIP LOCKED
              )
              RETURNING sales_message_id",
-            [$salesMessageId, $claimToken]
+            [
+                $salesMessageId,
+                $claimToken,
+                $providerMessageId,
+                $inReplyTo,
+                $references
+            ]
         );
 
         if ($result === false) {
@@ -793,7 +805,9 @@ class SalesMessageRepository
     public function resolveUncertainSend(
         int $salesMessageId,
         bool $wasSent,
-        ?string $providerMessageId = null
+        ?string $providerMessageId = null,
+        ?int $resolvedByUserId = null,
+        ?string $evidence = null
     ): bool {
         $result = pg_query_params(
             $this->connection(),
@@ -809,6 +823,9 @@ class SalesMessageRepository
                      )
                      ELSE sent_at END,
                  send_error = NULL,
+                 send_resolved_by_user_id = $4,
+                 send_resolved_at = CURRENT_TIMESTAMP,
+                 send_resolution_evidence = $5,
                  updated_at = CURRENT_TIMESTAMP
              WHERE sales_message_id = $1
                AND status = 'SEND_UNCERTAIN'
@@ -816,7 +833,11 @@ class SalesMessageRepository
             [
                 $salesMessageId,
                 $wasSent ? 'true' : 'false',
-                $providerMessageId
+                $providerMessageId,
+                $resolvedByUserId,
+                $evidence !== null
+                    ? substr($evidence, 0, 500)
+                    : null
             ]
         );
 

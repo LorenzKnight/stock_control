@@ -84,12 +84,77 @@ class SalesMailboxProcessor
                 }
 
                 try {
-                    $original = $inReplyTo !== ''
-                        ? $this->messages
+                    // Headers are manipulable: only a
+                    // message we actually sent can anchor
+                    // a conversation, the sender must
+                    // match the contact below, and From
+                    // alone never proves authenticity.
+                    // Search In-Reply-To first, then the
+                    // References chain newest-first,
+                    // continuing past invalid anchors.
+                    $candidateIds = [];
+
+                    if ($inReplyTo !== '') {
+                        $candidateIds[] = $inReplyTo;
+                    }
+
+                    $referenceIds = preg_split(
+                        '/\s+/',
+                        $references
+                    ) ?: [];
+
+                    foreach (
+                        array_reverse($referenceIds)
+                        as $referenceId
+                    ) {
+                        $candidateIds[] =
+                            $this->normalizeId(
+                                $referenceId
+                            );
+                    }
+
+                    $original = null;
+                    $anchorConversations = [];
+
+                    foreach (
+                        array_unique($candidateIds)
+                        as $candidateId
+                    ) {
+                        if ($candidateId === '') {
+                            continue;
+                        }
+
+                        $candidate = $this->messages
                             ->findByProviderMessageId(
-                                $inReplyTo
+                                $candidateId
+                            );
+
+                        if (
+                            $candidate === null ||
+                            !$this->isSentOutbound(
+                                $candidate
                             )
-                        : null;
+                        ) {
+                            continue;
+                        }
+
+                        $anchorConversations[
+                            (int)$candidate[
+                                "conversation_id"
+                            ]
+                        ] = $candidate;
+                    }
+
+                    if (
+                        count($anchorConversations) === 1
+                    ) {
+                        $original = reset(
+                            $anchorConversations
+                        );
+                    }
+                    // Zero anchors: no association.
+                    // Multiple conversations: ambiguous,
+                    // reject rather than guess.
 
                     if ($original === null) {
                         // Fall back to the References

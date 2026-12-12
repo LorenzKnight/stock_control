@@ -724,6 +724,10 @@ CREATE TABLE IF NOT EXISTS sales_messages (
 	send_claimed_at TIMESTAMP NULL,
 	send_claim_token VARCHAR(64) NULL,
 	send_error TEXT NULL,
+	send_resolved_by_user_id INTEGER NULL
+		REFERENCES users(user_id) ON DELETE SET NULL,
+	send_resolved_at TIMESTAMP NULL,
+	send_resolution_evidence TEXT NULL,
 	source_inbound_message_id INTEGER NULL
 		REFERENCES sales_messages(sales_message_id)
 		ON DELETE SET NULL,
@@ -748,7 +752,9 @@ CREATE TABLE IF NOT EXISTS sales_messages (
 
 CREATE UNIQUE INDEX IF NOT EXISTS
 	idx_sales_messages_provider_message_unique
-ON sales_messages (provider_message_id)
+ON sales_messages (
+	trim(both '<>' from provider_message_id)
+)
 WHERE provider_message_id IS NOT NULL;
 
 

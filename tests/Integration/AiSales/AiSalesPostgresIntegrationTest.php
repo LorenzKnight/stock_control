@@ -1517,7 +1517,9 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				'channel' => 'EMAIL',
 				'status' => 'OPEN'
 			]);
-		$conversationRepository->method('markWaitingReply');
+		$conversationRepository
+			->method('markWaitingReplyIfNotNewer')
+			->willReturn(true);
 
 		$leadRepository = $this->createMock(
 			\App\AiSales\SalesLeadRepository::class
@@ -1529,7 +1531,9 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				'primary_contact_id' => 1,
 				'stage' => 'NEW'
 			]);
-		$leadRepository->method('updateAfterContact');
+		$leadRepository
+			->method('updateAfterContactIfNotAdvanced')
+			->willReturn(true);
 
 		$contactRepository = $this->createMock(
 			\App\AiSales\SalesContactRepository::class
@@ -1642,15 +1646,17 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 					$subject,
 					$body,
 					$inReplyTo,
-					$references
+					$references,
+					$messageId
 				) use (&$captured): array {
 					$captured = [
 						'in_reply_to' => $inReplyTo,
-						'references' => $references
+						'references' => $references,
+						'message_id' => $messageId
 					];
 					return [
 						'provider_message_id' =>
-							'<reply@allstockcontrol.com>'
+							$messageId
 					];
 				}
 			);
@@ -1669,7 +1675,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$captured['references']
 		);
 		$this->assertSame(
-			'<reply@allstockcontrol.com>',
+			$captured['message_id'],
 			$result['provider_message_id']
 		);
 
@@ -1851,6 +1857,210 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		}
 
 		$this->assertTrue($rejected);
+	}
+
+	public function testClaimPersistedBeforeSmtpWithoutOpenTransaction(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$other = self::connect();
+		$observed = [];
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$sender->method('send')
+			->willReturnCallback(
+				function (
+					$to,
+					$subject,
+					$body,
+					$inReplyTo,
+					$references,
+					$messageId
+				) use ($other, $draftId, &$observed): array {
+					// Claim must be visible, committed,
+					// from an independent connection
+					// while SMTP runs.
+					$row = pg_fetch_assoc(
+						pg_query_params(
+							$other,
+							'SELECT status, ' .
+							'provider_message_id FROM ' .
+							'sales_messages WHERE ' .
+							'sales_message_id = $1',
+							[$draftId]
+						)
+					);
+					$observed = $row;
+					$observed['message_id'] = $messageId;
+
+					$tx = pg_query(
+						self::$connection,
+						'SELECT ' .
+						'pg_current_xact_id_if_assigned()'
+					);
+					$observed['open_transaction'] =
+						pg_fetch_result($tx, 0, 0);
+
+					return [
+						'provider_message_id' =>
+							$messageId
+					];
+				}
+			);
+
+		try {
+			$this->sendService(
+				$conversationId,
+				$sender
+			)->sendMessage($draftId);
+		} finally {
+			pg_close($other);
+		}
+
+		$this->assertSame(
+			'SENDING',
+			$observed['status']
+		);
+		$this->assertSame(
+			$observed['message_id'],
+			$observed['provider_message_id']
+		);
+		$this->assertNull(
+			$observed['open_transaction']
+		);
+	}
+
+	public function testInvalidExplicitSourceIsNotSentStandalone(): void
+	{
+		$conversationId = $this->insertConversation();
+		$otherConversation = $this->insertConversation();
+		$foreignSource = $this->insertInbound(
+			$otherConversation
+		);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId,
+			$foreignSource
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$sender->expects($this->never())->method('send');
+
+		$this->expectException(
+			\App\AiSales\DraftGenerationDefinitiveException::class
+		);
+
+		$this->sendService(
+			$conversationId,
+			$sender
+		)->sendMessage($draftId);
+	}
+
+	public function testNormalizedDuplicateProviderIdRejected(): void
+	{
+		$conversationId = $this->insertConversation();
+		$first = $this->insertInbound($conversationId);
+		$second = $this->insertInbound($conversationId);
+
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'provider_message_id = $2 WHERE ' .
+			'sales_message_id = $1',
+			[$first, '<same@example.com>']
+		);
+
+		$rejected = false;
+		try {
+			@pg_query_params(
+				self::$connection,
+				'UPDATE sales_messages SET ' .
+				'provider_message_id = $2 WHERE ' .
+				'sales_message_id = $1',
+				[$second, 'same@example.com']
+			);
+			$rejected = pg_last_error(
+				self::$connection
+			) !== '';
+		} catch (Throwable $e) {
+			$rejected = true;
+		}
+
+		$this->assertTrue($rejected);
+	}
+
+	public function testConcurrentResolutionOnlyOneWins(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$repository->claimForSend($draftId, 'token');
+		$repository->failSend(
+			$draftId,
+			'token',
+			'uncertain',
+			true
+		);
+
+		$this->assertTrue(
+			$repository->resolveUncertainSend(
+				$draftId,
+				true,
+				null,
+				1,
+				'Provider log confirms acceptance.'
+			)
+		);
+		$this->assertFalse(
+			$repository->resolveUncertainSend(
+				$draftId,
+				false,
+				null,
+				1,
+				'Second resolution attempt.'
+			)
+		);
+
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT status, send_resolved_by_user_id, ' .
+			'send_resolution_evidence FROM ' .
+			'sales_messages WHERE sales_message_id = $1',
+			[$draftId]
+		));
+		$this->assertSame('SENT', $row['status']);
+		$this->assertSame(
+			'Provider log confirms acceptance.',
+			$row['send_resolution_evidence']
+		);
+	}
+
+	public function testApproveCannotResurrectUncertainSend(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$repository->claimForSend($draftId, 'token');
+		$repository->failSend(
+			$draftId,
+			'token',
+			'uncertain',
+			true
+		);
+
+		$this->expectException(RuntimeException::class);
+		$repository->approve($draftId, 1);
 	}
 
 }

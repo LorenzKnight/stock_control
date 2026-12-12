@@ -14,7 +14,35 @@ class SalesEmailSender
 	): ?string {
 		$id = trim((string)$messageId, " <> \t\n\r");
 
-		return $id === '' ? null : '<' . $id . '>';
+		if ($id === '' || strlen($id) > 498) {
+			return null;
+		}
+
+		// Reject controls, whitespace and header
+		// injection; accept historical IDs with or
+		// without a domain part.
+		$atom = "[A-Za-z0-9!#$%&'*+\-/=?^_`{|}~]+";
+		$pattern = '/^' . $atom . '(\.' . $atom . ')*' .
+			'(@[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)?$/';
+
+		if (preg_match($pattern, $id) !== 1) {
+			return null;
+		}
+
+		return '<' . $id . '>';
+	}
+
+	/**
+	 * Only failures in the connect/auth phase prove the
+	 * provider did not accept the message. Anything
+	 * after a successful SMTP connection is uncertain.
+	 */
+	public static function classifySmtpFailure(
+		string $phase
+	): string {
+		return $phase === 'connect'
+			? 'confirmed'
+			: 'uncertain';
 	}
 
 	public static function generateMessageId(
@@ -70,7 +98,8 @@ class SalesEmailSender
 		string $subject,
 		string $message,
 		?string $inReplyTo = null,
-		?string $references = null
+		?string $references = null,
+		?string $messageId = null
 	): array {
 		$to =
 			trim(
@@ -242,11 +271,11 @@ class SalesEmailSender
 
 			$mail->Timeout = 30;
 
-			// We generate and persist the Message-ID so
-			// replies can be matched even if local
-			// persistence after sending fails.
+			// Use exactly the Message-ID persisted with
+			// the send claim before SMTP was called.
 			$mail->MessageID =
-				self::generateMessageId($fromEmail);
+				self::normalizeMessageId($messageId)
+				?? self::generateMessageId($fromEmail);
 
 			$normalizedInReplyTo =
 				self::normalizeMessageId($inReplyTo);
@@ -271,6 +300,9 @@ class SalesEmailSender
 				);
 			}
 
+			$phase = 'connect';
+			$mail->smtpConnect();
+			$phase = 'send';
 			$mail->send();
 
 
@@ -289,34 +321,22 @@ class SalesEmailSender
 
 		} catch (\Throwable $e) {
 			// SMTP cannot guarantee exactly-once
-			// delivery. Only failures that clearly
-			// happen before DATA acceptance are
-			// confirmed; everything else is uncertain
+			// delivery. Only connect/auth phase
+			// failures prove non-acceptance; every
+			// later or ambiguous failure is uncertain
 			// and must not be retried automatically.
-			$detail = strtolower($e->getMessage());
-
-			$confirmedPatterns = [
-				'could not connect',
-				'connection refused',
-				'could not authenticate',
-				'authentication failed',
-				'invalid address',
-				'recipient address rejected',
-				'mailbox unavailable',
-				'user unknown',
-				'could not instantiate mail function'
-			];
-
-			foreach ($confirmedPatterns as $pattern) {
-				if (str_contains($detail, $pattern)) {
-					throw new
-						EmailSendConfirmedFailureException(
-							'Email delivery failed ' .
-							'before provider acceptance.',
-							0,
-							$e
-						);
-				}
+			if (
+				self::classifySmtpFailure(
+					$phase ?? 'send'
+				) === 'confirmed'
+			) {
+				throw new
+					EmailSendConfirmedFailureException(
+						'Email delivery failed before ' .
+						'provider acceptance.',
+						0,
+						$e
+					);
 			}
 
 			throw new EmailSendUncertainException(

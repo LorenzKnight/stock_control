@@ -1322,7 +1322,13 @@ final class SalesMessageServiceTest extends TestCase
 		$messageRepository
 			->expects($this->once())
 			->method('claimForSend')
-			->with(10, $this->isType('string'))
+			->with(
+				10,
+				$this->isType('string'),
+				$this->isType('string'),
+				null,
+				null
+			)
 			->willReturn(true);
 
 		$emailSender
@@ -1333,7 +1339,8 @@ final class SalesMessageServiceTest extends TestCase
 				"Test subject",
 				"Test message",
 				null,
-				null
+				null,
+				$this->isType('string')
 			)
 			->willReturn([
 				"provider_message_id" =>
@@ -1356,11 +1363,13 @@ final class SalesMessageServiceTest extends TestCase
 
 		$conversationRepository
 			->expects($this->once())
-			->method('markWaitingReply');
+			->method('markWaitingReplyIfNotNewer')
+			->willReturn(true);
 
 		$leadRepository
 			->expects($this->once())
-			->method('updateAfterContact');
+			->method('updateAfterContactIfNotAdvanced')
+			->willReturn(true);
 
 
 		$service =
@@ -1852,11 +1861,13 @@ final class SalesMessageServiceTest extends TestCase
 
 		$conversationRepository
 			->expects($this->once())
-			->method('markWaitingReply');
+			->method('markWaitingReplyIfNotNewer')
+			->willReturn(true);
 
 		$leadRepository
 			->expects($this->once())
-			->method('updateAfterContact');
+			->method('updateAfterContactIfNotAdvanced')
+			->willReturn(true);
 
 		$service =
 			new SalesMessageService(
