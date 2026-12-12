@@ -346,7 +346,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			->willReturn([
 				'conversation_id' => $conversationId,
 				'sales_lead_id' => 1,
-				'sales_contact_id' => null,
+				'sales_contact_id' => 1,
 				'channel' => 'EMAIL',
 				'subject' => 'Integration',
 				'status' => 'OPEN'
@@ -360,7 +360,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			->willReturn([
 				'sales_lead_id' => 1,
 				'sales_company_id' => 1,
-				'primary_contact_id' => null,
+				'primary_contact_id' => 1,
 				'market' => 'LATAM',
 				'country' => 'Mexico',
 				'language' => 'es',
@@ -381,6 +381,17 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$contactRepository = $this->createMock(
 			SalesContactRepository::class
 		);
+		$contactRepository
+			->method('findById')
+			->willReturn([
+				'sales_contact_id' => 1,
+				'sales_company_id' => 1,
+				'first_name' => 'Integration',
+				'last_name' => 'Contact',
+				'email' => 'contact@example.com',
+				'language' => 'es',
+				'do_not_contact' => false
+			]);
 
 		$agent = $this->createMock(
 			AiSalesAgentClient::class
