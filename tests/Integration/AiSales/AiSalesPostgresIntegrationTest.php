@@ -23,13 +23,9 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 
 	public static function setUpBeforeClass(): void
 	{
-		if (getenv('AI_SALES_PG_TESTS') !== '1') {
-			self::fail(
-				'AI_SALES_PG_TESTS=1 is required for the ' .
-				'PostgreSQL integration suite.'
-			);
-		}
-
+		// connect() validates the safety guard before any
+		// connection, schema initialization or destructive
+		// operation.
 		self::$connection = self::connect();
 
 		$dump = file_get_contents(
@@ -74,15 +70,115 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$GLOBALS['sql'] = self::$connection;
 	}
 
+	/**
+	 * Safety guard executed before connecting, initializing
+	 * the schema or running any destructive operation
+	 * (the suite TRUNCATEs tables including users).
+	 *
+	 * Requirements, with no fallback to production-like
+	 * configuration or credentials:
+	 * - AI_SALES_PG_TESTS must be exactly "1".
+	 * - The database name must be exactly
+	 *   "allstockcontrol_test".
+	 * - Host, port, user and password must be provided
+	 *   explicitly through the environment.
+	 * - The host must be local or an explicitly authorized
+	 *   isolated service name.
+	 */
+	public static function validateTestDatabaseConfig(
+		array $env
+	): array {
+		if (($env['AI_SALES_PG_TESTS'] ?? null) !== '1') {
+			throw new InvalidArgumentException(
+				'AI_SALES_PG_TESTS=1 is required for the ' .
+				'PostgreSQL integration suite.'
+			);
+		}
+
+		foreach (
+			[
+				'AI_SALES_PG_HOST',
+				'AI_SALES_PG_PORT',
+				'AI_SALES_PG_DB',
+				'AI_SALES_PG_USER',
+				'AI_SALES_PG_PASSWORD'
+			] as $name
+		) {
+			if (
+				!isset($env[$name]) ||
+				$env[$name] === false ||
+				$env[$name] === ''
+			) {
+				throw new InvalidArgumentException(
+					"{$name} must be set explicitly for " .
+					'the PostgreSQL integration suite; ' .
+					'no fallback configuration is allowed.'
+				);
+			}
+		}
+
+		if ($env['AI_SALES_PG_DB'] !== 'allstockcontrol_test') {
+			throw new InvalidArgumentException(
+				'Refusing to run destructive integration ' .
+				'tests against database "' .
+				$env['AI_SALES_PG_DB'] .
+				'". Only the dedicated test database ' .
+				'"allstockcontrol_test" is allowed.'
+			);
+		}
+
+		$allowedHosts = [
+			'127.0.0.1',
+			'localhost',
+			'::1',
+			'postgres'
+		];
+
+		if (
+			!in_array(
+				$env['AI_SALES_PG_HOST'],
+				$allowedHosts,
+				true
+			)
+		) {
+			throw new InvalidArgumentException(
+				'Refusing to connect to non-local host "' .
+				$env['AI_SALES_PG_HOST'] .
+				'" for destructive integration tests.'
+			);
+		}
+
+		return [
+			'host' => $env['AI_SALES_PG_HOST'],
+			'port' => $env['AI_SALES_PG_PORT'],
+			'dbname' => $env['AI_SALES_PG_DB'],
+			'user' => $env['AI_SALES_PG_USER'],
+			'password' => $env['AI_SALES_PG_PASSWORD']
+		];
+	}
+
 	private static function connect()
 	{
-		$host = getenv('AI_SALES_PG_HOST') ?: '127.0.0.1';
-		$port = getenv('AI_SALES_PG_PORT') ?: '5432';
-		$dbname = getenv('AI_SALES_PG_DB')
-			?: 'allstockcontrol_test';
-		$user = getenv('AI_SALES_PG_USER') ?: 'postgres';
-		$password = getenv('AI_SALES_PG_PASSWORD')
-			?: 'postgres';
+		$config = self::validateTestDatabaseConfig([
+			'AI_SALES_PG_TESTS' =>
+				getenv('AI_SALES_PG_TESTS'),
+			'AI_SALES_PG_HOST' =>
+				getenv('AI_SALES_PG_HOST'),
+			'AI_SALES_PG_PORT' =>
+				getenv('AI_SALES_PG_PORT'),
+			'AI_SALES_PG_DB' =>
+				getenv('AI_SALES_PG_DB'),
+			'AI_SALES_PG_USER' =>
+				getenv('AI_SALES_PG_USER'),
+			'AI_SALES_PG_PASSWORD' =>
+				getenv('AI_SALES_PG_PASSWORD')
+		]);
+
+		$host = $config['host'];
+		$port = $config['port'];
+		$dbname = $config['dbname'];
+		$user = $config['user'];
+		$password = $config['password'];
 
 		// PGSQL_CONNECT_FORCE_NEW is essential: without it
 		// pg_connect() returns the existing connection for
@@ -157,6 +253,78 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			"'{$escaped}', 'RECEIVED') " .
 			'RETURNING sales_message_id'
 		);
+	}
+
+	private function validGuardEnv(): array
+	{
+		return [
+			'AI_SALES_PG_TESTS' => '1',
+			'AI_SALES_PG_HOST' => '127.0.0.1',
+			'AI_SALES_PG_PORT' => '5432',
+			'AI_SALES_PG_DB' => 'allstockcontrol_test',
+			'AI_SALES_PG_USER' => 'postgres',
+			'AI_SALES_PG_PASSWORD' => 'postgres'
+		];
+	}
+
+	public function testGuardAcceptsDedicatedLocalTestDatabase(): void
+	{
+		$config = self::validateTestDatabaseConfig(
+			$this->validGuardEnv()
+		);
+
+		$this->assertSame(
+			'allstockcontrol_test',
+			$config['dbname']
+		);
+	}
+
+	public function testGuardRejectsMissingOptInFlag(): void
+	{
+		$env = $this->validGuardEnv();
+		$env['AI_SALES_PG_TESTS'] = '0';
+
+		$this->expectException(
+			InvalidArgumentException::class
+		);
+
+		self::validateTestDatabaseConfig($env);
+	}
+
+	public function testGuardRejectsNonTestDatabaseName(): void
+	{
+		$env = $this->validGuardEnv();
+		$env['AI_SALES_PG_DB'] = 'allstockcontrol';
+
+		$this->expectException(
+			InvalidArgumentException::class
+		);
+
+		self::validateTestDatabaseConfig($env);
+	}
+
+	public function testGuardRejectsNonLocalHost(): void
+	{
+		$env = $this->validGuardEnv();
+		$env['AI_SALES_PG_HOST'] = 'db.example.com';
+
+		$this->expectException(
+			InvalidArgumentException::class
+		);
+
+		self::validateTestDatabaseConfig($env);
+	}
+
+	public function testGuardRejectsMissingExplicitConfiguration(): void
+	{
+		$env = $this->validGuardEnv();
+		unset($env['AI_SALES_PG_PASSWORD']);
+
+		$this->expectException(
+			InvalidArgumentException::class
+		);
+
+		self::validateTestDatabaseConfig($env);
 	}
 
 	public function testSchemaInitializesFromDump(): void
