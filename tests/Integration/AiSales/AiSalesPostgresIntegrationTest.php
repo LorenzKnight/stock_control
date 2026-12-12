@@ -2744,7 +2744,8 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$agent = $this->createMock(
 			\App\AiSales\AiSalesAgentClient::class
 		);
-		$agent->method('generateReply')
+		$agent->expects($this->once())
+			->method('generateReply')
 			->willThrowException(
 				new \RuntimeException('AI down')
 			);
@@ -2775,5 +2776,116 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			[$sourceId]
 		), 0, 0);
 		$this->assertSame('1', $count);
+	}
+	public function testRegenerateDraftUsesExactSourceContext(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound(
+			$conversationId, 'Source question'
+		);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'source_inbound_message_id = $2 WHERE ' .
+			'sales_message_id = $1',
+			[$draftId, $sourceId]
+		);
+		$this->insertInbound(
+			$conversationId, 'Later inbound'
+		);
+		$captured = null;
+		$agent = $this->createMock(
+			\App\AiSales\AiSalesAgentClient::class
+		);
+		$agent->expects($this->once())
+			->method('generateReply')
+			->willReturnCallback(
+				function ($context) use (&$captured) {
+					$captured = $context;
+					return [
+						'message' => 'Regenerated',
+						'subject' => 'Re',
+						'model' => 'test'
+					];
+				}
+			);
+		$service = new \App\AiSales\SalesMessageService(
+			new \App\AiSales\SalesMessageRepository(),
+			new \App\AiSales\SalesConversationRepository(),
+			new \App\AiSales\SalesLeadRepository(),
+			null, null, $agent
+		);
+		$this->assertTrue($service->regenerateDraft(
+			$draftId, $this->versionOf($draftId)
+		));
+		$this->assertArrayHasKey('company', $captured);
+		$this->assertArrayHasKey('contact', $captured);
+		$this->assertArrayHasKey('lead', $captured);
+		$texts = array_column(
+			$captured['messages'], 'message'
+		);
+		$this->assertContains('Source question', $texts);
+		$this->assertNotContains('Later inbound', $texts);
+	}
+
+	public function testRegenerateDraftRejectsConcurrentModification(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'source_inbound_message_id = $2 WHERE ' .
+			'sales_message_id = $1',
+			[$draftId, $sourceId]
+		);
+		$agent = $this->createMock(
+			\App\AiSales\AiSalesAgentClient::class
+		);
+		$agent->expects($this->once())
+			->method('generateReply')
+			->willReturnCallback(
+				function () use ($draftId) {
+					$other = self::connect();
+					pg_query_params(
+						$other,
+						'UPDATE sales_messages SET ' .
+						'message = $2, ' .
+						'updated_at = ' .
+						'CURRENT_TIMESTAMP + ' .
+						'INTERVAL \'1 second\' WHERE ' .
+						'sales_message_id = $1',
+						[$draftId, 'Concurrent edit']
+					);
+					pg_close($other);
+					return [
+						'message' => 'Regenerated',
+						'subject' => 'Re',
+						'model' => 'test'
+					];
+				}
+			);
+		$service = new \App\AiSales\SalesMessageService(
+			new \App\AiSales\SalesMessageRepository(),
+			new \App\AiSales\SalesConversationRepository(),
+			new \App\AiSales\SalesLeadRepository(),
+			null, null, $agent
+		);
+		$this->assertFalse($service->regenerateDraft(
+			$draftId, $this->versionOf($draftId)
+		));
+		$message = pg_fetch_result(pg_query_params(
+			self::$connection,
+			'SELECT message FROM sales_messages WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		), 0, 0);
+		$this->assertSame('Concurrent edit', $message);
 	}
 }
