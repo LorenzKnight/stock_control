@@ -2519,4 +2519,63 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$row['sent_at']
 		);
 	}
+	public function testEditDraftInvalidatesApprovalAndDiscard(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+
+		$this->assertTrue($repository->editDraft(
+			$draftId,
+			'Edited text',
+			null
+		));
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT status, approved, message FROM ' .
+			'sales_messages WHERE sales_message_id = $1',
+			[$draftId]
+		));
+		$this->assertSame(
+			'PENDING_APPROVAL',
+			$row['status']
+		);
+		$this->assertSame('f', $row['approved']);
+		$this->assertSame('Edited text', $row['message']);
+
+		$this->assertTrue(
+			$repository->discardDraft($draftId)
+		);
+		$this->assertFalse(
+			$repository->editDraft($draftId, 'x', null)
+		);
+	}
+
+	public function testRetryFailedJobDoesNotDuplicate(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_ai_draft_jobs SET ' .
+			'status = \'FAILED\', attempts = 3 WHERE ' .
+			'source_inbound_message_id = $1',
+			[$sourceId]
+		);
+
+		$this->assertTrue($jobs->retryFailed($sourceId));
+		$this->assertFalse($jobs->retryFailed($sourceId));
+		$count = pg_fetch_result(pg_query_params(
+			self::$connection,
+			'SELECT COUNT(*) FROM sales_ai_draft_jobs ' .
+			'WHERE source_inbound_message_id = $1',
+			[$sourceId]
+		), 0, 0);
+		$this->assertSame('1', $count);
+	}
 }

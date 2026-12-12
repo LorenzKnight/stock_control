@@ -375,4 +375,25 @@ class SalesAiDraftJobRepository
 
         return substr(trim($error), 0, 500);
     }
+
+    public function retryFailed(
+        int $sourceInboundMessageId
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_ai_draft_jobs
+             SET status = 'PENDING',
+                 attempts = 0,
+                 next_attempt_at = CURRENT_TIMESTAMP,
+                 claimed_at = NULL,
+                 claim_token = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE source_inbound_message_id = $1
+               AND status = 'FAILED'
+             RETURNING source_inbound_message_id",
+            [$sourceInboundMessageId]
+        );
+        return $result !== false &&
+            pg_num_rows($result) === 1;
+    }
 }

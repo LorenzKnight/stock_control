@@ -3124,6 +3124,8 @@ window.loadAiSales = async function () {
 											>
 												Approve
 											</button>
+												<button type="button" class="discard-sales-message-btn" data-message-id="${message.sales_message_id}">Discard</button>
+												${message.possibly_stale ? '<p><small>Warning: a newer inbound message exists. Review before sending.</small></p>' : ''}
 										</div>
 									`
 									: ''
@@ -4219,3 +4221,31 @@ window.loadAiSales = async function () {
 
 	await fetchAndRenderCompanies();
 };
+// PR E draft operations
+
+// PR E: discard with confirmation, wired to endpoint.
+document.addEventListener('click', async (event) => {
+	const button = event.target.closest(
+		'.discard-sales-message-btn'
+	);
+	if (!button) return;
+	if (!confirm('Discard this draft? History is kept.')) {
+		return;
+	}
+	const body = new FormData();
+	body.append('action', 'discard');
+	body.append(
+		'sales_message_id',
+		button.dataset.messageId
+	);
+	const response = await fetch(
+		'api/manage_sales_draft.php',
+		{ method: 'POST', body }
+	);
+	const data = await response.json();
+	if (!data.success) {
+		alert(data.message || 'Could not discard draft.');
+		return;
+	}
+	button.closest('.ai-sales-message')?.remove();
+});
