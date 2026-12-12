@@ -553,6 +553,9 @@ class SalesMessageService
 			}
 
 			if (!$completed) {
+				$this->repository->releaseSendLock(
+					$salesMessageId
+				);
 				throw new EmailSendUncertainException(
 					"Email sent but send claim was " .
 					"lost; manual resolution required."
@@ -560,6 +563,9 @@ class SalesMessageService
 			}
 
 			$sentPersisted = true;
+			$this->repository->releaseSendLock(
+				$salesMessageId
+			);
 		}
 
 		$newStage = null;

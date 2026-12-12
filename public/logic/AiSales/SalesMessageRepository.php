@@ -31,6 +31,8 @@ class SalesMessageRepository
 				"in_reply_to_provider_message_id",
 				"email_references",
 				"sent_at",
+				"smtp_accepted_at",
+				"send_attempt_started_at",
 				"received_at",
 				"created_at",
 				"updated_at"
@@ -134,6 +136,8 @@ class SalesMessageRepository
 				"in_reply_to_provider_message_id",
 				"email_references",
 				"sent_at",
+				"smtp_accepted_at",
+				"send_attempt_started_at",
 				"received_at",
 				"created_at",
 				"updated_at"
@@ -653,6 +657,8 @@ class SalesMessageRepository
             return false;
         }
 
+        $this->heldSendLocks[$salesMessageId] = true;
+
         $result = pg_query_params(
             $this->connection(),
             "UPDATE sales_messages
@@ -700,8 +706,6 @@ class SalesMessageRepository
             $this->releaseSendLock($salesMessageId);
             return false;
         }
-
-        $this->heldSendLocks[$salesMessageId] = true;
 
         return true;
     }
@@ -786,16 +790,12 @@ class SalesMessageRepository
         );
 
         if ($result === false) {
-            $this->releaseSendLock($salesMessageId);
             throw new \RuntimeException(
                 "Could not persist sent sales message."
             );
         }
 
-        $completed = pg_num_rows($result) === 1;
-        $this->releaseSendLock($salesMessageId);
-
-        return $completed;
+        return pg_num_rows($result) === 1;
     }
 
     /**
@@ -891,9 +891,9 @@ class SalesMessageRepository
         $recovered = pg_fetch_all($result) ?: [];
 
         foreach ($recovered as $row) {
-            $this->releaseSendLock(
-                (int)$row['sales_message_id']
-            );
+            $recoveredId = (int)$row['sales_message_id'];
+            $this->heldSendLocks[$recoveredId] = true;
+            $this->releaseSendLock($recoveredId);
         }
 
         return count($recovered);

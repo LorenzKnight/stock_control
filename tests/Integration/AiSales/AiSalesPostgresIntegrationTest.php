@@ -52,6 +52,10 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 
 	protected function setUp(): void
 	{
+		pg_query(
+			self::$connection,
+			'SELECT pg_advisory_unlock_all()'
+		);
 		$result = pg_query(
 			self::$connection,
 			'TRUNCATE sales_ai_draft_jobs, ' .
@@ -2378,6 +2382,105 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			null,
 			999,
 			'evidence'
+		);
+	}
+	public function testLockReleasedAfterFailedClaimAndRecovery(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+
+		// Failed claim (already claimed state change):
+		$this->assertTrue(
+			$repository->claimForSend($draftId, 'a')
+		);
+		$repository->failSend($draftId, 'a', 'x', false);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'status = \'DRAFT\' WHERE ' .
+			'sales_message_id = $1',
+			[$draftId]
+		);
+		$this->assertFalse(
+			$repository->claimForSend($draftId, 'b')
+		);
+
+		$other = self::connect();
+		$lock = pg_query_params(
+			$other,
+			'SELECT pg_try_advisory_lock(6954, $1)',
+			[$draftId]
+		);
+		$this->assertSame(
+			't',
+			pg_fetch_result($lock, 0, 0)
+		);
+		pg_query_params(
+			$other,
+			'SELECT pg_advisory_unlock(6954, $1)',
+			[$draftId]
+		);
+		pg_close($other);
+	}
+
+	public function testResolutionUsesKnownAcceptanceDate(): void
+	{
+		pg_query(
+			self::$connection,
+			"INSERT INTO users (name) VALUES ('Admin')"
+		);
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$repository->claimForSend($draftId, 'token');
+		$repository->failSend(
+			$draftId,
+			'token',
+			'uncertain',
+			true,
+			'<id@example.com>',
+			'2026-12-01 10:00:00'
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$service = new \App\AiSales\SalesMessageService(
+			$repository,
+			new \App\AiSales\SalesConversationRepository(),
+			new \App\AiSales\SalesLeadRepository(),
+			null,
+			null,
+			null,
+			$sender,
+			static fn (int $id): bool => $id === 1
+		);
+		$this->assertTrue($service->resolveUncertainSend(
+			$draftId,
+			true,
+			'<id@example.com>',
+			1,
+			'Verified in Sent folder.'
+		));
+
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT status, sent_at, ' .
+			'smtp_accepted_at FROM sales_messages ' .
+			'WHERE sales_message_id = $1',
+			[$draftId]
+		));
+		$this->assertSame('SENT', $row['status']);
+		$this->assertSame(
+			'2026-12-01 10:00:00',
+			$row['sent_at']
 		);
 	}
 }
