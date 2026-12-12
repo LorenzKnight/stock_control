@@ -1007,4 +1007,70 @@ class SalesMessageRepository
         return $result !== false &&
             pg_num_rows($result) === 1;
     }
+
+    public function editDraft(
+        int $salesMessageId,
+        string $message,
+        ?string $expectedUpdatedAt
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_messages
+             SET message = $2,
+                 status = 'PENDING_APPROVAL',
+                 approved = FALSE,
+                 approved_by_user_id = NULL,
+                 approved_at = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE sales_message_id = $1
+               AND direction = 'OUTBOUND'
+               AND status IN (
+                   'PENDING_APPROVAL', 'APPROVED', 'DRAFT'
+               )
+               AND ($3::timestamp IS NULL
+                    OR updated_at = $3::timestamp)
+             RETURNING sales_message_id",
+            [$salesMessageId, $message, $expectedUpdatedAt]
+        );
+        return $result !== false &&
+            pg_num_rows($result) === 1;
+    }
+
+    public function discardDraft(
+        int $salesMessageId
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_messages
+             SET status = 'DISCARDED',
+                 approved = FALSE,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE sales_message_id = $1
+               AND direction = 'OUTBOUND'
+               AND status IN (
+                   'PENDING_APPROVAL', 'APPROVED', 'DRAFT'
+               )
+             RETURNING sales_message_id",
+            [$salesMessageId]
+        );
+        return $result !== false &&
+            pg_num_rows($result) === 1;
+    }
+
+    public function hasNewerInbound(
+        int $conversationId,
+        int $sourceInboundMessageId
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "SELECT 1 FROM sales_messages
+             WHERE conversation_id = $1
+               AND direction = 'INBOUND'
+               AND sales_message_id > $2
+             LIMIT 1",
+            [$conversationId, $sourceInboundMessageId]
+        );
+        return $result !== false &&
+            pg_num_rows($result) === 1;
+    }
 }

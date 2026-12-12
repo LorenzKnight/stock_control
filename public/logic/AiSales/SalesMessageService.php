@@ -138,6 +138,30 @@ class SalesMessageService
 
 		unset($message);
 
+		$maxInboundId = 0;
+		foreach ($messages as $message) {
+			if ($message["direction"] === "INBOUND") {
+				$maxInboundId = max(
+					$maxInboundId,
+					$message["sales_message_id"]
+				);
+			}
+		}
+		foreach ($messages as &$message) {
+			$sourceId = (int)(
+				$message["source_inbound_message_id"] ?? 0
+			);
+			$message["possibly_stale"] =
+				$sourceId > 0 &&
+				$maxInboundId > $sourceId &&
+				in_array(
+					$message["status"],
+					["PENDING_APPROVAL", "APPROVED", "DRAFT"],
+					true
+				);
+		}
+		unset($message);
+
 		return $messages;
 	}
 
