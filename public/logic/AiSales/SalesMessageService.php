@@ -2199,4 +2199,39 @@ class SalesMessageService
 			$expectedUpdatedAt
 		);
 	}
+	public function regenerateDraft(
+		int $salesMessageId,
+		string $expectedUpdatedAt
+	): bool {
+		$draft = $this->repository->findById(
+			$salesMessageId
+		);
+		if ($draft === null) {
+			throw new \InvalidArgumentException(
+				"Draft not found."
+			);
+		}
+		$conversationId =
+			(int)$draft["conversation_id"];
+		$messages = $this->getMessagesByConversation(
+			$conversationId
+		);
+		$this->aiSalesAgentClient ??=
+			new AiSalesAgentClient();
+		$generated = $this->aiSalesAgentClient
+			->generateReply([
+				"conversation" => [
+					"conversation_id" => $conversationId
+				],
+				"messages" => $messages
+			]);
+		// Only replace after successful generation;
+		// editDraft is version-checked, preserves
+		// source/uniqueness and invalidates approval.
+		return $this->repository->editDraft(
+			$salesMessageId,
+			(string)$generated["message"],
+			$expectedUpdatedAt
+		);
+	}
 }

@@ -104,6 +104,22 @@ try {
 			);
 			break;
 
+		case "regenerate":
+			$service = new SalesMessageService(
+				$repository,
+				new SalesConversationRepository(),
+				new SalesLeadRepository()
+			);
+			$ok = $service->regenerateDraft(
+				$salesMessageId,
+				($_POST["expected_updated_at"] ?? "") !== ""
+					? $_POST["expected_updated_at"]
+					: throw new InvalidArgumentException(
+						"expected_updated_at is required."
+					)
+			);
+			break;
+
 		default:
 			throw new InvalidArgumentException(
 				"Unknown action."

@@ -3144,7 +3144,7 @@ window.loadAiSales = async function () {
 												Approve
 											</button>
 												<button type="button" class="edit-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">Edit</button>
-												<button type="button" class="discard-sales-message-btn" data-message-id="${message.sales_message_id}">Discard</button>
+												<button type="button" class="regenerate-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}" >Regenerate</button><button type="button" class="discard-sales-message-btn" data-message-id="${message.sales_message_id}">Discard</button>
 												${message.possibly_stale ? '<p><small>Warning: a newer inbound message exists. Review before sending.</small></p>' : ''}
 										</div>
 									`
@@ -4275,7 +4275,7 @@ document.addEventListener('click', async (event) => {
 		alert(data.message || 'Could not discard draft.');
 		return;
 	}
-	location.reload(); // refresh persisted state, keep history visible
+	document.dispatchEvent(new CustomEvent('ai-sales-refresh-conversation'));
 });
 
 // PR E complete UI: edit, regenerate, FAILED jobs,
@@ -4365,6 +4365,22 @@ document.addEventListener('click', async (e) => {
 	if (cancelBtn) {
 		aiSalesEditingMessageId = null;
 		cancelBtn.closest('div').remove();
+		return;
+	}
+	const regenBtn = e.target.closest(
+		'.regenerate-sales-message-btn');
+	if (regenBtn) {
+		if (!confirm('Regenerate draft? Current ' +
+			'content will be replaced and approval ' +
+			'invalidated.')) return;
+		await aiSalesManageDraft({
+			action: 'regenerate',
+			sales_message_id: regenBtn.dataset.messageId,
+			expected_updated_at:
+				regenBtn.dataset.updatedAt || ''
+		});
+		document.dispatchEvent(new CustomEvent(
+			'ai-sales-refresh-conversation'));
 		return;
 	}
 	const retryBtn = e.target.closest(
