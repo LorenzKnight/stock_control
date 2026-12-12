@@ -1996,6 +1996,10 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 
 	public function testConcurrentResolutionOnlyOneWins(): void
 	{
+		pg_query(
+			self::$connection,
+			"INSERT INTO users (name) VALUES ('Admin')"
+		);
 		$conversationId = $this->insertConversation();
 		$draftId = $this->insertApprovedDraft(
 			$conversationId
