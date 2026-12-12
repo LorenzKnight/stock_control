@@ -4,13 +4,19 @@ namespace App\AiSales;
 
 class SalesMailboxProcessor
 {
+    private SalesAiDraftJobRepository $draftJobs;
+
     public function __construct(
         private SalesMailboxClient $mailbox,
         private SalesMessageRepository $messages,
         private SalesConversationRepository $conversations,
         private SalesContactRepository $contacts,
-        private SalesMessageService $service
-    ) {}
+        private SalesMessageService $service,
+        ?SalesAiDraftJobRepository $draftJobs = null
+    ) {
+        $this->draftJobs = $draftJobs
+            ?? new SalesAiDraftJobRepository();
+    }
 
     public function process(
         int $limit = 30,
@@ -210,11 +216,22 @@ class SalesMailboxProcessor
                         $subject = (string)
                             $email->get("subject");
 
-                        $this->service->receiveMessage(
-                            $conversationId,
-                            $body,
-                            $subject,
-                            "<{$messageId}>"
+                        $received = $this->service
+                            ->receiveMessage(
+                                $conversationId,
+                                $body,
+                                $subject,
+                                "<{$messageId}>"
+                            );
+
+                        // Register the draft job in the
+                        // same transaction as the inbound
+                        // message: both commit or both
+                        // roll back. Generation itself is
+                        // done later by the queue processor,
+                        // never inline here.
+                        $this->draftJobs->enqueue(
+                            (int)$received["sales_message_id"]
                         );
 
                         if (!pg_query($sql, "COMMIT")) {
@@ -224,24 +241,6 @@ class SalesMailboxProcessor
                         }
                         
 						$stats["processed"]++;
-
-						try {
-							$draft = $this->service->generateAiDraft(
-								$conversationId
-							);
-
-							error_log(
-								'[AI Sales] Automatic draft generated: ' .
-								($draft["sales_message_id"] ?? 'unknown')
-							);
-
-						} catch (\Throwable $e) {
-							error_log(
-								'[AI Sales] Automatic draft generation failed ' .
-								'for conversation ' . $conversationId . ': ' .
-								$e->getMessage()
-							);
-						}
 
 						try {
 							$this->notifyNewInboundMessage();

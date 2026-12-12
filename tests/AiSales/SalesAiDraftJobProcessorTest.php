@@ -1,0 +1,87 @@
+<?php
+
+use App\AiSales\SalesAiDraftJobProcessor;
+use App\AiSales\SalesAiDraftJobRepository;
+use App\AiSales\SalesMessageRepository;
+use App\AiSales\SalesMessageService;
+use PHPUnit\Framework\TestCase;
+
+final class SalesAiDraftJobProcessorTest extends TestCase
+{
+	public function testSanitizeErrorRedactsCredentialsAndLimitsLength(): void
+	{
+		$sanitized = SalesAiDraftJobRepository::sanitizeError(
+			'failed password=hunter2 token=abc123 ' .
+			str_repeat('x', 1000)
+		);
+
+		$this->assertStringNotContainsString(
+			'hunter2',
+			$sanitized
+		);
+		$this->assertStringNotContainsString(
+			'abc123',
+			$sanitized
+		);
+		$this->assertLessThanOrEqual(
+			500,
+			strlen($sanitized)
+		);
+	}
+
+	public function testLockConflictReleasesWithoutAttempt(): void
+	{
+		$jobs = $this->createMock(
+			SalesAiDraftJobRepository::class
+		);
+		$jobs->method('claimNext')
+			->willReturnOnConsecutiveCalls(
+				['source_inbound_message_id' => 7],
+				null
+			);
+		$jobs->expects($this->once())
+			->method('releaseWithoutAttempt')
+			->with(
+				7,
+				$this->isType('string')
+			)
+			->willReturn(true);
+		$jobs->expects($this->never())
+			->method('recordFailure');
+
+		$messages = $this->createMock(
+			SalesMessageRepository::class
+		);
+		$messages->method('findBySourceInboundMessageId')
+			->willReturn(null);
+		$messages->method('findById')
+			->willReturn([
+				'sales_message_id' => 7,
+				'conversation_id' => 3,
+				'direction' => 'INBOUND',
+				'status' => 'RECEIVED'
+			]);
+
+		$service = $this->createMock(
+			SalesMessageService::class
+		);
+		$service->method('generateAiDraft')
+			->willThrowException(
+				new RuntimeException(
+					'AI draft generation is already ' .
+					'running for this conversation.'
+				)
+			);
+
+		$processor = new SalesAiDraftJobProcessor(
+			$jobs,
+			$messages,
+			$service
+		);
+
+		$stats = $processor->process(10);
+
+		$this->assertSame(1, $stats['released']);
+		$this->assertSame(0, $stats['failed']);
+	}
+}

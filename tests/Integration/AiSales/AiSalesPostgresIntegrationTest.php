@@ -707,4 +707,354 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			pg_fetch_result($count, 0, 0)
 		);
 	}
+	private function jobRow(int $sourceId): ?array
+	{
+		$result = pg_query_params(
+			self::$connection,
+			'SELECT * FROM sales_ai_draft_jobs ' .
+			'WHERE source_inbound_message_id = $1',
+			[$sourceId]
+		);
+		$row = pg_fetch_assoc($result);
+		return $row === false ? null : $row;
+	}
+
+	private function makeJobDue(int $sourceId): void
+	{
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_ai_draft_jobs ' .
+			'SET next_attempt_at = ' .
+			'CURRENT_TIMESTAMP - INTERVAL \'1 second\' ' .
+			'WHERE source_inbound_message_id = $1',
+			[$sourceId]
+		);
+	}
+
+	public function testEnqueueIsIdempotent(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+
+		$this->assertTrue($jobs->enqueue($sourceId));
+		$this->assertFalse($jobs->enqueue($sourceId));
+		$this->assertSame(
+			'PENDING',
+			$this->jobRow($sourceId)['status']
+		);
+	}
+
+	public function testMessageAndJobRegistrationIsAtomic(): void
+	{
+		$conversationId = $this->insertConversation();
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+
+		pg_query(self::$connection, 'BEGIN');
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs->enqueue($sourceId);
+		pg_query(self::$connection, 'ROLLBACK');
+
+		$this->assertNull($this->jobRow($sourceId));
+
+		$count = pg_query_params(
+			self::$connection,
+			'SELECT COUNT(*) FROM sales_messages ' .
+			'WHERE sales_message_id = $1',
+			[$sourceId]
+		);
+		$this->assertSame(
+			'0',
+			pg_fetch_result($count, 0, 0)
+		);
+
+		pg_query(self::$connection, 'BEGIN');
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs->enqueue($sourceId);
+		pg_query(self::$connection, 'COMMIT');
+
+		$this->assertNotNull($this->jobRow($sourceId));
+	}
+
+	public function testClaimIsExclusiveAcrossWorkers(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+
+		$claimed = $jobs->claimNext('worker-a');
+		$this->assertSame(
+			$sourceId,
+			(int)$claimed['source_inbound_message_id']
+		);
+		$this->assertSame(
+			'PROCESSING',
+			$claimed['status']
+		);
+
+		$this->assertNull($jobs->claimNext('worker-b'));
+	}
+
+	public function testBackoffAndDefinitiveFailureTransitions(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+
+		$jobs->claimNext('w1');
+		$afterFirst = $jobs->recordFailure(
+			$sourceId,
+			'w1',
+			'AI provider timeout'
+		);
+		$this->assertSame('1', $afterFirst['attempts']);
+		$this->assertSame('PENDING', $afterFirst['status']);
+		$delay = strtotime($afterFirst['next_attempt_at'])
+			- time();
+		$this->assertGreaterThanOrEqual(50, $delay);
+		$this->assertLessThanOrEqual(70, $delay);
+
+		$this->makeJobDue($sourceId);
+		$jobs->claimNext('w2');
+		$afterSecond = $jobs->recordFailure(
+			$sourceId,
+			'w2',
+			'AI provider timeout'
+		);
+		$this->assertSame('2', $afterSecond['attempts']);
+		$delay = strtotime($afterSecond['next_attempt_at'])
+			- time();
+		$this->assertGreaterThanOrEqual(110, $delay);
+		$this->assertLessThanOrEqual(130, $delay);
+
+		$this->makeJobDue($sourceId);
+		$jobs->claimNext('w3');
+		$afterThird = $jobs->recordFailure(
+			$sourceId,
+			'w3',
+			'AI provider timeout'
+		);
+		$this->assertSame('3', $afterThird['attempts']);
+		$this->assertSame('FAILED', $afterThird['status']);
+	}
+
+	public function testDefinitiveErrorFailsImmediately(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+		$jobs->claimNext('w1');
+
+		$updated = $jobs->recordFailure(
+			$sourceId,
+			'w1',
+			'Sales contact not found',
+			true
+		);
+
+		$this->assertSame('FAILED', $updated['status']);
+		$this->assertSame('1', $updated['attempts']);
+	}
+
+	public function testAbandonedJobRecoveryAndOldWorkerProtection(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+		$jobs->claimNext('old-worker');
+
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_ai_draft_jobs ' .
+			'SET claimed_at = CURRENT_TIMESTAMP ' .
+			'- INTERVAL \'1000 seconds\' ' .
+			'WHERE source_inbound_message_id = $1',
+			[$sourceId]
+		);
+
+		$recovered = $jobs->claimNext('new-worker');
+		$this->assertSame(
+			$sourceId,
+			(int)$recovered['source_inbound_message_id']
+		);
+
+		$this->assertFalse(
+			$jobs->markCompleted($sourceId, 'old-worker')
+		);
+		$this->assertNull(
+			$jobs->recordFailure(
+				$sourceId,
+				'old-worker',
+				'late failure'
+			)
+		);
+		$this->assertTrue(
+			$jobs->markCompleted($sourceId, 'new-worker')
+		);
+		$this->assertSame(
+			'COMPLETED',
+			$this->jobRow($sourceId)['status']
+		);
+	}
+
+	public function testReleaseWithoutAttemptKeepsAttempts(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+		$jobs->claimNext('w1');
+
+		$this->assertTrue(
+			$jobs->releaseWithoutAttempt($sourceId, 'w1')
+		);
+
+		$row = $this->jobRow($sourceId);
+		$this->assertSame('PENDING', $row['status']);
+		$this->assertSame('0', $row['attempts']);
+	}
+
+	public function testProcessorReconcilesExistingDraft(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+
+		pg_query(
+			self::$connection,
+			'INSERT INTO sales_messages ' .
+			'(conversation_id, direction, sender_type, ' .
+			'message, status, source_inbound_message_id) ' .
+			"VALUES ({$conversationId}, 'OUTBOUND', 'AI', " .
+			"'Existing draft.', 'PENDING_APPROVAL', " .
+			"{$sourceId})"
+		);
+
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+
+		$service = $this->createMock(
+			\App\AiSales\SalesMessageService::class
+		);
+		$service->expects($this->never())
+			->method('generateAiDraft');
+
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			new \App\AiSales\SalesMessageRepository(),
+			$service
+		);
+
+		$stats = $processor->process(10);
+		$this->assertSame(1, $stats['completed']);
+		$this->assertSame(
+			'COMPLETED',
+			$this->jobRow($sourceId)['status']
+		);
+	}
+
+	public function testProcessorRecordsAiProviderFailure(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+
+		$service = $this->createMock(
+			\App\AiSales\SalesMessageService::class
+		);
+		$service->method('generateAiDraft')
+			->willThrowException(
+				new RuntimeException(
+					'AI provider unavailable token=secret123'
+				)
+			);
+
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			new \App\AiSales\SalesMessageRepository(),
+			$service
+		);
+
+		$stats = $processor->process(10);
+		$this->assertSame(1, $stats['failed']);
+
+		$row = $this->jobRow($sourceId);
+		$this->assertSame('PENDING', $row['status']);
+		$this->assertSame('1', $row['attempts']);
+		$this->assertStringNotContainsString(
+			'secret123',
+			$row['last_error']
+		);
+	}
+
+	public function testProcessorHandlesMultipleInboundMessages(): void
+	{
+		$conversationId = $this->insertConversation();
+		$first = $this->insertInbound(
+			$conversationId,
+			'First.'
+		);
+		$second = $this->insertInbound(
+			$conversationId,
+			'Second.'
+		);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($first);
+		$jobs->enqueue($second);
+
+		$seen = [];
+		$service = $this->createMock(
+			\App\AiSales\SalesMessageService::class
+		);
+		$service->method('generateAiDraft')
+			->willReturnCallback(
+				function (
+					int $conversationId,
+					?int $sourceId
+				) use (&$seen): array {
+					$seen[] = $sourceId;
+					return [
+						'sales_message_id' => 900 + $sourceId,
+						'source_inbound_message_id' =>
+							$sourceId,
+						'created' => true
+					];
+				}
+			);
+
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			new \App\AiSales\SalesMessageRepository(),
+			$service
+		);
+
+		$stats = $processor->process(10);
+		$this->assertSame(2, $stats['completed']);
+		sort($seen);
+		$expected = [$first, $second];
+		sort($expected);
+		$this->assertSame($expected, $seen);
+	}
+
+	public function testSchedulerRunsDraftJobProcessor(): void
+	{
+		$bin = file_get_contents(
+			dirname(__DIR__, 3) .
+			'/bin/process-sales-inbox.php'
+		);
+
+		$this->assertStringContainsString(
+			'SalesAiDraftJobProcessor',
+			$bin
+		);
+		$this->assertStringContainsString(
+			'if (!$dryRun)',
+			$bin
+		);
+	}
+
 }

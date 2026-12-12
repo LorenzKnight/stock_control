@@ -749,7 +749,10 @@ CREATE TABLE IF NOT EXISTS sales_ai_draft_jobs (
 
     status VARCHAR(20) NOT NULL DEFAULT 'PENDING'
         CHECK (
-            status IN ('PENDING', 'COMPLETED', 'FAILED')
+            status IN (
+                'PENDING', 'PROCESSING',
+                'COMPLETED', 'FAILED'
+            )
         ),
 
     attempts INTEGER NOT NULL DEFAULT 0
@@ -757,6 +760,10 @@ CREATE TABLE IF NOT EXISTS sales_ai_draft_jobs (
 
     next_attempt_at TIMESTAMP NOT NULL
         DEFAULT CURRENT_TIMESTAMP,
+
+    claimed_at TIMESTAMP NULL,
+
+    claim_token VARCHAR(64) NULL,
 
     last_error TEXT NULL,
 
@@ -770,6 +777,10 @@ CREATE TABLE IF NOT EXISTS sales_ai_draft_jobs (
 CREATE INDEX IF NOT EXISTS idx_sales_ai_draft_jobs_pending
 ON sales_ai_draft_jobs (next_attempt_at)
 WHERE status = 'PENDING';
+
+CREATE INDEX IF NOT EXISTS idx_sales_ai_draft_jobs_processing
+ON sales_ai_draft_jobs (claimed_at)
+WHERE status = 'PROCESSING';
 
 
 -- Complete activity history for every lead
