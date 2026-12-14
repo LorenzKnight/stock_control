@@ -3013,10 +3013,13 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$repository->approve(
 			$draftId, $adminId, $this->versionOf($draftId)
 		);
-		$this->assertTrue($repository->claimForSend(
-			$draftId, 'tok', $this->versionOf($draftId)
-		));
-		$repository->releaseSendLock($draftId);
+		try {
+			$this->assertTrue($repository->claimForSend(
+				$draftId, 'tok', $this->versionOf($draftId)
+			));
+		} finally {
+			$repository->releaseSendLock($draftId);
+		}
 	}
 	public function testStaleDraftDoesNotInvokeSmtp(): void
 	{
@@ -3061,45 +3064,52 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$oldDraftId = $this->insertApprovedDraft(
 			$conversationId, $sourceId
 		);
+		$oldBefore = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT message, status, ' .
+			'source_inbound_message_id FROM ' .
+			'sales_messages WHERE sales_message_id = $1',
+			[$oldDraftId]
+		));
 		$newSourceId = $this->insertInbound(
 			$conversationId, 'Newer question'
 		);
 		$agent = $this->createMock(
 			\App\AiSales\AiSalesAgentClient::class
 		);
-		$agent->method('generateReply')->willReturn([
-			'message' => 'New draft',
-			'subject' => 'Re',
-			'model' => 'test'
-		]);
-		$service = new \App\AiSales\SalesMessageService(
-			new \App\AiSales\SalesMessageRepository(),
-			new \App\AiSales\SalesConversationRepository(),
-			new \App\AiSales\SalesLeadRepository(),
-			null, null, $agent
+		$agent->expects($this->once())
+			->method('generateReply')->willReturn([
+				'message' => 'New draft',
+				'subject' => 'Re',
+				'model' => 'test'
+			]);
+		$service = $this->realDraftService(
+			$conversationId, $agent
 		);
-		try {
-			$service->generateAiDraft(
-				$conversationId, $newSourceId
-			);
-		} catch (\Throwable $e) {
-			// Commercial context may be incomplete in
-			// fixture; uniqueness asserted below via
-			// repository-level draft creation instead.
-		}
+		$first = $service->generateAiDraft(
+			$conversationId, $newSourceId
+		);
+		$second = $service->generateAiDraft(
+			$conversationId, $newSourceId
+		);
+		$this->assertSame(
+			$first['sales_message_id'],
+			$second['sales_message_id']
+		);
 		$count = pg_fetch_result(pg_query_params(
 			self::$connection,
 			'SELECT COUNT(*) FROM sales_messages WHERE ' .
 			'source_inbound_message_id = $1',
 			[$newSourceId]
 		), 0, 0);
-		$this->assertLessThanOrEqual(1, (int)$count);
-		$old = pg_fetch_result(pg_query_params(
+		$this->assertSame('1', $count);
+		$oldAfter = pg_fetch_assoc(pg_query_params(
 			self::$connection,
-			'SELECT COUNT(*) FROM sales_messages WHERE ' .
-			'sales_message_id = $1',
+			'SELECT message, status, ' .
+			'source_inbound_message_id FROM ' .
+			'sales_messages WHERE sales_message_id = $1',
 			[$oldDraftId]
-		), 0, 0);
-		$this->assertSame('1', $old);
+		));
+		$this->assertSame($oldBefore, $oldAfter);
 	}
 }
