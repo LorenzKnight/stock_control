@@ -173,10 +173,29 @@ class SalesMessageRepository
 		int $approvedByUserId,
 		string $expectedUpdatedAt
 	): void {
-		// Guarded transition: SENDING, SEND_UNCERTAIN
-		// and SENT can never return to APPROVED here.
+		// Serialize with inbound reception (6955).
+		$conn = $this->connection();
+		if (pg_transaction_status($conn)
+			!== PGSQL_TRANSACTION_IDLE
+			|| !pg_query($conn,
+				"BEGIN ISOLATION LEVEL READ COMMITTED")) {
+			throw new \RuntimeException(
+				"Could not begin approval transaction."
+			);
+		}
+		$convLock = pg_query_params($conn,
+			"SELECT pg_advisory_xact_lock(6955, " .
+			"conversation_id) FROM sales_messages " .
+			"WHERE sales_message_id = $1",
+			[$salesMessageId]);
+		if ($convLock === false) {
+			pg_query($conn, "ROLLBACK");
+			throw new \RuntimeException(
+				"Could not acquire conversation lock."
+			);
+		}
 		$result = pg_query_params(
-			$this->connection(),
+			$conn,
 			"UPDATE sales_messages
 			 SET status = 'APPROVED',
 			     approved = TRUE,
@@ -208,8 +227,15 @@ class SalesMessageRepository
 			$result === false ||
 			pg_num_rows($result) !== 1
 		) {
+			pg_query($conn, "ROLLBACK");
 			throw new \RuntimeException(
 				"Could not approve sales message."
+			);
+		}
+		if (!pg_query($conn, "COMMIT")) {
+			pg_query($conn, "ROLLBACK");
+			throw new \RuntimeException(
+				"Could not commit approval."
 			);
 		}
 	}
@@ -713,7 +739,7 @@ class SalesMessageRepository
         }
 
         $result = pg_query_params(
-            $this->connection(),
+            $conn,
             "UPDATE sales_messages
              SET status = 'SENDING',
                  send_claimed_at = CURRENT_TIMESTAMP,
@@ -752,7 +778,7 @@ class SalesMessageRepository
         );
 
         if ($result === false) {
-            pg_query($this->connection(), "ROLLBACK");
+            pg_query($conn, "ROLLBACK");
             $this->releaseSendLock($salesMessageId);
             throw new \RuntimeException(
                 "Could not claim sales message for sending."
@@ -760,8 +786,8 @@ class SalesMessageRepository
         }
 
         $claimed = pg_num_rows($result) === 1;
-        if (!pg_query($this->connection(), "COMMIT")) {
-            pg_query($this->connection(), "ROLLBACK");
+        if (!pg_query($conn, "COMMIT")) {
+            pg_query($conn, "ROLLBACK");
             $this->releaseSendLock($salesMessageId);
             throw new \RuntimeException(
                 "Could not commit claim transaction."
