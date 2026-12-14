@@ -680,6 +680,19 @@ class SalesMessageRepository
         $this->heldSendLocks[$salesMessageId] =
             $this->connection();
 
+        // Serialize with inbound reception per
+        // conversation (namespace 6955). Short
+        // transaction only around the claim UPDATE;
+        // never held during SMTP.
+        pg_query($this->connection(), "BEGIN");
+        pg_query_params(
+            $this->connection(),
+            "SELECT pg_advisory_xact_lock(6955, " .
+            "conversation_id) FROM sales_messages " .
+            "WHERE sales_message_id = $1",
+            [$salesMessageId]
+        );
+
         $result = pg_query_params(
             $this->connection(),
             "UPDATE sales_messages
@@ -720,13 +733,17 @@ class SalesMessageRepository
         );
 
         if ($result === false) {
+            pg_query($this->connection(), "ROLLBACK");
             $this->releaseSendLock($salesMessageId);
             throw new \RuntimeException(
                 "Could not claim sales message for sending."
             );
         }
 
-        if (pg_num_rows($result) !== 1) {
+        $claimed = pg_num_rows($result) === 1;
+        pg_query($this->connection(), "COMMIT");
+
+        if (!$claimed) {
             $this->releaseSendLock($salesMessageId);
             return false;
         }
