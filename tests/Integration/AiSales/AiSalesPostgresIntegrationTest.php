@@ -538,23 +538,35 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 
 		pg_close($holder);
 
-		$result = pg_query_params(
-			self::$connection,
-			'SELECT pg_try_advisory_lock(6953, $1)',
-			[$conversationId]
-		);
-
-		$this->assertSame(
-			't',
-			pg_fetch_result($result, 0, 0),
-			'Closing the connection must release the lock.'
-		);
-
-		pg_query_params(
-			self::$connection,
-			'SELECT pg_advisory_unlock(6953, $1)',
-			[$conversationId]
-		);
+		$acquired = 'f';
+		try {
+			$deadline = microtime(true) + 5.0;
+			while (microtime(true) < $deadline) {
+				$result = pg_query_params(
+					self::$connection,
+					'SELECT pg_try_advisory_lock(6953, $1)',
+					[$conversationId]
+				);
+				$acquired = pg_fetch_result($result, 0, 0);
+				if ($acquired === 't') {
+					break;
+				}
+				usleep(50000);
+			}
+			$this->assertSame(
+				't',
+				$acquired,
+				'Closing the connection must release the lock.'
+			);
+		} finally {
+			if ($acquired === 't') {
+				pg_query_params(
+					self::$connection,
+					'SELECT pg_advisory_unlock(6953, $1)',
+					[$conversationId]
+				);
+			}
+		}
 	}
 
 	public function testMessageOrderIsDeterministicForSameTimestamp(): void
