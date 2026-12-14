@@ -143,14 +143,6 @@ class SalesMailboxProcessor
                         continue;
                     }
 
-                    // Serialize with send claim per conversation
-            // (namespace 6955, acquired after message lock).
-            pg_query_params(
-                $sql,
-                "SELECT pg_advisory_xact_lock(6955, $1)",
-                [$conversationId]
-            );
-
             $existing = $this->messages
                         ->findByProviderMessageId(
                             $messageId
@@ -294,11 +286,16 @@ class SalesMailboxProcessor
 
             // Serialize with send claim per conversation
             // (namespace 6955, acquired after message lock).
-            pg_query_params(
+            $convLock = pg_query_params(
                 $sql,
                 "SELECT pg_advisory_xact_lock(6955, $1)",
                 [$conversationId]
             );
+            if ($convLock === false) {
+                throw new \RuntimeException(
+                    "Could not acquire conversation lock."
+                );
+            }
 
             $existing = $this->messages
                 ->findByProviderMessageId($messageId);

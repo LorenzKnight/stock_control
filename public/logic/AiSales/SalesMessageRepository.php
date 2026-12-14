@@ -684,14 +684,33 @@ class SalesMessageRepository
         // conversation (namespace 6955). Short
         // transaction only around the claim UPDATE;
         // never held during SMTP.
-        pg_query($this->connection(), "BEGIN");
-        pg_query_params(
-            $this->connection(),
+        $conn = $this->connection();
+        if (pg_transaction_status($conn)
+            !== PGSQL_TRANSACTION_IDLE) {
+            $this->releaseSendLock($salesMessageId);
+            return false;
+        }
+        if (!pg_query($conn,
+            "BEGIN ISOLATION LEVEL READ COMMITTED")) {
+            $this->releaseSendLock($salesMessageId);
+            throw new \RuntimeException(
+                "Could not begin claim transaction."
+            );
+        }
+        $convLock = pg_query_params(
+            $conn,
             "SELECT pg_advisory_xact_lock(6955, " .
             "conversation_id) FROM sales_messages " .
             "WHERE sales_message_id = $1",
             [$salesMessageId]
         );
+        if ($convLock === false) {
+            pg_query($conn, "ROLLBACK");
+            $this->releaseSendLock($salesMessageId);
+            throw new \RuntimeException(
+                "Could not acquire conversation lock."
+            );
+        }
 
         $result = pg_query_params(
             $this->connection(),
@@ -741,7 +760,13 @@ class SalesMessageRepository
         }
 
         $claimed = pg_num_rows($result) === 1;
-        pg_query($this->connection(), "COMMIT");
+        if (!pg_query($this->connection(), "COMMIT")) {
+            pg_query($this->connection(), "ROLLBACK");
+            $this->releaseSendLock($salesMessageId);
+            throw new \RuntimeException(
+                "Could not commit claim transaction."
+            );
+        }
 
         if (!$claimed) {
             $this->releaseSendLock($salesMessageId);

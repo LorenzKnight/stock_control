@@ -1197,7 +1197,6 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$GLOBALS['sql'] = self::$connection;
 			pg_query($other, 'ROLLBACK');
 			pg_close($other);
-			pg_query(self::$connection, 'COMMIT');
 		}
 
 		$this->assertFalse($jobs->enqueue($sourceId));
@@ -1581,7 +1580,6 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$other = self::connect();
 
 		try {
-			pg_query(self::$connection, 'BEGIN');
 			$this->assertTrue(
 				$repository->claimForSend($draftId, 'worker-a', $this->versionOf($draftId))
 			);
@@ -1593,7 +1591,6 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		} finally {
 			$GLOBALS['sql'] = self::$connection;
 			pg_close($other);
-			pg_query(self::$connection, 'COMMIT');
 		}
 
 		$this->assertFalse(
