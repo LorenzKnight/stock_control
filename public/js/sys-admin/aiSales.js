@@ -3138,7 +3138,7 @@ window.loadAiSales = async function () {
 										<div class="ai-sales-message-actions">
 											<button
 												type="button"
-												class="button-style-agree approve-sales-message-btn"
+												class="button-style-agree approve-sales-message-btn" ${message.possibly_stale ? 'disabled' : ''}
 												data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}"
 											>
 												Approve
@@ -3156,12 +3156,12 @@ window.loadAiSales = async function () {
 									? `
 										<div class="ai-sales-message-actions">
 											<p>
-												<small>Message approved</small>
+												<small>Message approved</small>${message.possibly_stale ? '<p><small>Warning: a newer inbound message exists. This approved draft is stale and cannot be sent.</small></p>' : ''}
 											</p>
 
 											<button
 												type="button"
-												class="button-style-agree send-sales-message-btn"
+												class="button-style-agree send-sales-message-btn" ${message.possibly_stale ? 'disabled' : ''}
 												data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}"
 											>
 												Send

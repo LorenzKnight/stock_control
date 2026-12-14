@@ -1086,6 +1086,7 @@ class SalesMessageRepository
             "SELECT 1 FROM sales_messages
              WHERE conversation_id = $1
                AND direction = 'INBOUND'
+               AND status = 'RECEIVED'
                AND sales_message_id > $2
              LIMIT 1",
             [$conversationId, $sourceInboundMessageId]

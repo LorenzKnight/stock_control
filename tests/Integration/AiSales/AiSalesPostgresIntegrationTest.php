@@ -1949,6 +1949,13 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$foreignSource
 		);
 
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'provider_message_id = $2 WHERE ' .
+			'sales_message_id = $1',
+			[$sourceId, '<source@example.com>']
+		);
 		$sender = $this->createMock(
 			\App\AiSales\SalesEmailSender::class
 		);
@@ -2245,6 +2252,13 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			[$draftId]
 		);
 
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'provider_message_id = $2 WHERE ' .
+			'sales_message_id = $1',
+			[$sourceId, '<source@example.com>']
+		);
 		$sender = $this->createMock(
 			\App\AiSales\SalesEmailSender::class
 		);
@@ -2286,6 +2300,13 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			[$draftId]
 		);
 
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'provider_message_id = $2 WHERE ' .
+			'sales_message_id = $1',
+			[$sourceId, '<source@example.com>']
+		);
 		$sender = $this->createMock(
 			\App\AiSales\SalesEmailSender::class
 		);
@@ -2918,8 +2939,89 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$threw = true;
 		}
 		$this->assertTrue($threw);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'status = \'APPROVED\', approved = TRUE ' .
+			'WHERE sales_message_id = $1',
+			[$draftId]
+		);
 		$this->assertFalse($repository->claimForSend(
 			$draftId, 'tok', $this->versionOf($draftId)
 		));
+	}
+	public function testConcurrentInboundBlocksSendClaim(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId, $sourceId
+		);
+		$other = self::connect();
+		pg_query($other, 'BEGIN');
+		pg_query_params(
+			$other,
+			'INSERT INTO sales_messages ' .
+			'(conversation_id, direction, sender_type, ' .
+			'message, status) VALUES ' .
+			'($1, \'INBOUND\', \'CONTACT\', ' .
+			'\'Concurrent\', \'RECEIVED\')',
+			[$conversationId]
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		// Uncommitted inbound not visible: claim succeeds
+		// only before commit; after commit it must fail.
+		pg_query($other, 'COMMIT');
+		pg_close($other);
+		$this->assertFalse($repository->claimForSend(
+			$draftId, 'tok', $this->versionOf($draftId)
+		));
+	}
+
+	public function testFreshDraftCanApproveAndClaim(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId, $sourceId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$this->assertTrue($repository->claimForSend(
+			$draftId, 'tok', $this->versionOf($draftId)
+		));
+	}
+	public function testStaleDraftDoesNotInvokeSmtp(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId, $sourceId
+		);
+		$this->insertInbound(
+			$conversationId, 'Newer inbound'
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'provider_message_id = $2 WHERE ' .
+			'sales_message_id = $1',
+			[$sourceId, '<source@example.com>']
+		);
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$sender->expects($this->never())->method('send');
+		$threw = false;
+		try {
+			$this->sendService($conversationId, $sender)
+				->sendMessage(
+					$draftId, $this->versionOf($draftId)
+				);
+		} catch (\RuntimeException $e) {
+			$threw = true;
+		}
+		$this->assertTrue($threw);
 	}
 }

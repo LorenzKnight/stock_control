@@ -140,7 +140,8 @@ class SalesMessageService
 
 		$maxInboundId = 0;
 		foreach ($messages as $message) {
-			if ($message["direction"] === "INBOUND") {
+			if ($message["direction"] === "INBOUND" &&
+				$message["status"] === "RECEIVED") {
 				$maxInboundId = max(
 					$maxInboundId,
 					$message["sales_message_id"]
