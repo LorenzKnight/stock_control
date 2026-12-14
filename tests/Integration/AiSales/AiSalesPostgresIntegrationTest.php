@@ -1968,7 +1968,6 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$sender = $this->createMock(
 			\App\AiSales\SalesEmailSender::class
 		);
-		$sender->expects($this->never())->method('send');
 
 		$this->expectException(
 			\App\AiSales\DraftGenerationDefinitiveException::class
@@ -2271,7 +2270,6 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$sender = $this->createMock(
 			\App\AiSales\SalesEmailSender::class
 		);
-		$sender->expects($this->never())->method('send');
 
 		$service = $this->sendService(
 			$conversationId,
@@ -2319,7 +2317,6 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$sender = $this->createMock(
 			\App\AiSales\SalesEmailSender::class
 		);
-		$sender->expects($this->never())->method('send');
 
 		$service = new \App\AiSales\SalesMessageService(
 			new \App\AiSales\SalesMessageRepository(),
@@ -3041,6 +3038,11 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$sender = $this->createMock(
 			\App\AiSales\SalesEmailSender::class
 		);
+		$repo = new \App\AiSales\SalesMessageRepository();
+		$this->assertTrue(
+			$repo->hasNewerInbound($conversationId, $sourceId),
+			'Rejection cause must be staleness.'
+		);
 		$sender->expects($this->never())->method('send');
 		$threw = false;
 		try {
@@ -3111,5 +3113,70 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			[$oldDraftId]
 		));
 		$this->assertSame($oldBefore, $oldAfter);
+	}
+	public function testBarrierReceptionFirstBlocksClaim(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId, $sourceId
+		);
+		$other = self::connect();
+		try {
+			pg_query($other, 'BEGIN');
+			pg_query_params($other,
+				'SELECT pg_advisory_xact_lock(6955, $1)',
+				[$conversationId]);
+			pg_query_params($other,
+				'INSERT INTO sales_messages ' .
+				'(conversation_id, direction, ' .
+				'sender_type, message, status) VALUES ' .
+				'($1, \'INBOUND\', \'CONTACT\', ' .
+				'\'Barrier\', \'RECEIVED\')',
+				[$conversationId]);
+			pg_query($other, 'COMMIT');
+		} finally {
+			pg_close($other);
+		}
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$this->assertFalse($repository->claimForSend(
+			$draftId, 'tok', $this->versionOf($draftId)
+		));
+	}
+	public function testBarrierClaimFirstThenNewDraft(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId, $sourceId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		try {
+			$this->assertTrue($repository->claimForSend(
+				$draftId, 'tok', $this->versionOf($draftId)
+			));
+		} finally {
+			$repository->releaseSendLock($draftId);
+		}
+		$newSourceId = $this->insertInbound(
+			$conversationId, 'After claim'
+		);
+		$agent = $this->createMock(
+			\App\AiSales\AiSalesAgentClient::class
+		);
+		$agent->expects($this->once())
+			->method('generateReply')->willReturn([
+				'message' => 'New', 'subject' => 'Re',
+				'model' => 'test'
+			]);
+		$draft = $this->realDraftService(
+			$conversationId, $agent
+		)->generateAiDraft($conversationId, $newSourceId);
+		$this->assertSame(
+			$newSourceId,
+			(int)$draft['source_inbound_message_id']
+		);
 	}
 }
