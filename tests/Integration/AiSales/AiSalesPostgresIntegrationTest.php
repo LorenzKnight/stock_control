@@ -3056,7 +3056,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		} catch (\RuntimeException $e) {
 			$threw = true;
 			$this->assertStringContainsString(
-				'no longer approved',
+				'STALE_DRAFT',
 				$e->getMessage()
 			);
 		}

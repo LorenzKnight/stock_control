@@ -490,6 +490,19 @@ class SalesMessageService
 					$references
 				)
 			) {
+				$sourceId = (int)($message[
+					"source_inbound_message_id"
+				] ?? 0);
+				if ($sourceId > 0 && $this->repository
+					->hasNewerInbound(
+						(int)$message["conversation_id"],
+						$sourceId
+					)) {
+					throw new \RuntimeException(
+						"STALE_DRAFT: a newer inbound " .
+						"message makes this draft stale."
+					);
+				}
 				throw new \RuntimeException(
 					"Sales message is already being " .
 					"sent or is no longer approved."

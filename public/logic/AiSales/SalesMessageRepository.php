@@ -183,6 +183,7 @@ class SalesMessageRepository
 				"Could not begin approval transaction."
 			);
 		}
+		try {
 		$convLock = pg_query_params($conn,
 			"SELECT pg_advisory_xact_lock(6955, " .
 			"conversation_id) FROM sales_messages " .
@@ -233,10 +234,15 @@ class SalesMessageRepository
 			);
 		}
 		if (!pg_query($conn, "COMMIT")) {
-			pg_query($conn, "ROLLBACK");
 			throw new \RuntimeException(
 				"Could not commit approval."
 			);
+		}
+		} catch (\Throwable $e) {
+			if (pg_transaction_status($conn) > 0) {
+				pg_query($conn, "ROLLBACK");
+			}
+			throw $e;
 		}
 	}
 
