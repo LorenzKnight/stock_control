@@ -3182,4 +3182,43 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			(int)$draft['source_inbound_message_id']
 		);
 	}
+	public function testLock6955ContentionBarrier(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId, $sourceId
+		);
+		$other = self::connect();
+		try {
+			pg_query($other, 'BEGIN');
+			pg_query_params($other,
+				'SELECT pg_advisory_xact_lock(6955, $1)',
+				[$conversationId]);
+			// Barrier: claim connection cannot acquire
+			// 6955 while reception holds it.
+			$try = pg_query_params(self::$connection,
+				'SELECT pg_try_advisory_xact_lock' .
+				'(6955, $1)', [$conversationId]);
+			$this->assertSame(
+				'f', pg_fetch_result($try, 0, 0),
+				'Lock 6955 must be contended.'
+			);
+			pg_query_params($other,
+				'INSERT INTO sales_messages ' .
+				'(conversation_id, direction, ' .
+				'sender_type, message, status) VALUES ' .
+				'($1, \'INBOUND\', \'CONTACT\', ' .
+				'\'Barrier\', \'RECEIVED\')',
+				[$conversationId]);
+			pg_query($other, 'COMMIT');
+		} finally {
+			pg_close($other);
+		}
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$this->assertFalse($repository->claimForSend(
+			$draftId, 'tok', $this->versionOf($draftId)
+		));
+	}
 }
