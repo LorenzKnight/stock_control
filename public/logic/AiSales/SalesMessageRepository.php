@@ -239,9 +239,7 @@ class SalesMessageRepository
 			);
 		}
 		} catch (\Throwable $e) {
-			if (pg_transaction_status($conn) > 0) {
-				pg_query($conn, "ROLLBACK");
-			}
+			@pg_query($conn, "ROLLBACK");
 			throw $e;
 		}
 	}
