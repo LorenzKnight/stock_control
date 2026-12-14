@@ -1968,6 +1968,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$sender = $this->createMock(
 			\App\AiSales\SalesEmailSender::class
 		);
+		$sender->expects($this->never())->method('send');
 
 		$this->expectException(
 			\App\AiSales\DraftGenerationDefinitiveException::class
@@ -2270,6 +2271,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$sender = $this->createMock(
 			\App\AiSales\SalesEmailSender::class
 		);
+		$sender->expects($this->never())->method('send');
 
 		$service = $this->sendService(
 			$conversationId,
@@ -2317,6 +2319,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$sender = $this->createMock(
 			\App\AiSales\SalesEmailSender::class
 		);
+		$sender->expects($this->never())->method('send');
 
 		$service = new \App\AiSales\SalesMessageService(
 			new \App\AiSales\SalesMessageRepository(),
