@@ -3436,7 +3436,7 @@ WORKER
 					fn(): bool => $lockCount(
 						'SELECT COUNT(*) FROM pg_locks '
 						. 'WHERE locktype = $1 '
-						. 'AND classid = 6955 AND objid = $2 '
+						. 'AND classid = 6955 AND objid = $2 AND objsubid = 2 AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND pid <> pg_backend_pid() '
 						. 'AND granted',
 						['advisory', $conversationId]
 					) === 1 && $lockCount(
@@ -3458,7 +3458,7 @@ WORKER
 					fn(): bool => $lockCount(
 						'SELECT COUNT(*) FROM pg_locks '
 						. 'WHERE locktype = $1 '
-						. 'AND classid = 6955 AND objid = $2 '
+						. 'AND classid = 6955 AND objid = $2 AND objsubid = 2 AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND pid <> pg_backend_pid() '
 						. 'AND NOT granted',
 						['advisory', $conversationId]
 					) >= 1,
@@ -3575,5 +3575,18 @@ WORKER
 				@unlink($worker);
 			}
 		}
+	}
+
+	public function testSendLockReentranceAndRelease(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$draftId = $this->insertApprovedDraft($conversationId, $sourceId);
+		$repository = new \App\AiSales\SalesMessageRepository();
+		$this->assertTrue($repository->tryAcquireSendLock($draftId));
+		$this->assertFalse($repository->tryAcquireSendLock($draftId), 'Reentrant acquisition must be rejected.');
+		$repository->releaseSendLock($draftId);
+		$this->assertTrue($repository->tryAcquireSendLock($draftId), 'Lock must be reacquirable after confirmed unlock.');
+		$repository->releaseSendLock($draftId);
 	}
 }

@@ -920,27 +920,43 @@ class SalesMessageRepository
         }
         $lockConnection =
             $this->heldSendLocks[$salesMessageId];
-        unset($this->heldSendLocks[$salesMessageId]);
-        // After a SQL error the transaction is aborted
-        // and every command is ignored; roll back first
-        // so the unlock actually executes.
+        // Never roll back a transaction we do not own.
+        // In an aborted transaction the unlock would be
+        // ignored, so keep the reference for a later retry.
         if (
             pg_transaction_status($lockConnection)
                 === PGSQL_TRANSACTION_INERROR
         ) {
-            pg_query($lockConnection, "ROLLBACK");
+            error_log(
+                'releaseSendLock: connection in error ' .
+                'state; keeping lock reference.'
+            );
+            return;
         }
-
-        pg_query_params(
+        $result = pg_query_params(
             $lockConnection,
             "SELECT pg_advisory_unlock(6954, $1)",
             [$salesMessageId]
         );
+        if (
+            $result === false ||
+            pg_fetch_result($result, 0, 0) !== 't'
+        ) {
+            error_log(
+                'releaseSendLock: pg_advisory_unlock ' .
+                'did not confirm release.'
+            );
+            return;
+        }
+        unset($this->heldSendLocks[$salesMessageId]);
     }
 
     public function tryAcquireSendLock(
         int $salesMessageId
     ): bool {
+        if (isset($this->heldSendLocks[$salesMessageId])) {
+            return false;
+        }
         $lock = pg_query_params(
             $this->connection(),
             "SELECT pg_try_advisory_lock(6954, $1)",
