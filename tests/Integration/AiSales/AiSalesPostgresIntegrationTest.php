@@ -3226,11 +3226,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				(string)$value
 			) . "'";
 		};
-		$dsn = 'host=' . $quote($config['host'])
-			. ' port=' . $quote($config['port'])
-			. ' dbname=' . $quote($config['dbname'])
-			. ' user=' . $quote($config['user'])
-			. ' password=' . $quote($config['password']);
+		$dsn = 'host=' . self::escapeConnectionValue($config['host']) . ' port=' . self::escapeConnectionValue($config['port']) . ' dbname=' . self::escapeConnectionValue($config['dbname']) . ' user=' . self::escapeConnectionValue($config['user']) . ' password=' . self::escapeConnectionValue($config['password']) . ' connect_timeout=5';
 		$root = dirname(__DIR__, 3);
 		$workerCode = str_replace(
 			'__ROOT__',
@@ -3248,6 +3244,11 @@ if (!$GLOBALS['sql']) {
 	fwrite(STDERR, "Worker could not connect.\n");
 	exit(2);
 }
+$db = pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT current_database()'), 0, 0);
+if ($db !== 'allstockcontrol_test') { fwrite(STDERR, "Wrong database.\n"); exit(2); }
+pg_query($GLOBALS['sql'], "SET statement_timeout = '15s'");
+pg_query($GLOBALS['sql'], "SET lock_timeout = '10s'");
+file_put_contents(getenv('E3_PID_FILE'), (string)pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT pg_backend_pid()'), 0, 0));
 try {
 	if (getenv('E3_MODE') === 'claim') {
 		$repository =
@@ -3351,7 +3352,7 @@ WORKER
 						'E3_DRAFT' => (string)$draftId,
 						'E3_VERSION' => $version,
 						'E3_CONV' => (string)$conversationId,
-						'E3_MESSAGE_ID' => $messageId,
+						'E3_MESSAGE_ID' => $messageId, 'E3_PID_FILE' => $worker . '-' . $mode . '.pid',
 					]);
 					$process = proc_open(
 						[PHP_BINARY, $worker],
@@ -3560,6 +3561,8 @@ WORKER
 					[$conversationId, $sourceId]
 				);
 				$this->assertSame(1, $jobs);
+				$jobStatus = pg_fetch_result(pg_query_params(self::$connection, 'SELECT j.status FROM sales_ai_draft_jobs j JOIN sales_messages m ON m.sales_message_id = j.source_inbound_message_id WHERE m.conversation_id = $1 AND m.sales_message_id > $2', [$conversationId, $sourceId]), 0, 0);
+				$this->assertSame('PENDING', $jobStatus);
 			} finally {
 				foreach ($processes as $info) {
 					$status = proc_get_status($info['process']);
@@ -3587,6 +3590,10 @@ WORKER
 		$this->assertFalse($repository->tryAcquireSendLock($draftId), 'Reentrant acquisition must be rejected.');
 		$repository->releaseSendLock($draftId);
 		$this->assertTrue($repository->tryAcquireSendLock($draftId), 'Lock must be reacquirable after confirmed unlock.');
+		$repository->releaseSendLock($draftId);
+		$this->assertTrue($repository->tryAcquireSendLock($draftId));
+		$otherInstance = new \App\AiSales\SalesMessageRepository();
+		$this->assertFalse($otherInstance->tryAcquireSendLock($draftId), 'Same-connection instance must not reenter.');
 		$repository->releaseSendLock($draftId);
 	}
 }
