@@ -3708,7 +3708,7 @@ WORKER
 		$dsn = 'host=' . self::escapeConnectionValue($config['host']) . ' port=' . self::escapeConnectionValue($config['port']) . ' dbname=' . self::escapeConnectionValue($config['dbname']) . ' user=' . self::escapeConnectionValue($config['user']) . ' password=' . self::escapeConnectionValue($config['password']) . ' connect_timeout=5';
 		$root = dirname(__DIR__, 3);
 		$worker = tempnam(sys_get_temp_dir(), 'e4worker-');
-		file_put_contents($worker, '<?php require ' . var_export($root . '/vendor/autoload.php', true) . '; $GLOBALS["sql"]=pg_connect(getenv("E4_DSN"), PGSQL_CONNECT_FORCE_NEW); $j=new App\AiSales\SalesAiDraftJobRepository(); echo $j->retryFailedWithAudit((int)getenv("E4_SOURCE"), 1) ? "OK" : "NO";');
+		file_put_contents($worker, '<?php require ' . var_export($root . '/vendor/autoload.php', true) . '; require ' . var_export($root . '/public/logic/global_arrays.php', true) . '; require ' . var_export($root . '/public/inc/functions.php', true) . '; $GLOBALS["sql"]=pg_connect(getenv("E4_DSN"), PGSQL_CONNECT_FORCE_NEW); $j=new App\AiSales\SalesAiDraftJobRepository(); echo $j->retryFailedWithAudit((int)getenv("E4_SOURCE"), 1) ? "OK" : "NO";');
 		$procs = [];
 		try {
 			for ($i = 0; $i < 2; $i++) {
