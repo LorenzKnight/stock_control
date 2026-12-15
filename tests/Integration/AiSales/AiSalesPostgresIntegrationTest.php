@@ -3683,7 +3683,9 @@ WORKER
 		$sourceId = $this->insertInbound($conversationId);
 		pg_query_params(self::$connection, "INSERT INTO sales_ai_draft_jobs (source_inbound_message_id, status, attempts) VALUES ($1, 'FAILED', 3)", [$sourceId]);
 		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
-		$this->assertFalse($jobs->retryFailedWithAudit($sourceId, 0));
+		pg_query(self::$connection, 'ALTER TABLE activity_history RENAME TO activity_history_bak');
+		try { $this->assertFalse($jobs->retryFailedWithAudit($sourceId, 1)); }
+		finally { pg_query(self::$connection, 'ALTER TABLE activity_history_bak RENAME TO activity_history'); }
 		$this->assertSame('FAILED', pg_fetch_result(pg_query_params(self::$connection, 'SELECT status FROM sales_ai_draft_jobs WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0));
 		$this->assertTrue($jobs->retryFailedWithAudit($sourceId, 1));
 		$this->assertSame('PENDING', pg_fetch_result(pg_query_params(self::$connection, 'SELECT status FROM sales_ai_draft_jobs WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0));

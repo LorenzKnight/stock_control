@@ -411,6 +411,9 @@ class SalesAiDraftJobRepository
             return false;
         }
         $conn = $this->connection();
+        if (pg_transaction_status($conn) !== PGSQL_TRANSACTION_IDLE) {
+            return false;
+        }
         if (!pg_query($conn, 'BEGIN')) {
             return false;
         }
