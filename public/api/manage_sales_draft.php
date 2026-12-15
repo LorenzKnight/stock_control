@@ -143,7 +143,7 @@ try {
 		? (int)($_POST["source_inbound_message_id"] ?? 0)
 		: $salesMessageId;
 	try {
-		log_activity(
+		$auditOk = log_activity(
 			$userId,
 			"manage_ai_sales_draft",
 			"AI Sales draft action {$action} " .
@@ -153,6 +153,9 @@ try {
 				: "sales_messages",
 			$auditId
 		);
+		if ($auditOk === false) {
+			error_log("[AI Sales] audit log returned false for {$action} {$auditId}");
+		}
 	} catch (Throwable $e) {
 		// Change already persisted; do not report
 		// failure to the administrator.

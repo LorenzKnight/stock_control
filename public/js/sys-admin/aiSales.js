@@ -3197,11 +3197,11 @@ window.loadAiSales = async function () {
 			if (Array.isArray(data.failed_jobs) && data.failed_jobs.length) {
 				messagesContainer.innerHTML += data.failed_jobs.map(job => `
 					<div class="ai-sales-failed-job">
-						<strong>FAILED</strong>
-						<span>Attempts: ${escapeHtml(job.attempts)}</span>
+						<strong>${escapeHtml({es:'FALLIDO',en:'FAILED',sv:'MISSLYCKAD'}[(document.documentElement.lang||'en').slice(0,2)]||'FAILED')}</strong>
+						<span>${escapeHtml({es:'Intentos',en:'Attempts',sv:'Försök'}[(document.documentElement.lang||'en').slice(0,2)]||'Attempts')}: ${escapeHtml(job.attempts)}</span>
 						<span>${escapeHtml(job.last_error || '')}</span>
-						<span>Message: ${escapeHtml(job.source_inbound_message_id)}</span>
-						<button type="button" class="retry-failed-job-btn" data-source-id="${escapeHtml(job.source_inbound_message_id)}">Retry</button>
+						<span>${escapeHtml({es:'Mensaje',en:'Message',sv:'Meddelande'}[(document.documentElement.lang||'en').slice(0,2)]||'Message')}: ${escapeHtml(job.source_inbound_message_id)}</span>
+						<button type="button" class="retry-failed-job-btn" data-source-id="${escapeHtml(job.source_inbound_message_id)}">${escapeHtml({es:'Reintentar',en:'Retry',sv:'Försök igen'}[(document.documentElement.lang||'en').slice(0,2)]||'Retry')}</button>
 					</div>`).join('');
 			}
 			const generateReplyButtons =
@@ -4308,14 +4308,25 @@ async function aiSalesManageDraft(fields) {
 	const body = new FormData();
 	Object.entries(fields).forEach(([k, v]) =>
 		body.append(k, v));
-	const r = await fetch('api/manage_sales_draft.php', {
-		method: 'POST',
-		headers: { 'Accept': 'application/json' },
-		body
-	});
-	const data = await r.json();
-	if (!data.success) {
+	let r;
+	try {
+		r = await fetch('api/manage_sales_draft.php', {
+			method: 'POST',
+			headers: { 'Accept': 'application/json' },
+			body
+		});
+	} catch (e) {
+		alert('Connection error.');
+		return { success: false };
+	}
+	let data;
+	try { data = await r.json(); } catch (e) {
+		alert('Invalid server response.');
+		return { success: false };
+	}
+	if (!r.ok || !data.success) {
 		alert(data.message || 'Action failed.');
+		return { success: false };
 	}
 	return data;
 }
@@ -4405,13 +4416,15 @@ document.addEventListener('click', async (e) => {
 		}
 		retryBtn.disabled = true;
 		try {
-			await aiSalesManageDraft({
+			const result = await aiSalesManageDraft({
 				action: 'retry_job',
 				source_inbound_message_id:
 					retryBtn.dataset.sourceId
 			});
-			document.dispatchEvent(new CustomEvent(
-				'ai-sales-refresh-conversation'));
+			if (result && result.success) {
+				document.dispatchEvent(new CustomEvent(
+					'ai-sales-refresh-conversation'));
+			}
 		} finally {
 			retryBtn.disabled = false;
 		}

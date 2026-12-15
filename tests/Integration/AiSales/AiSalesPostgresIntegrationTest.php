@@ -3658,7 +3658,11 @@ WORKER
 		$this->assertCount(0, $jobs->listFailedByConversation($conversationId + 999));
 		$this->assertSame('FAILED', $failed[0]['status']);
 		$this->assertTrue($jobs->retryFailed($sourceId));
-		$this->assertFalse($jobs->retryFailed($sourceId), 'Duplicate retry must be rejected.');
+		$other = self::connect();
+		try {
+			$GLOBALS['sql'] = $other;
+			$this->assertFalse((new \App\AiSales\SalesAiDraftJobRepository())->retryFailed($sourceId), 'Concurrent retry must be rejected.');
+		} finally { $GLOBALS['sql'] = self::$connection; pg_close($other); }
 		$this->assertFalse($jobs->retryFailed(999999), 'Nonexistent job must be rejected.');
 		$status = pg_fetch_result(pg_query_params(self::$connection, 'SELECT status FROM sales_ai_draft_jobs WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0);
 		$this->assertSame('PENDING', $status);
