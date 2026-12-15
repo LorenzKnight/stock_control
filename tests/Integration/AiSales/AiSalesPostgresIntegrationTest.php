@@ -3668,5 +3668,12 @@ WORKER
 		$this->assertSame('PENDING', $status);
 		$count = pg_fetch_result(pg_query_params(self::$connection, 'SELECT COUNT(*) FROM sales_messages WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0);
 		$this->assertSame('0', $count, 'Retry must not create duplicate drafts.');
+		$agent = $this->createMock(\App\AiSales\AiSalesAgentClient::class);
+		$agent->expects($this->once())->method('generateReply')->willReturn(['message' => 'Draft', 'subject' => 'Re', 'model' => 'test']);
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor($jobs, new \App\AiSales\SalesMessageRepository(), $this->realDraftService($conversationId, $agent));
+		$stats = $processor->process(10);
+		$this->assertSame(1, $stats['completed']);
+		$count = pg_fetch_result(pg_query_params(self::$connection, 'SELECT COUNT(*) FROM sales_messages WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0);
+		$this->assertSame('1', $count);
 	}
 }
