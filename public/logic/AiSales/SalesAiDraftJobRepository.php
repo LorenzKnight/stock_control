@@ -397,6 +397,7 @@ class SalesAiDraftJobRepository
             return [];
         }
         $rows = pg_fetch_all($result);
+        /** @var array<int, array<string, string|null>> $rows */
         return $rows === false ? [] : $rows;
     }
 
