@@ -3208,4 +3208,372 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$draftId, 'tok', $this->versionOf($draftId)
 		));
 	}
+	public function testRealTwoProcessConcurrencyBothOrders(): void
+	{
+		$config = self::validateTestDatabaseConfig([
+			'AI_SALES_PG_TESTS' => getenv('AI_SALES_PG_TESTS'),
+			'AI_SALES_PG_HOST' => getenv('AI_SALES_PG_HOST'),
+			'AI_SALES_PG_PORT' => getenv('AI_SALES_PG_PORT'),
+			'AI_SALES_PG_DB' => getenv('AI_SALES_PG_DB'),
+			'AI_SALES_PG_USER' => getenv('AI_SALES_PG_USER'),
+			'AI_SALES_PG_PASSWORD' =>
+				getenv('AI_SALES_PG_PASSWORD'),
+		]);
+		$quote = static function ($value): string {
+			return "'" . str_replace(
+				['\\', "'"],
+				['\\\\', "\\'"],
+				(string)$value
+			) . "'";
+		};
+		$dsn = 'host=' . $quote($config['host'])
+			. ' port=' . $quote($config['port'])
+			. ' dbname=' . $quote($config['dbname'])
+			. ' user=' . $quote($config['user'])
+			. ' password=' . $quote($config['password']);
+		$root = dirname(__DIR__, 3);
+		$workerCode = str_replace(
+			'__ROOT__',
+			var_export($root, true),
+			<<<'WORKER'
+<?php
+require __ROOT__ . '/vendor/autoload.php';
+require __ROOT__ . '/public/logic/global_arrays.php';
+require __ROOT__ . '/public/inc/functions.php';
+$GLOBALS['sql'] = pg_connect(
+	getenv('E3_DSN'),
+	PGSQL_CONNECT_FORCE_NEW
+);
+if (!$GLOBALS['sql']) {
+	fwrite(STDERR, "Worker could not connect.\n");
+	exit(2);
+}
+try {
+	if (getenv('E3_MODE') === 'claim') {
+		$repository =
+			new App\AiSales\SalesMessageRepository();
+		echo $repository->claimForSend(
+			(int)getenv('E3_DRAFT'),
+			'e3-token',
+			(string)getenv('E3_VERSION')
+		) ? 'CLAIMED' : 'REJECTED';
+	} else {
+		$service = new App\AiSales\SalesMessageService(
+			new App\AiSales\SalesMessageRepository(),
+			new App\AiSales\SalesConversationRepository(),
+			new App\AiSales\SalesLeadRepository()
+		);
+		$processor =
+			new App\AiSales\SalesMailboxProcessor(
+				new App\AiSales\SalesMailboxClient(),
+				new App\AiSales\SalesMessageRepository(),
+				new App\AiSales\SalesConversationRepository(),
+				new App\AiSales\SalesContactRepository(),
+				$service,
+				new App\AiSales\SalesAiDraftJobRepository()
+			);
+		$received = $processor->registerInboundMessage(
+			(int)getenv('E3_CONV'),
+			'New inbound during claim.',
+			'E3 concurrency',
+			(string)getenv('E3_MESSAGE_ID')
+		);
+		echo $received === null ? 'DUPLICATE' : 'RECEIVED';
+	}
+} catch (Throwable $e) {
+	fwrite(
+		STDERR,
+		get_class($e) . ': ' . $e->getMessage() . "\n"
+	);
+	exit(3);
+}
+WORKER
+		);
+
+		foreach (['reception-first', 'claim-first'] as $order) {
+			$conversationId = $this->insertConversation();
+			$sourceId = $this->insertInbound($conversationId);
+			$draftId = $this->insertApprovedDraft(
+				$conversationId,
+				$sourceId
+			);
+			$version = $this->versionOf($draftId);
+			$messageId = 'e3-' . $order . '-'
+				. bin2hex(random_bytes(4)) . '@example.com';
+			$firstMode = $order === 'reception-first'
+				? 'receive' : 'claim';
+			$secondMode = $order === 'reception-first'
+				? 'claim' : 'receive';
+
+			$worker = tempnam(sys_get_temp_dir(), 'e3worker-');
+			$this->assertNotFalse($worker);
+			$this->assertNotFalse(
+				file_put_contents($worker, $workerCode)
+			);
+			$holder = self::connect();
+			$processes = [];
+			try {
+				// Barrier only: both workers still execute
+				// the real claim/reception methods. The
+				// table lock pauses the first worker inside
+				// its transaction, after it has taken the
+				// 6955 conversation lock, until the second
+				// worker is seen waiting on that lock.
+				$this->assertNotFalse(pg_query($holder, 'BEGIN'));
+				$this->assertNotFalse(pg_query(
+					$holder,
+					'LOCK TABLE sales_messages '
+					. 'IN SHARE ROW EXCLUSIVE MODE'
+				));
+
+				$spawn = function (string $mode) use (
+					$worker,
+					$dsn,
+					$draftId,
+					$version,
+					$conversationId,
+					$messageId,
+					&$processes
+				): void {
+					$outFile = tempnam(
+						sys_get_temp_dir(),
+						'e3out-'
+					);
+					$errFile = tempnam(
+						sys_get_temp_dir(),
+						'e3err-'
+					);
+					$this->assertNotFalse($outFile);
+					$this->assertNotFalse($errFile);
+					$env = array_merge(getenv() ?: [], [
+						'E3_DSN' => $dsn,
+						'E3_MODE' => $mode,
+						'E3_DRAFT' => (string)$draftId,
+						'E3_VERSION' => $version,
+						'E3_CONV' => (string)$conversationId,
+						'E3_MESSAGE_ID' => $messageId,
+					]);
+					$process = proc_open(
+						[PHP_BINARY, $worker],
+						[
+							0 => ['file', '/dev/null', 'r'],
+							1 => ['file', $outFile, 'w'],
+							2 => ['file', $errFile, 'w'],
+						],
+						$pipes,
+						null,
+						$env
+					);
+					$this->assertIsResource(
+						$process,
+						'Could not spawn ' . $mode . ' worker.'
+					);
+					$processes[$mode] = [
+						'process' => $process,
+						'out' => $outFile,
+						'err' => $errFile,
+						'exit' => null,
+					];
+				};
+
+				$lockCount = function (
+					string $sql,
+					array $params
+				): int {
+					$result = pg_query_params(
+						self::$connection,
+						$sql,
+						$params
+					);
+					$this->assertNotFalse(
+						$result,
+						pg_last_error(self::$connection)
+					);
+					return (int)pg_fetch_result($result, 0, 0);
+				};
+
+				$waitFor = function (
+					callable $condition,
+					string $description
+				) use (&$processes): void {
+					$deadline = microtime(true) + 10;
+					while (microtime(true) < $deadline) {
+						if ($condition()) {
+							return;
+						}
+						foreach ($processes as $mode => $info) {
+							$status = proc_get_status(
+								$info['process']
+							);
+							if (!$status['running']
+								&& $info['exit'] === null
+							) {
+								$processes[$mode]['exit'] =
+									$status['exitcode'];
+								$this->fail(
+									$mode . ' worker exited ('
+									. $status['exitcode']
+									. ') before ' . $description
+									. '. stderr: '
+									. (string)file_get_contents(
+										$info['err']
+									)
+								);
+							}
+						}
+						usleep(50_000);
+					}
+					$this->fail(
+						'Timed out waiting for ' . $description
+					);
+				};
+
+				$spawn($firstMode);
+				// First worker: real method in progress,
+				// holding 6955 and blocked writing
+				// sales_messages by the barrier.
+				$waitFor(
+					fn(): bool => $lockCount(
+						'SELECT COUNT(*) FROM pg_locks '
+						. 'WHERE locktype = $1 '
+						. 'AND classid = 6955 AND objid = $2 '
+						. 'AND granted',
+						['advisory', $conversationId]
+					) === 1 && $lockCount(
+						'SELECT COUNT(*) FROM pg_locks '
+						. 'WHERE locktype = $1 '
+						. 'AND relation = '
+						. "'sales_messages'::regclass "
+						. 'AND mode = $2 AND NOT granted',
+						['relation', 'RowExclusiveLock']
+					) >= 1,
+					'first worker to hold 6955 inside '
+					. 'the real method'
+				);
+
+				$spawn($secondMode);
+				// Second worker: real method waiting on
+				// the 6955 conversation lock.
+				$waitFor(
+					fn(): bool => $lockCount(
+						'SELECT COUNT(*) FROM pg_locks '
+						. 'WHERE locktype = $1 '
+						. 'AND classid = 6955 AND objid = $2 '
+						. 'AND NOT granted',
+						['advisory', $conversationId]
+					) >= 1,
+					'second worker to wait on 6955 '
+					. 'in pg_locks'
+				);
+
+				// Release the barrier; the first worker
+				// commits, then the second proceeds.
+				$this->assertNotFalse(
+					pg_query($holder, 'COMMIT')
+				);
+
+				$deadline = microtime(true) + 15;
+				foreach (array_keys($processes) as $mode) {
+					while ($processes[$mode]['exit'] === null) {
+						$status = proc_get_status(
+							$processes[$mode]['process']
+						);
+						if (!$status['running']) {
+							$processes[$mode]['exit'] =
+								$status['exitcode'];
+							break;
+						}
+						if (microtime(true) >= $deadline) {
+							$this->fail(
+								$mode . ' worker did not '
+								. 'finish within 15 seconds.'
+							);
+						}
+						usleep(50_000);
+					}
+				}
+
+				$outputs = [];
+				foreach ($processes as $mode => $info) {
+					$outputs[$mode] = trim(
+						(string)file_get_contents($info['out'])
+					);
+					$this->assertSame(
+						0,
+						$info['exit'],
+						$mode . ' worker failed. stderr: '
+						. (string)file_get_contents($info['err'])
+					);
+				}
+				if ($order === 'reception-first') {
+					$this->assertSame(
+						'RECEIVED',
+						$outputs['receive']
+					);
+					$this->assertSame(
+						'REJECTED',
+						$outputs['claim']
+					);
+				} else {
+					$this->assertSame(
+						'CLAIMED',
+						$outputs['claim']
+					);
+					$this->assertSame(
+						'RECEIVED',
+						$outputs['receive']
+					);
+				}
+
+				$draftStatus = pg_fetch_result(
+					pg_query_params(
+						self::$connection,
+						'SELECT status FROM sales_messages '
+						. 'WHERE sales_message_id = $1',
+						[$draftId]
+					),
+					0,
+					0
+				);
+				$this->assertSame(
+					$order === 'reception-first'
+						? 'APPROVED' : 'SENDING',
+					$draftStatus
+				);
+				$newInbound = $lockCount(
+					'SELECT COUNT(*) FROM sales_messages '
+					. 'WHERE conversation_id = $1 '
+					. "AND direction = 'INBOUND' "
+					. "AND status = 'RECEIVED' "
+					. 'AND sales_message_id > $2',
+					[$conversationId, $sourceId]
+				);
+				$this->assertSame(1, $newInbound);
+				$jobs = $lockCount(
+					'SELECT COUNT(*) FROM '
+					. 'sales_ai_draft_jobs j '
+					. 'JOIN sales_messages m ON '
+					. 'm.sales_message_id = '
+					. 'j.source_inbound_message_id '
+					. 'WHERE m.conversation_id = $1 '
+					. 'AND m.sales_message_id > $2',
+					[$conversationId, $sourceId]
+				);
+				$this->assertSame(1, $jobs);
+			} finally {
+				foreach ($processes as $info) {
+					$status = proc_get_status($info['process']);
+					if ($status['running']) {
+						proc_terminate($info['process']);
+					}
+					proc_close($info['process']);
+					@unlink($info['out']);
+					@unlink($info['err']);
+				}
+				@pg_query($holder, 'ROLLBACK');
+				pg_close($holder);
+				@unlink($worker);
+			}
+		}
+	}
 }
