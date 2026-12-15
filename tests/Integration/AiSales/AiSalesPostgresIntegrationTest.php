@@ -3430,6 +3430,16 @@ WORKER
 				};
 
 				$spawn($firstMode);
+				$readPid = static function (string $mode) use ($worker): int {
+					for ($i = 0; $i < 100; $i++) {
+						$f = $worker . '-' . $mode . '.pid';
+						if (is_file($f) && filesize($f) > 0) return (int)file_get_contents($f);
+						usleep(50000);
+					}
+					return 0;
+				};
+				$firstPid = $readPid($firstMode);
+				$this->assertGreaterThan(0, $firstPid);
 				// First worker: real method in progress,
 				// holding 6955 and blocked writing
 				// sales_messages by the barrier.
@@ -3437,31 +3447,34 @@ WORKER
 					fn(): bool => $lockCount(
 						'SELECT COUNT(*) FROM pg_locks '
 						. 'WHERE locktype = $1 '
-						. 'AND classid = 6955 AND objid = $2 AND objsubid = 2 AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND pid <> pg_backend_pid() '
+						. 'AND classid = 6955 AND objid = $2 AND objsubid = 2 AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND pid = $3 '
 						. 'AND granted',
-						['advisory', $conversationId]
+						['advisory', $conversationId, $firstPid]
 					) === 1 && $lockCount(
 						'SELECT COUNT(*) FROM pg_locks '
 						. 'WHERE locktype = $1 '
 						. 'AND relation = '
 						. "'sales_messages'::regclass "
-						. 'AND mode = $2 AND NOT granted',
-						['relation', 'RowExclusiveLock']
+						. 'AND mode = $2 AND NOT granted AND pid = $3',
+						['relation', 'RowExclusiveLock', $firstPid]
 					) >= 1,
 					'first worker to hold 6955 inside '
 					. 'the real method'
 				);
 
 				$spawn($secondMode);
+				$secondPid = $readPid($secondMode);
+				$this->assertGreaterThan(0, $secondPid);
+				$this->assertNotSame($firstPid, $secondPid);
 				// Second worker: real method waiting on
 				// the 6955 conversation lock.
 				$waitFor(
 					fn(): bool => $lockCount(
 						'SELECT COUNT(*) FROM pg_locks '
 						. 'WHERE locktype = $1 '
-						. 'AND classid = 6955 AND objid = $2 AND objsubid = 2 AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND pid <> pg_backend_pid() '
+						. 'AND classid = 6955 AND objid = $2 AND objsubid = 2 AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND pid = $3 '
 						. 'AND NOT granted',
-						['advisory', $conversationId]
+						['advisory', $conversationId, $secondPid]
 					) >= 1,
 					'second worker to wait on 6955 '
 					. 'in pg_locks'
@@ -3579,18 +3592,23 @@ WORKER
 					$this->assertSame($first['sales_message_id'], $second['sales_message_id']);
 				}
 			} finally {
+				@pg_query($holder, 'ROLLBACK');
+				pg_close($holder);
 				foreach ($processes as $info) {
 					$status = proc_get_status($info['process']);
 					if ($status['running']) {
 						proc_terminate($info['process']);
+						$deadline = microtime(true) + 5;
+						while (microtime(true) < $deadline && proc_get_status($info['process'])['running']) usleep(50000);
+						if (proc_get_status($info['process'])['running']) proc_terminate($info['process'], 9);
 					}
 					proc_close($info['process']);
 					@unlink($info['out']);
 					@unlink($info['err']);
 				}
-				@pg_query($holder, 'ROLLBACK');
-				pg_close($holder);
 				@unlink($worker);
+				@unlink($worker . '-receive.pid');
+				@unlink($worker . '-claim.pid');
 			}
 		}
 	}
@@ -3610,5 +3628,22 @@ WORKER
 		$otherInstance = new \App\AiSales\SalesMessageRepository();
 		$this->assertFalse($otherInstance->tryAcquireSendLock($draftId), 'Same-connection instance must not reenter.');
 		$repository->releaseSendLock($draftId);
+		// Independent connection exclusivity + aborted tx
+		$this->assertTrue($repository->tryAcquireSendLock($draftId));
+		$other = self::connect();
+		try {
+			$GLOBALS['sql'] = $other;
+			$otherRepo = new \App\AiSales\SalesMessageRepository();
+			$this->assertFalse($otherRepo->tryAcquireSendLock($draftId));
+		} finally { $GLOBALS['sql'] = self::$connection; }
+		pg_query(self::$connection, 'BEGIN');
+		@pg_query(self::$connection, 'SELECT * FROM nonexistent_table_e3');
+		$repository->releaseSendLock($draftId);
+		$this->assertSame(PGSQL_TRANSACTION_INERROR, pg_transaction_status(self::$connection), 'release must not rollback foreign aborted tx');
+		pg_query(self::$connection, 'ROLLBACK');
+		$repository->releaseSendLock($draftId);
+		$this->assertTrue($repository->tryAcquireSendLock($draftId));
+		$repository->releaseSendLock($draftId);
+		pg_close($other);
 	}
 }
