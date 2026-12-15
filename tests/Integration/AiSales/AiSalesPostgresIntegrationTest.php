@@ -3646,4 +3646,22 @@ WORKER
 		$repository->releaseSendLock($draftId);
 		pg_close($other);
 	}
+
+	public function testRetryFailedDraftJob(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		pg_query_params(self::$connection, "INSERT INTO sales_ai_draft_jobs (source_inbound_message_id, status, attempts, last_error) VALUES ($1, 'FAILED', 3, 'AI unavailable')", [$sourceId]);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$failed = $jobs->listFailedByConversation($conversationId);
+		$this->assertCount(1, $failed);
+		$this->assertSame('FAILED', $failed[0]['status']);
+		$this->assertTrue($jobs->retryFailed($sourceId));
+		$this->assertFalse($jobs->retryFailed($sourceId), 'Duplicate retry must be rejected.');
+		$this->assertFalse($jobs->retryFailed(999999), 'Nonexistent job must be rejected.');
+		$status = pg_fetch_result(pg_query_params(self::$connection, 'SELECT status FROM sales_ai_draft_jobs WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0);
+		$this->assertSame('PENDING', $status);
+		$count = pg_fetch_result(pg_query_params(self::$connection, 'SELECT COUNT(*) FROM sales_messages WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0);
+		$this->assertSame('0', $count, 'Retry must not create duplicate drafts.');
+	}
 }

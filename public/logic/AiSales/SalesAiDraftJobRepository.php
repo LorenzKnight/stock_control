@@ -376,6 +376,30 @@ class SalesAiDraftJobRepository
         return substr(trim($error), 0, 500);
     }
 
+    public function listFailedByConversation(
+        int $conversationId
+    ): array {
+        $result = pg_query_params(
+            $this->connection(),
+            "SELECT j.source_inbound_message_id,
+                    j.status, j.attempts,
+                    j.last_error, j.updated_at
+             FROM sales_ai_draft_jobs j
+             JOIN sales_messages m
+               ON m.sales_message_id =
+                  j.source_inbound_message_id
+             WHERE m.conversation_id = $1
+               AND j.status = 'FAILED'
+             ORDER BY j.updated_at DESC",
+            [$conversationId]
+        );
+        if ($result === false) {
+            return [];
+        }
+        $rows = pg_fetch_all($result);
+        return $rows === false ? [] : $rows;
+    }
+
     public function retryFailed(
         int $sourceInboundMessageId
     ): bool {

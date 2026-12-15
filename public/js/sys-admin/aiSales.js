@@ -4393,12 +4393,18 @@ document.addEventListener('click', async (e) => {
 		if (!confirm('Retry failed AI generation job?')) {
 			return;
 		}
-		await aiSalesManageDraft({
-			action: 'retry_job',
-			source_inbound_message_id:
-				retryBtn.dataset.sourceId
-		});
-		location.reload();
+		retryBtn.disabled = true;
+		try {
+			await aiSalesManageDraft({
+				action: 'retry_job',
+				source_inbound_message_id:
+					retryBtn.dataset.sourceId
+			});
+			document.dispatchEvent(new CustomEvent(
+				'ai-sales-refresh-conversation'));
+		} finally {
+			retryBtn.disabled = false;
+		}
 		return;
 	}
 	const resolveBtn = e.target.closest(
