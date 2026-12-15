@@ -3563,6 +3563,21 @@ WORKER
 				$this->assertSame(1, $jobs);
 				$jobStatus = pg_fetch_result(pg_query_params(self::$connection, 'SELECT j.status FROM sales_ai_draft_jobs j JOIN sales_messages m ON m.sales_message_id = j.source_inbound_message_id WHERE m.conversation_id = $1 AND m.sales_message_id > $2', [$conversationId, $sourceId]), 0, 0);
 				$this->assertSame('PENDING', $jobStatus);
+				$pidReceive = (int)file_get_contents($worker . '-receive.pid');
+				$pidClaim = (int)file_get_contents($worker . '-claim.pid');
+				$this->assertGreaterThan(0, $pidReceive);
+				$this->assertGreaterThan(0, $pidClaim);
+				$this->assertNotSame($pidReceive, $pidClaim);
+				@unlink($worker . '-receive.pid'); @unlink($worker . '-claim.pid');
+				if ($order === 'claim-first') {
+					$newSourceId = (int)pg_fetch_result(pg_query_params(self::$connection, 'SELECT MAX(sales_message_id) FROM sales_messages WHERE conversation_id = $1 AND direction = \'INBOUND\'', [$conversationId]), 0, 0);
+					$agent = $this->createMock(\App\AiSales\AiSalesAgentClient::class);
+					$agent->expects($this->once())->method('generateReply')->willReturn(['message' => 'New draft', 'subject' => 'Re', 'model' => 'test']);
+					$service = $this->realDraftService($conversationId, $agent);
+					$first = $service->generateAiDraft($conversationId, $newSourceId);
+					$second = $service->generateAiDraft($conversationId, $newSourceId);
+					$this->assertSame($first['sales_message_id'], $second['sales_message_id']);
+				}
 			} finally {
 				foreach ($processes as $info) {
 					$status = proc_get_status($info['process']);
