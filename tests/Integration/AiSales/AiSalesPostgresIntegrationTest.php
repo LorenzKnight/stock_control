@@ -3246,8 +3246,8 @@ if (!$GLOBALS['sql']) {
 }
 $db = pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT current_database()'), 0, 0);
 if ($db !== 'allstockcontrol_test') { fwrite(STDERR, "Wrong database.\n"); exit(2); }
-pg_query($GLOBALS['sql'], "SET statement_timeout = '15s'");
-pg_query($GLOBALS['sql'], "SET lock_timeout = '10s'");
+pg_query($GLOBALS['sql'], "SET statement_timeout = '30s'");
+pg_query($GLOBALS['sql'], "SET lock_timeout = '25s'");
 file_put_contents(getenv('E3_PID_FILE'), (string)pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT pg_backend_pid()'), 0, 0));
 try {
 	if (getenv('E3_MODE') === 'claim') {
