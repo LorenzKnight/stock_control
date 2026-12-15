@@ -3691,4 +3691,42 @@ WORKER
 		$this->assertSame('PENDING', pg_fetch_result(pg_query_params(self::$connection, 'SELECT status FROM sales_ai_draft_jobs WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0));
 		$this->assertSame('1', pg_fetch_result(pg_query_params(self::$connection, "SELECT COUNT(*) FROM activity_history WHERE related_table = 'sales_ai_draft_jobs' AND related_id = $1", [$sourceId]), 0, 0));
 	}
+
+	public function testSimultaneousRetryOnlyOneSucceeds(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		pg_query_params(self::$connection, "INSERT INTO sales_ai_draft_jobs (source_inbound_message_id, status, attempts) VALUES ($1, 'FAILED', 3)", [$sourceId]);
+		$config = self::validateTestDatabaseConfig([
+			'AI_SALES_PG_TESTS' => getenv('AI_SALES_PG_TESTS'),
+			'AI_SALES_PG_HOST' => getenv('AI_SALES_PG_HOST'),
+			'AI_SALES_PG_PORT' => getenv('AI_SALES_PG_PORT'),
+			'AI_SALES_PG_DB' => getenv('AI_SALES_PG_DB'),
+			'AI_SALES_PG_USER' => getenv('AI_SALES_PG_USER'),
+			'AI_SALES_PG_PASSWORD' => getenv('AI_SALES_PG_PASSWORD'),
+		]);
+		$dsn = 'host=' . self::escapeConnectionValue($config['host']) . ' port=' . self::escapeConnectionValue($config['port']) . ' dbname=' . self::escapeConnectionValue($config['dbname']) . ' user=' . self::escapeConnectionValue($config['user']) . ' password=' . self::escapeConnectionValue($config['password']) . ' connect_timeout=5';
+		$root = dirname(__DIR__, 3);
+		$worker = tempnam(sys_get_temp_dir(), 'e4worker-');
+		file_put_contents($worker, '<?php require ' . var_export($root . '/vendor/autoload.php', true) . '; $GLOBALS["sql"]=pg_connect(getenv("E4_DSN"), PGSQL_CONNECT_FORCE_NEW); $j=new App\AiSales\SalesAiDraftJobRepository(); echo $j->retryFailedWithAudit((int)getenv("E4_SOURCE"), 1) ? "OK" : "NO";');
+		$procs = [];
+		try {
+			for ($i = 0; $i < 2; $i++) {
+				$out = tempnam(sys_get_temp_dir(), 'e4out-');
+				$env = array_merge(getenv() ?: [], ['E4_DSN' => $dsn, 'E4_SOURCE' => (string)$sourceId]);
+				$proc = proc_open([PHP_BINARY, $worker], [1 => ['file', $out, 'w'], 2 => ['file', $out . '.err', 'w']], $pipes, null, $env);
+				$this->assertIsResource($proc);
+				$procs[] = [$proc, $out];
+			}
+			$results = [];
+			foreach ($procs as [$proc, $out]) {
+				$this->assertSame(0, proc_close($proc));
+				$results[] = trim((string)file_get_contents($out));
+				@unlink($out); @unlink($out . '.err');
+			}
+			sort($results);
+			$this->assertSame(['NO', 'OK'], $results);
+			$this->assertSame('1', pg_fetch_result(pg_query_params(self::$connection, "SELECT COUNT(*) FROM activity_history WHERE related_table = 'sales_ai_draft_jobs' AND related_id = $1", [$sourceId]), 0, 0));
+		} finally { @unlink($worker); }
+	}
 }
