@@ -131,7 +131,8 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			'127.0.0.1',
 			'localhost',
 			'::1',
-			'postgres'
+			'postgres',
+			'postgres-db'
 		];
 
 		if (
@@ -1958,13 +1959,6 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$foreignSource
 		);
 
-		pg_query_params(
-			self::$connection,
-			'UPDATE sales_messages SET ' .
-			'provider_message_id = $2 WHERE ' .
-			'sales_message_id = $1',
-			[$sourceId, '<source@example.com>']
-		);
 		$sender = $this->createMock(
 			\App\AiSales\SalesEmailSender::class
 		);
@@ -2261,13 +2255,6 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			[$draftId]
 		);
 
-		pg_query_params(
-			self::$connection,
-			'UPDATE sales_messages SET ' .
-			'provider_message_id = $2 WHERE ' .
-			'sales_message_id = $1',
-			[$sourceId, '<source@example.com>']
-		);
 		$sender = $this->createMock(
 			\App\AiSales\SalesEmailSender::class
 		);
@@ -2309,13 +2296,6 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			[$draftId]
 		);
 
-		pg_query_params(
-			self::$connection,
-			'UPDATE sales_messages SET ' .
-			'provider_message_id = $2 WHERE ' .
-			'sales_message_id = $1',
-			[$sourceId, '<source@example.com>']
-		);
 		$sender = $this->createMock(
 			\App\AiSales\SalesEmailSender::class
 		);
@@ -2826,14 +2806,14 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$this->insertInbound(
 			$conversationId, 'Later inbound'
 		);
-		$captured = null;
+		$captured = [];
 		$agent = $this->createMock(
 			\App\AiSales\AiSalesAgentClient::class
 		);
 		$agent->expects($this->once())
 			->method('generateReply')
 			->willReturnCallback(
-				function ($context) use (&$captured) {
+				function (array $context) use (&$captured): array {
 					$captured = $context;
 					return [
 						'message' => 'Regenerated',
@@ -2851,12 +2831,19 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$this->assertTrue($service->regenerateDraft(
 			$draftId, $this->versionOf($draftId)
 		));
+		$this->assertNotEmpty($captured);
+
 		$this->assertArrayHasKey('company', $captured);
 		$this->assertArrayHasKey('contact', $captured);
 		$this->assertArrayHasKey('lead', $captured);
+		$this->assertArrayHasKey('messages', $captured);
+		$this->assertIsArray($captured['messages']);
+
 		$texts = array_column(
-			$captured['messages'], 'message'
+			$captured['messages'],
+			'message'
 		);
+
 		$this->assertContains('Source question', $texts);
 		$this->assertNotContains('Later inbound', $texts);
 	}
