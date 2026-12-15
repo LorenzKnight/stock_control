@@ -3655,6 +3655,7 @@ WORKER
 		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
 		$failed = $jobs->listFailedByConversation($conversationId);
 		$this->assertCount(1, $failed);
+		$this->assertCount(0, $jobs->listFailedByConversation($conversationId + 999));
 		$this->assertSame('FAILED', $failed[0]['status']);
 		$this->assertTrue($jobs->retryFailed($sourceId));
 		$this->assertFalse($jobs->retryFailed($sourceId), 'Duplicate retry must be rejected.');

@@ -3194,6 +3194,16 @@ window.loadAiSales = async function () {
 			`;
 
 
+			if (Array.isArray(data.failed_jobs) && data.failed_jobs.length) {
+				messagesContainer.innerHTML += data.failed_jobs.map(job => `
+					<div class="ai-sales-failed-job">
+						<strong>FAILED</strong>
+						<span>Attempts: ${escapeHtml(job.attempts)}</span>
+						<span>${escapeHtml(job.last_error || '')}</span>
+						<span>Message: ${escapeHtml(job.source_inbound_message_id)}</span>
+						<button type="button" class="retry-failed-job-btn" data-source-id="${escapeHtml(job.source_inbound_message_id)}">Retry</button>
+					</div>`).join('');
+			}
 			const generateReplyButtons =
 				messagesContainer.querySelectorAll(
 					'.generate-ai-sales-reply-btn'

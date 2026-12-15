@@ -3,6 +3,7 @@ use App\AiSales\SalesMessageRepository;
 use App\AiSales\SalesConversationRepository;
 use App\AiSales\SalesLeadRepository;
 use App\AiSales\SalesMessageService;
+use App\AiSales\SalesAiDraftJobRepository;
 
 require_once('../logic/stock_be.php');
 
@@ -15,6 +16,11 @@ $response = [
 ];
 
 try {
+	$authUser = requireAuth();
+	$userId = (int)($authUser["user_id"] ?? 0);
+	if ($userId <= 0 || (!check_user_permission($userId, "root_access") && !check_user_permission($userId, "system_admin"))) {
+		throw new Exception("Permission denied.");
+	}
 	$conversationId = (int)(
 		$_GET["conversation_id"] ?? 0
 	);
@@ -45,7 +51,8 @@ try {
 		"message" => empty($messages)
 			? "No sales messages found."
 			: "Sales messages loaded.",
-		"data" => $messages
+		"data" => $messages,
+		"failed_jobs" => (new SalesAiDraftJobRepository())->listFailedByConversation($conversationId)
 	];
 
 } catch (Throwable $e) {
