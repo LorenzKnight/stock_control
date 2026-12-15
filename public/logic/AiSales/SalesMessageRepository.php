@@ -4,7 +4,7 @@ namespace App\AiSales;
 
 class SalesMessageRepository
 {
-    private array $heldSendLocks = [];
+    private static array $heldSendLocks = [];
 
 	public function findByConversationId(
 		int $conversationId
@@ -733,7 +733,7 @@ class SalesMessageRepository
 		?string $inReplyTo = null,
 		?string $references = null
 	): bool {
-		if (isset($this->heldSendLocks[$salesMessageId])) {
+		if (isset(self::$heldSendLocks[$salesMessageId])) {
 			return false;
 		}
 
@@ -757,7 +757,7 @@ class SalesMessageRepository
 			return false;
 		}
 
-		$this->heldSendLocks[$salesMessageId] = $conn;
+		self::$heldSendLocks[$salesMessageId] = $conn;
 
 		$claimConfirmed = false;
 		$transactionStarted = false;
@@ -915,11 +915,11 @@ class SalesMessageRepository
     public function releaseSendLock(
         int $salesMessageId
     ): void {
-        if (empty($this->heldSendLocks[$salesMessageId])) {
+        if (empty(self::$heldSendLocks[$salesMessageId])) {
             return;
         }
         $lockConnection =
-            $this->heldSendLocks[$salesMessageId];
+            self::$heldSendLocks[$salesMessageId];
         // Never roll back a transaction we do not own.
         // In an aborted transaction the unlock would be
         // ignored, so keep the reference for a later retry.
@@ -948,13 +948,13 @@ class SalesMessageRepository
             );
             return;
         }
-        unset($this->heldSendLocks[$salesMessageId]);
+        unset(self::$heldSendLocks[$salesMessageId]);
     }
 
     public function tryAcquireSendLock(
         int $salesMessageId
     ): bool {
-        if (isset($this->heldSendLocks[$salesMessageId])) {
+        if (isset(self::$heldSendLocks[$salesMessageId])) {
             return false;
         }
         $lock = pg_query_params(
@@ -967,7 +967,7 @@ class SalesMessageRepository
             pg_fetch_result($lock, 0, 0) === 't';
 
         if ($acquired) {
-            $this->heldSendLocks[$salesMessageId] =
+            self::$heldSendLocks[$salesMessageId] =
             $this->connection();
         }
 
@@ -1113,7 +1113,7 @@ class SalesMessageRepository
 
         foreach ($recovered as $row) {
             $recoveredId = (int)$row['sales_message_id'];
-            $this->heldSendLocks[$recoveredId] =
+            self::$heldSendLocks[$recoveredId] =
                 $this->connection();
             $this->releaseSendLock($recoveredId);
         }
