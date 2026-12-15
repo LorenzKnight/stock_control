@@ -3194,14 +3194,14 @@ window.loadAiSales = async function () {
 			`;
 
 
-			if (Array.isArray(data.failed_jobs) && data.failed_jobs.length) {
+			window.__aiSalesTranslations = data.translations || {}; if (Array.isArray(data.failed_jobs) && data.failed_jobs.length) {
 				messagesContainer.innerHTML += data.failed_jobs.map(job => `
 					<div class="ai-sales-failed-job">
-						<strong>${escapeHtml({es:'FALLIDO',en:'FAILED',sv:'MISSLYCKAD'}[(document.documentElement.lang||'en').slice(0,2)]||'FAILED')}</strong>
-						<span>${escapeHtml({es:'Intentos',en:'Attempts',sv:'Försök'}[(document.documentElement.lang||'en').slice(0,2)]||'Attempts')}: ${escapeHtml(job.attempts)}</span>
+						<strong>${escapeHtml((data.translations||{}).failed||'')}</strong>
+						<span>${escapeHtml((data.translations||{}).attempts||'')}: ${escapeHtml(job.attempts)}</span>
 						<span>${escapeHtml(job.last_error || '')}</span>
-						<span>${escapeHtml({es:'Mensaje',en:'Message',sv:'Meddelande'}[(document.documentElement.lang||'en').slice(0,2)]||'Message')}: ${escapeHtml(job.source_inbound_message_id)}</span>
-						<button type="button" class="retry-failed-job-btn" data-source-id="${escapeHtml(job.source_inbound_message_id)}">${escapeHtml({es:'Reintentar',en:'Retry',sv:'Försök igen'}[(document.documentElement.lang||'en').slice(0,2)]||'Retry')}</button>
+						<span>${escapeHtml((data.translations||{}).message||'')}: ${escapeHtml(job.source_inbound_message_id)}</span>
+						<button type="button" class="retry-failed-job-btn" data-source-id="${escapeHtml(job.source_inbound_message_id)}">${escapeHtml((data.translations||{}).retry||'')}</button>
 					</div>`).join('');
 			}
 			const generateReplyButtons =
@@ -4316,12 +4316,12 @@ async function aiSalesManageDraft(fields) {
 			body
 		});
 	} catch (e) {
-		alert('Connection error.');
+		alert((window.__aiSalesTranslations||{}).connection_error || 'Connection error.');
 		return { success: false };
 	}
 	let data;
 	try { data = await r.json(); } catch (e) {
-		alert('Invalid server response.');
+		alert((window.__aiSalesTranslations||{}).invalid_response || 'Invalid server response.');
 		return { success: false };
 	}
 	if (!r.ok || !data.success) {
@@ -4411,7 +4411,7 @@ document.addEventListener('click', async (e) => {
 	const retryBtn = e.target.closest(
 		'.retry-failed-job-btn');
 	if (retryBtn) {
-		if (!confirm('Retry failed AI generation job?')) {
+		if (!confirm((window.__aiSalesTranslations||{}).retry_confirm || 'Retry?')) {
 			return;
 		}
 		retryBtn.disabled = true;

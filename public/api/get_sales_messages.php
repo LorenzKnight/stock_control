@@ -52,7 +52,16 @@ try {
 			? "No sales messages found."
 			: "Sales messages loaded.",
 		"data" => $messages,
-		"failed_jobs" => (new SalesAiDraftJobRepository())->listFailedByConversation($conversationId)
+		"failed_jobs" => (new SalesAiDraftJobRepository())->listFailedByConversation($conversationId),
+		"translations" => [
+			"failed" => tr("ai_sales_failed", "FAILED"),
+			"attempts" => tr("ai_sales_attempts", "Attempts"),
+			"message" => tr("ai_sales_message", "Message"),
+			"retry" => tr("ai_sales_retry", "Retry"),
+			"retry_confirm" => tr("ai_sales_retry_confirm", "Retry?"),
+			"connection_error" => tr("ai_sales_connection_error", "Connection error."),
+			"invalid_response" => tr("ai_sales_invalid_response", "Invalid server response.")
+		]
 	];
 
 } catch (Throwable $e) {
