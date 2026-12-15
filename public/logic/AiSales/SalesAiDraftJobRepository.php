@@ -403,6 +403,46 @@ class SalesAiDraftJobRepository
         return $rows;
     }
 
+    public function retryFailedWithAudit(
+        int $sourceInboundMessageId,
+        int $userId
+    ): bool {
+        if ($userId <= 0) {
+            return false;
+        }
+        $conn = $this->connection();
+        if (!pg_query($conn, 'BEGIN')) {
+            return false;
+        }
+        try {
+            if (!$this->retryFailed($sourceInboundMessageId)) {
+                pg_query($conn, 'ROLLBACK');
+                return false;
+            }
+            $audit = pg_query_params(
+                $conn,
+                "INSERT INTO activity_history
+                 (user_id, action_type, action_description,
+                  related_table, related_id)
+                 VALUES ($1, 'manage_ai_sales_draft',
+                         $2, 'sales_ai_draft_jobs', $3)",
+                [$userId, 'AI Sales draft action retry_job for message/job ID: ' . $sourceInboundMessageId, $sourceInboundMessageId]
+            );
+            if ($audit === false) {
+                pg_query($conn, 'ROLLBACK');
+                return false;
+            }
+            if (!pg_query($conn, 'COMMIT')) {
+                pg_query($conn, 'ROLLBACK');
+                return false;
+            }
+            return true;
+        } catch (\Throwable $e) {
+            @pg_query($conn, 'ROLLBACK');
+            throw $e;
+        }
+    }
+
     public function retryFailed(
         int $sourceInboundMessageId
     ): bool {

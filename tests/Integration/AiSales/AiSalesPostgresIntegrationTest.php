@@ -3676,4 +3676,17 @@ WORKER
 		$count = pg_fetch_result(pg_query_params(self::$connection, 'SELECT COUNT(*) FROM sales_messages WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0);
 		$this->assertSame('1', $count);
 	}
+
+	public function testRetryFailedWithAuditTransactional(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		pg_query_params(self::$connection, "INSERT INTO sales_ai_draft_jobs (source_inbound_message_id, status, attempts) VALUES ($1, 'FAILED', 3)", [$sourceId]);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$this->assertFalse($jobs->retryFailedWithAudit($sourceId, 0));
+		$this->assertSame('FAILED', pg_fetch_result(pg_query_params(self::$connection, 'SELECT status FROM sales_ai_draft_jobs WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0));
+		$this->assertTrue($jobs->retryFailedWithAudit($sourceId, 1));
+		$this->assertSame('PENDING', pg_fetch_result(pg_query_params(self::$connection, 'SELECT status FROM sales_ai_draft_jobs WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0));
+		$this->assertSame('1', pg_fetch_result(pg_query_params(self::$connection, "SELECT COUNT(*) FROM activity_history WHERE related_table = 'sales_ai_draft_jobs' AND related_id = $1", [$sourceId]), 0, 0));
+	}
 }

@@ -82,7 +82,7 @@ try {
 				);
 			}
 			$ok = (new SalesAiDraftJobRepository())
-				->retryFailed($sourceId);
+				->retryFailedWithAudit($sourceId, $userId);
 			break;
 
 		case "resolve_uncertain":
@@ -139,6 +139,7 @@ try {
 		);
 	}
 
+	if ($action === "retry_job") { $response = ["success" => true, "message" => "Done."]; echo json_encode($response); exit; }
 	$auditId = $action === "retry_job"
 		? (int)($_POST["source_inbound_message_id"] ?? 0)
 		: $salesMessageId;
