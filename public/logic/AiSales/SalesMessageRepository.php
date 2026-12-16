@@ -6,6 +6,15 @@ class SalesMessageRepository
 {
     private static array $heldSendLocks = [];
 
+    private SalesOperationalNotifier $notifier;
+
+    public function __construct(
+        ?SalesOperationalNotifier $notifier = null
+    ) {
+        $this->notifier = $notifier
+            ?? new SalesOperationalNotifier();
+    }
+
 	public function findByConversationId(
 		int $conversationId
 	): array {
@@ -34,6 +43,7 @@ class SalesMessageRepository
 				"smtp_accepted_at",
 				"send_attempt_started_at",
 				"send_error",
+				"post_send_pending",
 				"received_at",
 				"created_at",
 				"updated_at"
@@ -1100,7 +1110,7 @@ class SalesMessageRepository
                AND pg_try_advisory_lock(
                    6954, sales_message_id
                )
-             RETURNING sales_message_id",
+             RETURNING sales_message_id, conversation_id",
             [$staleAfterSeconds]
         );
 
@@ -1117,6 +1127,15 @@ class SalesMessageRepository
             self::$heldSendLocks[$recoveredId] =
                 $this->connection();
             $this->releaseSendLock($recoveredId);
+
+            // Already committed by the autocommit
+            // UPDATE above; never resent automatically.
+            $this->notifier->notifyOperationalStatus(
+                (int)($row['conversation_id'] ?? 0),
+                'send',
+                'SEND_UNCERTAIN',
+                $recoveredId
+            );
         }
 
         return count($recovered);

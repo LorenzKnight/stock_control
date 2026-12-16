@@ -4995,4 +4995,985 @@ WORKER
 		}
 	}
 
+
+	// --------------------------------------------------
+	// E.6 — Operational status and notifications
+	// --------------------------------------------------
+
+	/**
+	 * Recording notifier whose sender also reads the
+	 * persisted state through an independent
+	 * connection at notification time. If a
+	 * notification were sent before COMMIT, the
+	 * independent connection would still see the old
+	 * state, so the recorded snapshot proves
+	 * post-commit delivery.
+	 */
+	private function recordingNotifier(
+		array &$events,
+		?callable $snapshot = null
+	): \App\AiSales\SalesOperationalNotifier {
+		$other = self::connect();
+
+		return new \App\AiSales\SalesOperationalNotifier(
+			static function (array $payload) use (
+				&$events,
+				$snapshot,
+				$other
+			): void {
+				$events[] = [
+					'payload' => $payload,
+					'seen' => $snapshot !== null
+						? $snapshot($other, $payload)
+						: null
+				];
+			}
+		);
+	}
+
+	private function operationalSendService(
+		int $conversationId,
+		$sender,
+		\App\AiSales\SalesOperationalNotifier $notifier
+	): \App\AiSales\SalesMessageService {
+		$conversationRepository = $this->createMock(
+			\App\AiSales\SalesConversationRepository::class
+		);
+		$conversationRepository->method('findById')
+			->willReturn([
+				'conversation_id' => $conversationId,
+				'sales_lead_id' => 1,
+				'sales_contact_id' => 1,
+				'channel' => 'EMAIL',
+				'status' => 'OPEN'
+			]);
+		$conversationRepository
+			->method('markWaitingReplyIfNotNewer')
+			->willReturn(true);
+
+		$leadRepository = $this->createMock(
+			\App\AiSales\SalesLeadRepository::class
+		);
+		$leadRepository->method('findById')
+			->willReturn([
+				'sales_lead_id' => 1,
+				'sales_company_id' => 1,
+				'primary_contact_id' => 1,
+				'stage' => 'NEW'
+			]);
+		$leadRepository
+			->method('updateAfterContactIfNotAdvanced')
+			->willReturn(true);
+
+		$contactRepository = $this->createMock(
+			\App\AiSales\SalesContactRepository::class
+		);
+		$contactRepository->method('findById')
+			->willReturn([
+				'sales_contact_id' => 1,
+				'sales_company_id' => 1,
+				'email' => 'contact@example.com',
+				'do_not_contact' => false
+			]);
+
+		return new \App\AiSales\SalesMessageService(
+			new \App\AiSales\SalesMessageRepository(),
+			$conversationRepository,
+			$leadRepository,
+			null,
+			$contactRepository,
+			null,
+			$sender,
+			static fn (int $userId): bool => $userId === 1,
+			$notifier
+		);
+	}
+
+	public function testOperationalJobsEndpointStatesIsolationAndSanitization(): void
+	{
+		$conversationId = $this->insertConversation();
+		$otherConversationId = $this->insertConversation();
+
+		$pendingSource = $this->insertInbound($conversationId, 'Pending.');
+		$processingSource = $this->insertInbound($conversationId, 'Processing.');
+		$completedSource = $this->insertInbound($conversationId, 'Completed.');
+		$failedSource = $this->insertInbound($conversationId, 'Failed.');
+		$otherSource = $this->insertInbound($otherConversationId, 'Other.');
+
+		$insertJob = function (
+			int $sourceId,
+			string $status,
+			int $attempts,
+			?string $lastError
+		): void {
+			$result = pg_query_params(
+				self::$connection,
+				'INSERT INTO sales_ai_draft_jobs ' .
+				'(source_inbound_message_id, status, ' .
+				'attempts, last_error, claimed_at, ' .
+				'next_attempt_at) VALUES ' .
+				'($1, $2, $3, $4, ' .
+				"CASE WHEN $2::varchar = 'PROCESSING' " .
+				'THEN CURRENT_TIMESTAMP END, ' .
+				"CASE WHEN $2::varchar = 'PENDING' " .
+				'THEN CURRENT_TIMESTAMP + ' .
+				"INTERVAL '60 seconds' " .
+				'ELSE CURRENT_TIMESTAMP END)',
+				[$sourceId, $status, $attempts, $lastError]
+			);
+			$this->assertNotFalse(
+				$result,
+				pg_last_error(self::$connection)
+			);
+		};
+
+		$insertJob($pendingSource, 'PENDING', 1, 'AI unavailable token=secret123');
+		$insertJob($processingSource, 'PROCESSING', 0, null);
+		$insertJob($completedSource, 'COMPLETED', 1, null);
+		$insertJob($failedSource, 'FAILED', 3, 'Definitive password=hunter2');
+		$insertJob($otherSource, 'PENDING', 0, null);
+
+		// Send states in the same conversation.
+		$sendingId = $this->insertApprovedDraft($conversationId);
+		pg_query_params(
+			self::$connection,
+			"UPDATE sales_messages SET status = 'SENDING', " .
+			'send_attempt_started_at = CURRENT_TIMESTAMP ' .
+			'WHERE sales_message_id = $1',
+			[$sendingId]
+		);
+		$postSendId = $this->insertApprovedDraft($conversationId);
+		pg_query_params(
+			self::$connection,
+			"UPDATE sales_messages SET status = 'SENT', " .
+			'sent_at = CURRENT_TIMESTAMP, ' .
+			'post_send_pending = TRUE ' .
+			'WHERE sales_message_id = $1',
+			[$postSendId]
+		);
+		$uncertainId = $this->insertApprovedDraft($conversationId);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			"status = 'SEND_UNCERTAIN', " .
+			'send_attempt_started_at = CURRENT_TIMESTAMP, ' .
+			'send_error = $2 ' .
+			'WHERE sales_message_id = $1',
+			[$uncertainId, 'Outcome unknown token=secret123']
+		);
+
+		// Repository-level isolation and sanitization.
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$operational = $jobs->listOperationalByConversation($conversationId);
+		$this->assertCount(4, $operational);
+		$bySource = [];
+		foreach ($operational as $row) {
+			$bySource[$row['source_inbound_message_id']] = $row;
+			$this->assertSame(
+				$conversationId,
+				$row['conversation_id']
+			);
+			$this->assertArrayNotHasKey('claim_token', $row);
+			$this->assertStringNotContainsString(
+				'secret123',
+				(string)($row['last_error'] ?? '')
+			);
+			$this->assertStringNotContainsString(
+				'hunter2',
+				(string)($row['last_error'] ?? '')
+			);
+		}
+		$this->assertSame('PENDING', $bySource[$pendingSource]['status']);
+		$this->assertSame(1, $bySource[$pendingSource]['attempts']);
+		$this->assertNotNull($bySource[$pendingSource]['next_attempt_at']);
+		$this->assertSame('PROCESSING', $bySource[$processingSource]['status']);
+		$this->assertNotNull($bySource[$processingSource]['claimed_at']);
+		$this->assertSame('COMPLETED', $bySource[$completedSource]['status']);
+		$this->assertSame('FAILED', $bySource[$failedSource]['status']);
+		$this->assertSame(3, $bySource[$failedSource]['attempts']);
+
+		$otherOperational = $jobs->listOperationalByConversation($otherConversationId);
+		$this->assertCount(1, $otherOperational);
+		$this->assertSame(
+			$otherSource,
+			$otherOperational[0]['source_inbound_message_id']
+		);
+		$this->assertSame(
+			[],
+			$jobs->listOperationalByConversation(0)
+		);
+
+		// Endpoint-level permissions: operational data
+		// is admin-only, exactly like failed_jobs.
+		$this->assertNotFalse(pg_query(self::$connection, "INSERT INTO permissions (permission_id, permission_name) VALUES (1, 'root_access'), (2, 'system_admin'), (10, 'read_only') ON CONFLICT (permission_id) DO UPDATE SET permission_name = EXCLUDED.permission_name"), pg_last_error(self::$connection));
+		$this->assertNotFalse(pg_query(self::$connection, "INSERT INTO roles (role_id, role_name) VALUES (1, 'Creator'), (8, 'Viewer') ON CONFLICT (role_id) DO UPDATE SET role_name = EXCLUDED.role_name"), pg_last_error(self::$connection));
+		$this->assertNotFalse(pg_query(self::$connection, 'INSERT INTO role_permissions (role_id, permission_id) SELECT 1, 1 WHERE NOT EXISTS (SELECT 1 FROM role_permissions WHERE role_id = 1 AND permission_id = 1)'), pg_last_error(self::$connection));
+		$this->assertNotFalse(pg_query(self::$connection, 'INSERT INTO role_permissions (role_id, permission_id) SELECT 8, 10 WHERE NOT EXISTS (SELECT 1 FROM role_permissions WHERE role_id = 8 AND permission_id = 10)'), pg_last_error(self::$connection));
+		$adminId = $this->insertReturningId("INSERT INTO users (name, rank) VALUES ('E6 Admin', 1) RETURNING user_id");
+		$viewerId = $this->insertReturningId("INSERT INTO users (name, rank) VALUES ('E6 Viewer', 8) RETURNING user_id");
+
+		$unauth = $this->runGetSalesMessagesEndpoint(0, $conversationId);
+		$this->assertFalse($unauth['success'] ?? true);
+		$this->assertArrayNotHasKey('operational_jobs', $unauth);
+
+		$viewer = $this->runGetSalesMessagesEndpoint($viewerId, $conversationId);
+		$this->assertFalse($viewer['success'] ?? true);
+		$this->assertSame('Permission denied.', $viewer['message'] ?? null);
+		$this->assertArrayNotHasKey('operational_jobs', $viewer);
+
+		$admin = $this->runGetSalesMessagesEndpoint($adminId, $conversationId);
+		$this->assertTrue(
+			$admin['success'] ?? false,
+			'Admin get_sales_messages failed: ' . json_encode($admin)
+		);
+		$this->assertCount(4, $admin['operational_jobs'] ?? []);
+		$statuses = array_column($admin['operational_jobs'], 'status');
+		sort($statuses);
+		$this->assertSame(
+			['COMPLETED', 'FAILED', 'PENDING', 'PROCESSING'],
+			$statuses
+		);
+		$this->assertStringNotContainsString(
+			'secret123',
+			json_encode($admin)
+		);
+		$this->assertStringNotContainsString(
+			'hunter2',
+			json_encode($admin)
+		);
+
+		$messagesById = [];
+		foreach ($admin['data'] as $message) {
+			$messagesById[(int)$message['sales_message_id']] = $message;
+		}
+		$this->assertSame('SENDING', $messagesById[$sendingId]['status']);
+		$this->assertTrue($messagesById[$postSendId]['post_send_pending']);
+		$this->assertSame('SENT', $messagesById[$postSendId]['status']);
+		$this->assertSame(
+			'SEND_UNCERTAIN',
+			$messagesById[$uncertainId]['status']
+		);
+		$this->assertNotNull(
+			$messagesById[$uncertainId]['send_attempt_started_at']
+		);
+
+		foreach (
+			[
+				'operational',
+				'job_pending',
+				'job_processing',
+				'job_completed',
+				'next_retry',
+				'started_at',
+				'sending',
+				'post_send_pending'
+			] as $key
+		) {
+			$this->assertArrayHasKey(
+				$key,
+				$admin['translations'] ?? [],
+				"Missing translation {$key}"
+			);
+			$this->assertNotSame(
+				'',
+				trim((string)$admin['translations'][$key])
+			);
+		}
+	}
+
+	private function runGetSalesMessagesEndpoint(
+		int $userId,
+		int $conversationId
+	): array {
+		$config = self::validateTestDatabaseConfig([
+			'AI_SALES_PG_TESTS' => getenv('AI_SALES_PG_TESTS'),
+			'AI_SALES_PG_HOST' => getenv('AI_SALES_PG_HOST'),
+			'AI_SALES_PG_PORT' => getenv('AI_SALES_PG_PORT'),
+			'AI_SALES_PG_DB' => getenv('AI_SALES_PG_DB'),
+			'AI_SALES_PG_USER' => getenv('AI_SALES_PG_USER'),
+			'AI_SALES_PG_PASSWORD' => getenv('AI_SALES_PG_PASSWORD'),
+		]);
+		$dsn = 'host=' . self::escapeConnectionValue($config['host']) . ' port=' . self::escapeConnectionValue($config['port']) . ' dbname=' . self::escapeConnectionValue($config['dbname']) . ' user=' . self::escapeConnectionValue($config['user']) . ' password=' . self::escapeConnectionValue($config['password']) . ' connect_timeout=5';
+		$root = dirname(__DIR__, 3);
+		$workerCode = str_replace(
+			'__ROOT__',
+			var_export($root, true),
+			<<<'WORKER'
+<?php
+define('DISABLE_SESSION', true);
+define('SKIP_SESSION', true);
+$_ENV['DB_HOST_LOCAL'] = getenv('E6_DB_HOST');
+$_ENV['DB_PORT_LOCAL'] = getenv('E6_DB_PORT');
+$_ENV['DB_NAME_LOCAL'] = getenv('E6_DB_NAME');
+$_ENV['DB_USER_LOCAL'] = getenv('E6_DB_USER');
+$_ENV['DB_PASSWORD_LOCAL'] = getenv('E6_DB_PASSWORD');
+$_SERVER['REQUEST_METHOD'] = 'GET';
+$_SERVER['REQUEST_URI'] = '/api/get_sales_messages.php';
+$_SERVER['HTTP_HOST'] = '127.0.0.1';
+$userId = (int)getenv('E6_USER_ID');
+$_SESSION = $userId > 0 ? ['sc_UserId' => $userId] : [];
+$_GET = ['conversation_id' => getenv('E6_CONVERSATION'), 'lang' => 'en'];
+$GLOBALS['sql'] = pg_connect(getenv('E6_DSN'), PGSQL_CONNECT_FORCE_NEW);
+if (!$GLOBALS['sql']) { fwrite(STDERR, "Worker could not connect.\n"); exit(2); }
+$db = pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT current_database()'), 0, 0);
+if ($db !== 'allstockcontrol_test') { fwrite(STDERR, "Wrong database.\n"); exit(2); }
+chdir(__ROOT__ . '/public/api');
+require __ROOT__ . '/public/api/get_sales_messages.php';
+WORKER
+		);
+		$worker = tempnam(sys_get_temp_dir(), 'e6endpoint-');
+		$this->assertNotFalse($worker);
+		$this->assertNotFalse(file_put_contents($worker, $workerCode));
+
+		$envPath = $root . '/.env';
+		$createdEnv = false;
+		if (!is_file($envPath)) {
+			$lines = [
+				'DB_HOST_LOCAL=127.0.0.1',
+				'DB_PORT_LOCAL=5432',
+				'DB_NAME_LOCAL=allstockcontrol_test',
+				'DB_USER_LOCAL=test',
+				'DB_PASSWORD_LOCAL=test',
+				'DB_HOST_PROD=127.0.0.1',
+				'DB_PORT_PROD=5432',
+				'DB_NAME_PROD=allstockcontrol_test',
+				'DB_USER_PROD=test',
+				'DB_PASSWORD_PROD=test',
+			];
+			$this->assertNotFalse(file_put_contents($envPath, implode("\n", $lines) . "\n"));
+			$createdEnv = true;
+		}
+
+		$outFile = tempnam(sys_get_temp_dir(), 'e6epout-');
+		$errFile = tempnam(sys_get_temp_dir(), 'e6eperr-');
+		$this->assertNotFalse($outFile);
+		$this->assertNotFalse($errFile);
+
+		try {
+			$env = array_merge(getenv() ?: [], [
+				'APP_ENV' => 'local',
+				'E6_DSN' => $dsn,
+				'E6_DB_HOST' => $config['host'],
+				'E6_DB_PORT' => $config['port'],
+				'E6_DB_NAME' => $config['dbname'],
+				'E6_DB_USER' => $config['user'],
+				'E6_DB_PASSWORD' => $config['password'],
+				'E6_USER_ID' => (string)$userId,
+				'E6_CONVERSATION' => (string)$conversationId,
+			]);
+			$process = proc_open(
+				[PHP_BINARY, $worker],
+				[
+					0 => ['file', '/dev/null', 'r'],
+					1 => ['file', $outFile, 'w'],
+					2 => ['file', $errFile, 'w'],
+				],
+				$pipes,
+				null,
+				$env
+			);
+			$this->assertIsResource($process, 'Could not spawn endpoint worker.');
+			$exit = null;
+			$deadline = microtime(true) + 15;
+			while ($exit === null) {
+				$status = proc_get_status($process);
+				if (!$status['running']) {
+					$exit = $status['exitcode'];
+					break;
+				}
+				if (microtime(true) >= $deadline) {
+					proc_terminate($process, 9);
+					$this->fail('Endpoint worker did not finish within 15 seconds.');
+				}
+				usleep(50_000);
+			}
+			proc_close($process);
+			$out = trim((string)file_get_contents($outFile));
+			$err = trim((string)file_get_contents($errFile));
+			$this->assertSame(0, $exit, 'Endpoint worker failed. stderr: ' . $err . ' stdout: ' . $out);
+			$decoded = json_decode($out, true);
+			$this->assertIsArray($decoded, 'Endpoint did not return JSON. stdout: ' . $out . ' stderr: ' . $err);
+			return $decoded;
+		} finally {
+			@unlink($worker);
+			@unlink($outFile);
+			@unlink($errFile);
+			if ($createdEnv) {
+				@unlink($envPath);
+			}
+		}
+	}
+
+	public function testDraftJobProcessorNotificationsPostCommit(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+
+		$events = [];
+		$notifier = $this->recordingNotifier(
+			$events,
+			static function ($other, array $payload) {
+				$result = pg_query_params(
+					$other,
+					'SELECT status FROM ' .
+					'sales_ai_draft_jobs WHERE ' .
+					'source_inbound_message_id = $1',
+					[$payload['message_id']]
+				);
+				return $result === false ||
+					pg_num_rows($result) !== 1
+					? null
+					: pg_fetch_result($result, 0, 0);
+			}
+		);
+
+		$service = $this->createMock(
+			\App\AiSales\SalesMessageService::class
+		);
+		$service->expects($this->once())
+			->method('generateAiDraft')
+			->willReturn([
+				'sales_message_id' => 900,
+				'source_inbound_message_id' => $sourceId,
+				'created' => true
+			]);
+
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			new \App\AiSales\SalesMessageRepository(),
+			$service,
+			$notifier
+		);
+
+		$stats = $processor->process(10);
+		$this->assertSame(1, $stats['completed']);
+		$this->assertSame(
+			'COMPLETED',
+			$this->jobRow($sourceId)['status']
+		);
+
+		// PROCESSING then COMPLETED, each already
+		// visible from an independent connection
+		// when announced (post-commit), scoped to
+		// this conversation, minimal payload.
+		$this->assertCount(2, $events);
+		$this->assertSame('PROCESSING', $events[0]['payload']['status']);
+		$this->assertSame('PROCESSING', $events[0]['seen']);
+		$this->assertSame('COMPLETED', $events[1]['payload']['status']);
+		$this->assertSame('COMPLETED', $events[1]['seen']);
+		foreach ($events as $event) {
+			$this->assertSame(
+				'ai_sales.operational_status',
+				$event['payload']['type']
+			);
+			$this->assertSame(
+				$conversationId,
+				$event['payload']['conversation_id']
+			);
+			$this->assertSame(
+				'draft_job',
+				$event['payload']['kind']
+			);
+			$this->assertSame(
+				$sourceId,
+				$event['payload']['message_id']
+			);
+			$this->assertSame(
+				[
+					'type',
+					'conversation_id',
+					'kind',
+					'status',
+					'message_id'
+				],
+				array_keys($event['payload'])
+			);
+		}
+	}
+
+	public function testDraftJobRetryAndFailedNotifications(): void
+	{
+		// Automatic retry scheduled: PENDING.
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+
+		$events = [];
+		$notifier = $this->recordingNotifier($events);
+		$service = $this->createMock(
+			\App\AiSales\SalesMessageService::class
+		);
+		$service->method('generateAiDraft')
+			->willThrowException(
+				new RuntimeException(
+					'AI provider unavailable token=secret123'
+				)
+			);
+
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			new \App\AiSales\SalesMessageRepository(),
+			$service,
+			$notifier
+		);
+		$stats = $processor->process(10);
+		$this->assertSame(1, $stats['failed']);
+
+		$row = $this->jobRow($sourceId);
+		$this->assertSame('PENDING', $row['status']);
+		$this->assertSame('1', $row['attempts']);
+		$this->assertNotNull($row['next_attempt_at']);
+		$this->assertSame(
+			['PROCESSING', 'PENDING'],
+			array_map(
+				static fn ($e) => $e['payload']['status'],
+				$events
+			)
+		);
+		$this->assertStringNotContainsString(
+			'secret123',
+			json_encode($events)
+		);
+
+		// Definitive failure: FAILED.
+		$conversation2 = $this->insertConversation();
+		$source2 = $this->insertInbound($conversation2);
+		$jobs->enqueue($source2);
+		$events2 = [];
+		$service2 = $this->createMock(
+			\App\AiSales\SalesMessageService::class
+		);
+		$service2->method('generateAiDraft')
+			->willThrowException(
+				new \App\AiSales\DraftGenerationDefinitiveException(
+					'Invalid source inbound message.'
+				)
+			);
+		$processor2 = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			new \App\AiSales\SalesMessageRepository(),
+			$service2,
+			$this->recordingNotifier($events2)
+		);
+		$processor2->process(10);
+		$this->assertSame(
+			'FAILED',
+			$this->jobRow($source2)['status']
+		);
+		$this->assertSame(
+			['PROCESSING', 'FAILED'],
+			array_map(
+				static fn ($e) => $e['payload']['status'],
+				$events2
+			)
+		);
+		$this->assertSame(
+			$conversation2,
+			$events2[1]['payload']['conversation_id']
+		);
+	}
+
+	public function testNotificationFailureDoesNotDuplicateGenerationOrSend(): void
+	{
+		$throwing = new \App\AiSales\SalesOperationalNotifier(
+			static function (array $payload): void {
+				throw new RuntimeException(
+					'bridge down token=secret123'
+				);
+			}
+		);
+
+		// Generation completes exactly once even
+		// though every notification fails.
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$jobs->enqueue($sourceId);
+		$service = $this->createMock(
+			\App\AiSales\SalesMessageService::class
+		);
+		$service->expects($this->once())
+			->method('generateAiDraft')
+			->willReturn([
+				'sales_message_id' => 901,
+				'source_inbound_message_id' => $sourceId,
+				'created' => true
+			]);
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			new \App\AiSales\SalesMessageRepository(),
+			$service,
+			$throwing
+		);
+		$stats = $processor->process(10);
+		$this->assertSame(1, $stats['completed']);
+		$this->assertSame(
+			'COMPLETED',
+			$this->jobRow($sourceId)['status']
+		);
+		// Second cycle: nothing reclaimed or
+		// regenerated.
+		$stats = $processor->process(10);
+		$this->assertSame(0, $stats['processed']);
+
+		// Send completes exactly once (SMTP once)
+		// even though SENDING / POST_SEND_PENDING /
+		// SENT notifications all fail.
+		$draftId = $this->insertApprovedDraft($conversationId);
+		$smtp = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$smtp->expects($this->once())
+			->method('send')
+			->willReturnCallback(
+				static fn (
+					$to,
+					$subject,
+					$body,
+					$inReplyTo,
+					$references,
+					$messageId
+				): array => [
+					'provider_message_id' => $messageId
+				]
+			);
+		$result = $this->operationalSendService(
+			$conversationId,
+			$smtp,
+			$throwing
+		)->sendMessage($draftId, $this->versionOf($draftId));
+		$this->assertSame($draftId, $result['sales_message_id']);
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT status, post_send_pending FROM ' .
+			'sales_messages WHERE sales_message_id = $1',
+			[$draftId]
+		));
+		$this->assertSame('SENT', $row['status']);
+		$this->assertSame('f', $row['post_send_pending']);
+	}
+
+	public function testSendNotificationsPostCommitSequence(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertApprovedDraft($conversationId);
+
+		$events = [];
+		$notifier = $this->recordingNotifier(
+			$events,
+			static function ($other, array $payload) {
+				$result = pg_query_params(
+					$other,
+					'SELECT status, post_send_pending ' .
+					'FROM sales_messages WHERE ' .
+					'sales_message_id = $1',
+					[$payload['message_id']]
+				);
+				$row = $result === false
+					? false
+					: pg_fetch_assoc($result);
+				return $row === false
+					? null
+					: $row['status'] . '/' .
+						$row['post_send_pending'];
+			}
+		);
+
+		$smtp = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$smtp->expects($this->once())
+			->method('send')
+			->willReturnCallback(
+				static fn (
+					$to,
+					$subject,
+					$body,
+					$inReplyTo,
+					$references,
+					$messageId
+				): array => [
+					'provider_message_id' => $messageId
+				]
+			);
+
+		$this->operationalSendService(
+			$conversationId,
+			$smtp,
+			$notifier
+		)->sendMessage($draftId, $this->versionOf($draftId));
+
+		$this->assertSame(
+			['SENDING', 'POST_SEND_PENDING', 'SENT'],
+			array_map(
+				static fn ($e) => $e['payload']['status'],
+				$events
+			)
+		);
+		// Each state was already committed and
+		// visible independently when announced.
+		$this->assertSame('SENDING/f', $events[0]['seen']);
+		$this->assertSame('SENT/t', $events[1]['seen']);
+		$this->assertSame('SENT/f', $events[2]['seen']);
+		foreach ($events as $event) {
+			$this->assertSame('send', $event['payload']['kind']);
+			$this->assertSame(
+				$conversationId,
+				$event['payload']['conversation_id']
+			);
+			$this->assertSame(
+				$draftId,
+				$event['payload']['message_id']
+			);
+		}
+	}
+
+	public function testRetryNotificationOnlyAfterCommitAndRollbackSilent(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		pg_query_params(self::$connection, "INSERT INTO sales_ai_draft_jobs (source_inbound_message_id, status, attempts) VALUES ($1, 'FAILED', 3)", [$sourceId]);
+
+		$events = [];
+		$notifier = $this->recordingNotifier(
+			$events,
+			static function ($other, array $payload) {
+				$result = pg_query_params(
+					$other,
+					'SELECT status FROM ' .
+					'sales_ai_draft_jobs WHERE ' .
+					'source_inbound_message_id = $1',
+					[$payload['message_id']]
+				);
+				return $result === false ||
+					pg_num_rows($result) !== 1
+					? null
+					: pg_fetch_result($result, 0, 0);
+			}
+		);
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository($notifier);
+		$auditBefore = (int)pg_fetch_result(pg_query_params(self::$connection, "SELECT COUNT(*) FROM activity_history WHERE related_table = 'sales_ai_draft_jobs' AND related_id = $1", [$sourceId]), 0, 0);
+
+		// Rolled-back retry (audit insert fails after
+		// the job update): no notification at all.
+		$warnings = [];
+		set_error_handler(static function (int $severity, string $message) use (&$warnings): bool {
+			if (str_contains($message, 'activity_history')) {
+				$warnings[] = $message;
+				return true;
+			}
+			return false;
+		});
+		try {
+			pg_query(self::$connection, 'ALTER TABLE activity_history RENAME TO activity_history_bak');
+			try { $this->assertFalse($jobs->retryFailedWithAudit($sourceId, 1)); }
+			finally { pg_query(self::$connection, 'ALTER TABLE activity_history_bak RENAME TO activity_history'); }
+		} finally {
+			restore_error_handler();
+		}
+		$this->assertCount(1, $warnings);
+		$this->assertSame([], $events, 'Rolled-back retry must not notify.');
+		$this->assertSame('FAILED', $this->jobRow($sourceId)['status']);
+		$this->assertSame($auditBefore, (int)pg_fetch_result(pg_query_params(self::$connection, "SELECT COUNT(*) FROM activity_history WHERE related_table = 'sales_ai_draft_jobs' AND related_id = $1", [$sourceId]), 0, 0));
+
+		// Committed retry: exactly one PENDING
+		// notification, already visible independently.
+		$this->assertTrue($jobs->retryFailedWithAudit($sourceId, 1));
+		$this->assertCount(1, $events);
+		$this->assertSame('PENDING', $events[0]['payload']['status']);
+		$this->assertSame('PENDING', $events[0]['seen']);
+		$this->assertSame($conversationId, $events[0]['payload']['conversation_id']);
+		$this->assertSame($auditBefore + 1, (int)pg_fetch_result(pg_query_params(self::$connection, "SELECT COUNT(*) FROM activity_history WHERE related_table = 'sales_ai_draft_jobs' AND related_id = $1", [$sourceId]), 0, 0));
+
+		// Notification failure does not undo or
+		// duplicate the retry/audit.
+		pg_query_params(self::$connection, "UPDATE sales_ai_draft_jobs SET status = 'FAILED', attempts = 3 WHERE source_inbound_message_id = $1", [$sourceId]);
+		$throwingJobs = new \App\AiSales\SalesAiDraftJobRepository(
+			new \App\AiSales\SalesOperationalNotifier(
+				static function (array $payload): void {
+					throw new RuntimeException('bridge down');
+				}
+			)
+		);
+		$this->assertTrue($throwingJobs->retryFailedWithAudit($sourceId, 1));
+		$this->assertSame('PENDING', $this->jobRow($sourceId)['status']);
+		$this->assertFalse($throwingJobs->retryFailedWithAudit($sourceId, 1));
+		$this->assertSame($auditBefore + 2, (int)pg_fetch_result(pg_query_params(self::$connection, "SELECT COUNT(*) FROM activity_history WHERE related_table = 'sales_ai_draft_jobs' AND related_id = $1", [$sourceId]), 0, 0));
+	}
+
+	public function testResolveUncertainNotificationPostCommit(): void
+	{
+		pg_query(
+			self::$connection,
+			"INSERT INTO users (name) VALUES ('Admin')"
+		);
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertUncertainDraft($conversationId);
+
+		$events = [];
+		$notifier = $this->recordingNotifier(
+			$events,
+			static function ($other, array $payload) {
+				$result = pg_query_params(
+					$other,
+					'SELECT status FROM sales_messages ' .
+					'WHERE sales_message_id = $1',
+					[$payload['message_id']]
+				);
+				return $result === false ||
+					pg_num_rows($result) !== 1
+					? null
+					: pg_fetch_result($result, 0, 0);
+			}
+		);
+
+		$smtp = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$smtp->expects($this->never())->method('send');
+
+		$this->assertTrue(
+			$this->operationalSendService(
+				$conversationId,
+				$smtp,
+				$notifier
+			)->resolveUncertainSend(
+				$draftId,
+				false,
+				null,
+				1,
+				'Not found in provider Sent folder.'
+			)
+		);
+
+		$this->assertCount(1, $events);
+		$this->assertSame('APPROVED', $events[0]['payload']['status']);
+		$this->assertSame('APPROVED', $events[0]['seen']);
+		$this->assertSame('send', $events[0]['payload']['kind']);
+		$this->assertSame(
+			$conversationId,
+			$events[0]['payload']['conversation_id']
+		);
+
+		// Incompatible state: no transition, no
+		// notification.
+		$this->assertFalse(
+			$this->operationalSendService(
+				$conversationId,
+				$smtp,
+				$notifier
+			)->resolveUncertainSend(
+				$draftId,
+				false,
+				null,
+				1,
+				'Second resolution attempt.'
+			)
+		);
+		$this->assertCount(1, $events);
+	}
+
+	public function testRecoveredStatesNotifyOnce(): void
+	{
+		// Abandoned draft job recovered to PENDING.
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$events = [];
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository(
+			$this->recordingNotifier($events)
+		);
+		$jobs->enqueue($sourceId);
+		$jobs->claimNext('abandoned-worker');
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_ai_draft_jobs SET ' .
+			'claimed_at = CURRENT_TIMESTAMP - ' .
+			"INTERVAL '2 hours' WHERE " .
+			'source_inbound_message_id = $1',
+			[$sourceId]
+		);
+		$this->assertSame(1, $jobs->recoverAbandoned());
+		$this->assertSame('PENDING', $this->jobRow($sourceId)['status']);
+		$this->assertCount(1, $events);
+		$this->assertSame('PENDING', $events[0]['payload']['status']);
+		$this->assertSame(
+			$conversationId,
+			$events[0]['payload']['conversation_id']
+		);
+		// Second recovery: nothing to recover, no
+		// duplicate notification.
+		$this->assertSame(0, $jobs->recoverAbandoned());
+		$this->assertCount(1, $events);
+
+		// Interrupted send recovered to SEND_UNCERTAIN.
+		$draftId = $this->insertApprovedDraft($conversationId);
+		$sendEvents = [];
+		$messages = new \App\AiSales\SalesMessageRepository(
+			$this->recordingNotifier($sendEvents)
+		);
+		$this->assertTrue(
+			$messages->claimForSend(
+				$draftId,
+				'e6-token',
+				$this->versionOf($draftId),
+				'<interrupted@example.com>'
+			)
+		);
+		$messages->releaseSendLock($draftId);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			'send_claimed_at = CURRENT_TIMESTAMP - ' .
+			"INTERVAL '2 hours' WHERE " .
+			'sales_message_id = $1',
+			[$draftId]
+		);
+		$this->assertSame(1, $messages->recoverStaleSending());
+		$this->assertCount(1, $sendEvents);
+		$this->assertSame(
+			'SEND_UNCERTAIN',
+			$sendEvents[0]['payload']['status']
+		);
+		$this->assertSame(
+			$conversationId,
+			$sendEvents[0]['payload']['conversation_id']
+		);
+		$this->assertSame(0, $messages->recoverStaleSending());
+		$this->assertCount(1, $sendEvents);
+	}
+
+	public function testNotifierSkipsInsideOpenTransaction(): void
+	{
+		$events = [];
+		$notifier = $this->recordingNotifier($events);
+
+		pg_query(self::$connection, 'BEGIN');
+		try {
+			$notifier->notifyOperationalStatus(
+				1,
+				'draft_job',
+				'PENDING',
+				1
+			);
+			$this->assertSame(
+				[],
+				$events,
+				'Pre-commit notification must be skipped.'
+			);
+		} finally {
+			pg_query(self::$connection, 'ROLLBACK');
+		}
+
+		$notifier->notifyOperationalStatus(
+			1,
+			'draft_job',
+			'PENDING',
+			1
+		);
+		$this->assertCount(1, $events);
+	}
+
 }

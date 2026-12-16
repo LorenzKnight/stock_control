@@ -11,6 +11,61 @@ window.loadAiSales = async function () {
 					);
 				}
 			});
+
+		// Operational status (E.6): one listener for
+		// the whole page, bursts coalesced into a
+		// single refresh per affected conversation,
+		// and only conversations already rendered on
+		// screen are refreshed. Draft editing is
+		// protected inside loadSalesMessages().
+		const pendingOperational = new Set();
+		let operationalTimer = null;
+		window.addEventListener(
+			'ai-sales:operational', (event) => {
+				const conversationId = Number(
+					event.detail?.conversation_id
+				);
+				if (!conversationId) return;
+				if (!window.__aiSalesContexts?.[
+					conversationId
+				]) return;
+				if (!document.getElementById(
+					`ai-sales-messages-${conversationId}`
+				)) return;
+
+				pendingOperational.add(conversationId);
+				clearTimeout(operationalTimer);
+				operationalTimer = setTimeout(() => {
+					const ids = [...pendingOperational];
+					pendingOperational.clear();
+					ids.forEach(id => {
+						const ctx =
+							window.__aiSalesContexts?.[id];
+						if (ctx) {
+							loadSalesMessages(
+								ctx.conversationId,
+								ctx.salesCompanyId,
+								ctx.salesContactId
+							);
+						}
+					});
+				}, 250);
+			});
+
+		// After a WebSocket reconnect, resync the
+		// conversation currently on screen: events
+		// missed while disconnected are recovered
+		// from the endpoint, not replayed.
+		window.addEventListener(
+			'ai-sales:resync', () => {
+				if (window.__aiSalesContext) {
+					loadSalesMessages(
+						window.__aiSalesContext.conversationId,
+						window.__aiSalesContext.salesCompanyId,
+						window.__aiSalesContext.salesContactId
+					);
+				}
+			});
 	}
 	const companyContainer = document.getElementById('ai-sales-company-list');
 	const searchCompanyField = document.getElementById('searchSalesCompanyField');
@@ -113,6 +168,7 @@ window.loadAiSales = async function () {
 			// Success
 			case 'SENT':
 			case 'DELIVERED':
+			case 'COMPLETED':
 			case 'RECEIVED':
 			case 'INTERESTED':
 			case 'WON':
@@ -122,6 +178,9 @@ window.loadAiSales = async function () {
 
 			// Warning / waiting
 			case 'WAITING_REPLY':
+			case 'PENDING':
+			case 'PROCESSING':
+			case 'SENDING':
 			case 'PENDING_APPROVAL':
 			case 'RESEARCHING':
 			case 'NEGOTIATION':
@@ -130,6 +189,7 @@ window.loadAiSales = async function () {
 
 			// Error / negative
 			case 'FAILED':
+			case 'SEND_UNCERTAIN':
 			case 'LOST':
 				return 'bubble bubble-danger';
 
@@ -2874,14 +2934,40 @@ window.loadAiSales = async function () {
 		window.__aiSalesContext = {
 			conversationId, salesCompanyId, salesContactId
 		};
-		if (aiSalesEditingMessageId) {
-			return; // protect draft being edited
-		}
+		window.__aiSalesContexts =
+			window.__aiSalesContexts || {};
+		window.__aiSalesContexts[conversationId] = {
+			conversationId, salesCompanyId, salesContactId
+		};
 		const messagesContainer = document.getElementById(`ai-sales-messages-${conversationId}`);
 
 		if (!messagesContainer) {
 			return;
 		}
+
+		// Never overwrite a draft being edited in
+		// this conversation: postpone the refresh
+		// until the editor is saved or cancelled.
+		// Other conversations keep refreshing.
+		if (messagesContainer.querySelector(
+			'.ai-sales-draft-editor'
+		)) {
+			window.__aiSalesPendingRefresh =
+				window.__aiSalesPendingRefresh || new Set();
+			window.__aiSalesPendingRefresh.add(
+				Number(conversationId)
+			);
+			return;
+		}
+
+		// Latest load wins: a slower older response
+		// must not overwrite a newer refresh.
+		window.__aiSalesLoadSeq =
+			window.__aiSalesLoadSeq || {};
+		const loadSeq = (
+			window.__aiSalesLoadSeq[conversationId] || 0
+		) + 1;
+		window.__aiSalesLoadSeq[conversationId] = loadSeq;
 
 		messagesContainer.innerHTML = `
 			<p>Loading messages...</p>
@@ -2900,6 +2986,24 @@ window.loadAiSales = async function () {
 
 			const data =
 				await response.json();
+
+			if (
+				window.__aiSalesLoadSeq?.[conversationId]
+					!== loadSeq
+			) {
+				return;
+			}
+
+			if (messagesContainer.querySelector(
+				'.ai-sales-draft-editor'
+			)) {
+				window.__aiSalesPendingRefresh =
+					window.__aiSalesPendingRefresh || new Set();
+				window.__aiSalesPendingRefresh.add(
+					Number(conversationId)
+				);
+				return;
+			}
 
 			if (
 				!data.success ||
@@ -3209,11 +3313,38 @@ window.loadAiSales = async function () {
 						<button type="button" class="cancel-uncertain-btn">${escapeHtml(tr.cancel || '')}</button>
 					</div>`).join('');
 			}
-			if (Array.isArray(data.operational_jobs) && data.operational_jobs.length) {
-				messagesContainer.innerHTML += data.operational_jobs.map(j => `<div class="ai-sales-operational"><strong>${escapeHtml(j.status)}</strong><span>${escapeHtml(String(j.attempts))}</span><span>${escapeHtml(j.next_attempt_at || '')}</span><span>${escapeHtml(j.last_error || '')}</span></div>`).join('');
+			// Operational generation state. FAILED jobs
+			// keep their dedicated E.4 panel with the
+			// retry button below, and COMPLETED jobs
+			// are represented by the generated draft
+			// itself, so neither is duplicated here.
+			const opTr = data.translations || {};
+			const activeJobs = (Array.isArray(data.operational_jobs) ? data.operational_jobs : [])
+				.filter(j => j.status === 'PENDING' || j.status === 'PROCESSING');
+			if (activeJobs.length) {
+				messagesContainer.innerHTML += activeJobs.map(j => `
+					<div class="ai-sales-operational" data-source-id="${escapeHtml(j.source_inbound_message_id)}">
+						<span class="${getBubbleClass(j.status)}">${escapeHtml(j.status === 'PROCESSING' ? (opTr.job_processing || '') : (opTr.job_pending || ''))}</span>
+						<span>${escapeHtml(opTr.attempts || '')}: ${escapeHtml(j.attempts)}</span>
+						<span>${escapeHtml(opTr.message || '')}: ${escapeHtml(j.source_inbound_message_id)}</span>
+						${j.status === 'PENDING' && j.next_attempt_at ? `<span>${escapeHtml(opTr.next_retry || '')}: ${escapeHtml(j.next_attempt_at)}</span>` : ''}
+						${j.status === 'PROCESSING' && j.claimed_at ? `<span>${escapeHtml(opTr.started_at || '')}: ${escapeHtml(j.claimed_at)}</span>` : ''}
+						${j.last_error ? `<span>${escapeHtml(j.last_error)}</span>` : ''}
+					</div>`).join('');
 			}
-			const sending = data.data.filter(m => m.status === 'SENDING' || m.post_send_pending);
-			if (sending.length) messagesContainer.innerHTML += sending.map(m => `<div class="ai-sales-operational"><strong>${escapeHtml(m.post_send_pending ? 'post_send_pending' : m.status)}</strong></div>`).join('');
+			// Send state: SENDING and post-send
+			// finalization are distinct from
+			// SEND_UNCERTAIN, which keeps its E.5
+			// resolution panel above.
+			const sending = data.data.filter(m => m.status === 'SENDING' || m.post_send_pending === true || m.post_send_pending === 't' || m.post_send_pending === 1);
+			if (sending.length) {
+				messagesContainer.innerHTML += sending.map(m => `
+					<div class="ai-sales-operational" data-message-id="${escapeHtml(m.sales_message_id)}">
+						<span class="${getBubbleClass(m.status === 'SENDING' ? 'SENDING' : 'PENDING')}">${escapeHtml(m.status === 'SENDING' ? (opTr.sending || '') : (opTr.post_send_pending || ''))}</span>
+						<span>${escapeHtml(opTr.message || '')}: ${escapeHtml(m.sales_message_id)}</span>
+						${m.send_attempt_started_at ? `<span>${escapeHtml(opTr.started_at || '')}: ${escapeHtml(m.send_attempt_started_at)}</span>` : ''}
+					</div>`).join('');
+			}
 			if (Array.isArray(data.failed_jobs) && data.failed_jobs.length) {
 				messagesContainer.innerHTML += data.failed_jobs.map(job => `
 					<div class="ai-sales-failed-job">
@@ -4396,6 +4527,7 @@ document.addEventListener('click', async (e) => {
 		if (data.success) {
 			aiSalesEditingMessageId = null;
 			editor.remove();
+			window.__aiSalesPendingRefresh?.clear();
 			document.dispatchEvent(new CustomEvent(
 				'ai-sales-refresh-conversation'));
 		} else {
@@ -4409,7 +4541,32 @@ document.addEventListener('click', async (e) => {
 		'.cancel-draft-edit-btn');
 	if (cancelBtn) {
 		aiSalesEditingMessageId = null;
+		const container = cancelBtn.closest(
+			'[id^="ai-sales-messages-"]');
+		const conversationId = container
+			? Number(container.id.replace(
+				'ai-sales-messages-', ''))
+			: 0;
 		cancelBtn.closest('div').remove();
+		// Apply any operational refresh that was
+		// postponed while this draft was edited.
+		if (
+			conversationId &&
+			window.__aiSalesPendingRefresh?.has(
+				conversationId
+			)
+		) {
+			window.__aiSalesPendingRefresh.delete(
+				conversationId
+			);
+			const ctx =
+				window.__aiSalesContexts?.[conversationId];
+			if (ctx) {
+				window.__aiSalesContext = ctx;
+				document.dispatchEvent(new CustomEvent(
+					'ai-sales-refresh-conversation'));
+			}
+		}
 		return;
 	}
 	const regenBtn = e.target.closest(

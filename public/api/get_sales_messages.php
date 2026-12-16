@@ -67,7 +67,15 @@ try {
 			"confirm_sent" => tr("ai_sales_confirm_sent", "Confirm sent"),
 			"confirm_not_sent" => tr("ai_sales_confirm_not_sent", "Confirm not sent"),
 			"cancel" => tr("ai_sales_cancel", "Cancel"),
-			"evidence" => tr("ai_sales_evidence", "Evidence (required)")
+			"evidence" => tr("ai_sales_evidence", "Evidence (required)"),
+			"operational" => tr("ai_sales_operational", "Operational status"),
+			"job_pending" => tr("ai_sales_job_pending", "Generation pending"),
+			"job_processing" => tr("ai_sales_job_processing", "Generating draft"),
+			"job_completed" => tr("ai_sales_job_completed", "Draft generated"),
+			"next_retry" => tr("ai_sales_next_retry", "Next automatic retry"),
+			"started_at" => tr("ai_sales_started_at", "Started"),
+			"sending" => tr("ai_sales_sending", "Sending"),
+			"post_send_pending" => tr("ai_sales_post_send_pending", "Sent, finalizing")
 		]
 	];
 

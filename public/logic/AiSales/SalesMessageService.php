@@ -20,6 +20,8 @@ class SalesMessageService
 
 	private $adminAuthorizer;
 
+	private SalesOperationalNotifier $notifier;
+
 	public function __construct(
 		SalesMessageRepository $repository,
 		SalesConversationRepository $conversationRepository,
@@ -28,7 +30,8 @@ class SalesMessageService
 		?SalesContactRepository $contactRepository = null,
 		?AiSalesAgentClient $aiSalesAgentClient = null,
 		?SalesEmailSender $emailSender = null,
-		?callable $adminAuthorizer = null
+		?callable $adminAuthorizer = null,
+		?SalesOperationalNotifier $notifier = null
 	) {
 		$this->repository =
 			$repository;
@@ -65,6 +68,9 @@ class SalesMessageService
 					)
 				);
 			};
+
+		$this->notifier = $notifier
+			?? new SalesOperationalNotifier();
 	}
 
 	public function getMessagesByConversation(
@@ -134,6 +140,23 @@ class SalesMessageService
 				$this->isDatabaseTrue(
 					$message["approved"] ?? false
 				);
+
+			$message["post_send_pending"] =
+				$this->isDatabaseTrue(
+					$message["post_send_pending"]
+					?? false
+				);
+
+			if (
+				isset($message["send_error"]) &&
+				$message["send_error"] !== ''
+			) {
+				$message["send_error"] =
+					SalesAiDraftJobRepository
+						::sanitizeError(
+							(string)$message["send_error"]
+						);
+			}
 		}
 
 		unset($message);
@@ -509,6 +532,15 @@ class SalesMessageService
 				);
 			}
 
+			// Claim committed (SENDING persisted)
+			// before any SMTP call.
+			$this->notifier->notifyOperationalStatus(
+				$conversationId,
+				'send',
+				'SENDING',
+				$salesMessageId
+			);
+
 			try {
 				try {
 					$delivery = $this->emailSender->send(
@@ -522,23 +554,39 @@ class SalesMessageService
 				} catch (
 					EmailSendConfirmedFailureException $e
 				) {
-					$this->repository->failSend(
+					if ($this->repository->failSend(
 						$salesMessageId,
 						$claimToken,
 						"Email delivery failed before " .
 						"provider acceptance.",
 						false
-					);
+					)) {
+						$this->notifier
+							->notifyOperationalStatus(
+								$conversationId,
+								'send',
+								'APPROVED',
+								$salesMessageId
+							);
+					}
 					throw $e;
 				} catch (EmailSendUncertainException $e) {
-					$this->repository->failSend(
+					if ($this->repository->failSend(
 						$salesMessageId,
 						$claimToken,
 						"Email delivery outcome is " .
 						"uncertain; manual resolution " .
 						"required.",
 						true
-					);
+					)) {
+						$this->notifier
+							->notifyOperationalStatus(
+								$conversationId,
+								'send',
+								'SEND_UNCERTAIN',
+								$salesMessageId
+							);
+					}
 					throw $e;
 				} catch (\Throwable $e) {
 					$this->repository->releaseSendLock(
@@ -570,7 +618,7 @@ class SalesMessageService
 					// failed: park as uncertain with the
 					// provider ID, never resend blindly.
 					try {
-						$this->repository->failSend(
+						if ($this->repository->failSend(
 							$salesMessageId,
 							$claimToken,
 							"Sent but local persistence " .
@@ -579,7 +627,15 @@ class SalesMessageService
 							true,
 							$providerMessageId,
 							$now
-						);
+						)) {
+							$this->notifier
+								->notifyOperationalStatus(
+									$conversationId,
+									'send',
+									'SEND_UNCERTAIN',
+									$salesMessageId
+								);
+						}
 					} catch (\Throwable $ignored) {
 						// Stale SENDING recovery will park
 						// it as SEND_UNCERTAIN.
@@ -604,6 +660,18 @@ class SalesMessageService
 				}
 
 				$sentPersisted = true;
+
+				// SENT persisted with
+				// post_send_pending = TRUE until the
+				// finalization transaction below.
+				$this->notifier
+					->notifyOperationalStatus(
+						$conversationId,
+						'send',
+						'POST_SEND_PENDING',
+						$salesMessageId
+					);
+
 				$this->repository->releaseSendLock(
 					$salesMessageId
 				);
@@ -658,6 +726,13 @@ class SalesMessageService
 					$newStage,
 					"Wait for reply"
 				);
+
+			$this->notifier->notifyOperationalStatus(
+				$conversationId,
+				'send',
+				'SENT',
+				$salesMessageId
+			);
 		} else {
 			// Short finalization transaction only;
 			// guarded updates never overwrite newer
@@ -702,6 +777,16 @@ class SalesMessageService
 						"Could not commit finalization."
 					);
 				}
+
+				// post_send_pending cleared and
+				// committed: fully finalized.
+				$this->notifier
+					->notifyOperationalStatus(
+						$conversationId,
+						'send',
+						'SENT',
+						$salesMessageId
+					);
 			} catch (\Throwable $e) {
 				if ($sql) {
 					pg_query($sql, "ROLLBACK");
@@ -1853,6 +1938,12 @@ class SalesMessageService
             );
         }
 
+        $existingMessage = $this->repository
+            ->findById($salesMessageId);
+        $conversationId = (int)(
+            $existingMessage["conversation_id"] ?? 0
+        );
+
         // An active send worker holds this lock; a
         // premature resolution cannot preempt it.
         if (
@@ -1952,6 +2043,20 @@ class SalesMessageService
                 throw $e;
             }
 
+            // Resolution (and its audit fields) is
+            // committed; only now announce it. A
+            // notification failure never reopens the
+            // resolution or triggers a resend.
+            if ($resolved) {
+                $this->notifier
+                    ->notifyOperationalStatus(
+                        $conversationId,
+                        'send',
+                        $wasSent ? 'SENT' : 'APPROVED',
+                        $salesMessageId
+                    );
+            }
+
             return $resolved;
         } finally {
             $this->repository->releaseSendLock(
@@ -2023,6 +2128,14 @@ class SalesMessageService
                         "Could not commit reconciliation."
                     );
                 }
+
+                $this->notifier
+                    ->notifyOperationalStatus(
+                        $conversationId,
+                        'send',
+                        'SENT',
+                        $messageId
+                    );
 
                 $reconciled++;
             } catch (\Throwable $e) {
