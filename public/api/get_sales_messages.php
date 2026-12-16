@@ -54,6 +54,7 @@ try {
 			: "Sales messages loaded.",
 		"data" => $messages,
 		"failed_jobs" => (new SalesAiDraftJobRepository())->listFailedByConversation($conversationId),
+		"operational_jobs" => (new SalesAiDraftJobRepository())->listOperationalByConversation($conversationId),
 		"translations" => [
 			"failed" => tr("ai_sales_failed", "FAILED"),
 			"attempts" => tr("ai_sales_attempts", "Attempts"),

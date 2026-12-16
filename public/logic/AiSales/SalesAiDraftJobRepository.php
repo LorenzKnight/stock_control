@@ -403,6 +403,16 @@ class SalesAiDraftJobRepository
         return $rows;
     }
 
+    public function listOperationalByConversation(int $conversationId): array {
+        $result = pg_query_params($this->connection(),
+            "SELECT j.source_inbound_message_id, j.status, j.attempts, j.next_attempt_at, j.last_error, j.created_at, j.updated_at FROM sales_ai_draft_jobs j JOIN sales_messages m ON m.sales_message_id = j.source_inbound_message_id WHERE m.conversation_id = $1 ORDER BY j.updated_at DESC",
+            [$conversationId]);
+        if ($result === false) return [];
+        $rows = [];
+        while ($row = pg_fetch_assoc($result)) $rows[] = $row;
+        return $rows;
+    }
+
     public function retryFailedWithAudit(
         int $sourceInboundMessageId,
         int $userId

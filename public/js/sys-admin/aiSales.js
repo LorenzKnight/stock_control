@@ -3209,6 +3209,11 @@ window.loadAiSales = async function () {
 						<button type="button" class="cancel-uncertain-btn">${escapeHtml(tr.cancel || '')}</button>
 					</div>`).join('');
 			}
+			if (Array.isArray(data.operational_jobs) && data.operational_jobs.length) {
+				messagesContainer.innerHTML += data.operational_jobs.map(j => `<div class="ai-sales-operational"><strong>${escapeHtml(j.status)}</strong><span>${escapeHtml(String(j.attempts))}</span><span>${escapeHtml(j.next_attempt_at || '')}</span><span>${escapeHtml(j.last_error || '')}</span></div>`).join('');
+			}
+			const sending = data.data.filter(m => m.status === 'SENDING' || m.post_send_pending);
+			if (sending.length) messagesContainer.innerHTML += sending.map(m => `<div class="ai-sales-operational"><strong>${escapeHtml(m.post_send_pending ? 'post_send_pending' : m.status)}</strong></div>`).join('');
 			if (Array.isArray(data.failed_jobs) && data.failed_jobs.length) {
 				messagesContainer.innerHTML += data.failed_jobs.map(job => `
 					<div class="ai-sales-failed-job">
