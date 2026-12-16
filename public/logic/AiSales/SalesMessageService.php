@@ -1836,6 +1836,23 @@ class SalesMessageService
             );
         }
 
+        global $sql;
+
+        // Never join, commit or roll back a transaction
+        // owned by the caller: resolution must run in
+        // its own transaction on an idle connection.
+        if (
+            $sql &&
+            pg_transaction_status($sql) !==
+                PGSQL_TRANSACTION_IDLE
+        ) {
+            throw new \RuntimeException(
+                "Manual resolution requires an idle " .
+                "database connection; a foreign " .
+                "transaction is active."
+            );
+        }
+
         // An active send worker holds this lock; a
         // premature resolution cannot preempt it.
         if (
@@ -1848,8 +1865,6 @@ class SalesMessageService
                 "resolution is not allowed yet."
             );
         }
-
-        global $sql;
 
         try {
             if ($sql && !pg_query($sql, "BEGIN")) {

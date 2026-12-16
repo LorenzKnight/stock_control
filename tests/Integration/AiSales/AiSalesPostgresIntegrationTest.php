@@ -2486,6 +2486,9 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$sender = $this->createMock(
 			\App\AiSales\SalesEmailSender::class
 		);
+		// Resolution must never invoke SMTP.
+		$sender->expects($this->never())
+			->method('send');
 		$service = new \App\AiSales\SalesMessageService(
 			$repository,
 			new \App\AiSales\SalesConversationRepository(),
@@ -2507,7 +2510,11 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$row = pg_fetch_assoc(pg_query_params(
 			self::$connection,
 			'SELECT status, sent_at, ' .
-			'smtp_accepted_at FROM sales_messages ' .
+			'smtp_accepted_at, ' .
+			'send_resolved_by_user_id, ' .
+			'send_resolved_at, ' .
+			'send_resolution_evidence, send_error ' .
+			'FROM sales_messages ' .
 			'WHERE sales_message_id = $1',
 			[$draftId]
 		));
@@ -2516,6 +2523,16 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			'2026-12-01 10:00:00',
 			$row['sent_at']
 		);
+		$this->assertSame(
+			'1',
+			(string)$row['send_resolved_by_user_id']
+		);
+		$this->assertNotNull($row['send_resolved_at']);
+		$this->assertSame(
+			'Verified in Sent folder.',
+			$row['send_resolution_evidence']
+		);
+		$this->assertNull($row['send_error']);
 	}
 	private function versionOf(int $id): string
 	{
@@ -4115,4 +4132,867 @@ WORKER
 			}
 		}
 	}
+
+	private function insertUncertainDraft(
+		int $conversationId
+	): int {
+		$draftId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$repository =
+			new \App\AiSales\SalesMessageRepository();
+		$this->assertTrue(
+			$repository->claimForSend(
+				$draftId,
+				'e5-token',
+				$this->versionOf($draftId),
+				'<uncertain@example.com>'
+			)
+		);
+		$this->assertTrue(
+			$repository->failSend(
+				$draftId,
+				'e5-token',
+				'Email delivery outcome is ' .
+				'uncertain; manual resolution ' .
+				'required.',
+				true
+			)
+		);
+		return $draftId;
+	}
+
+	private function uncertainRow(int $draftId): array
+	{
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT status, provider_message_id, ' .
+			'send_attempt_started_at, send_error, ' .
+			'send_resolved_by_user_id, ' .
+			'send_resolved_at, ' .
+			'send_resolution_evidence, sent_at ' .
+			'FROM sales_messages ' .
+			'WHERE sales_message_id = $1',
+			[$draftId]
+		));
+		$this->assertIsArray($row);
+		return $row;
+	}
+
+	public function testResolveUncertainNotSentPersistsAuditWithoutSmtp(): void
+	{
+		pg_query(
+			self::$connection,
+			"INSERT INTO users (name) VALUES ('Admin')"
+		);
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertUncertainDraft(
+			$conversationId
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		// Confirming "not sent" must never resend.
+		$sender->expects($this->never())
+			->method('send');
+		$service = $this->sendService(
+			$conversationId,
+			$sender
+		);
+
+		$this->assertTrue(
+			$service->resolveUncertainSend(
+				$draftId,
+				false,
+				null,
+				1,
+				'Not found in provider Sent folder ' .
+				'or logs.'
+			)
+		);
+
+		$row = $this->uncertainRow($draftId);
+		$this->assertSame('APPROVED', $row['status']);
+		$this->assertSame(
+			'<uncertain@example.com>',
+			$row['provider_message_id']
+		);
+		$this->assertNotNull(
+			$row['send_attempt_started_at']
+		);
+		$this->assertNull($row['send_error']);
+		$this->assertNull($row['sent_at']);
+		$this->assertSame(
+			'1',
+			(string)$row['send_resolved_by_user_id']
+		);
+		$this->assertNotNull($row['send_resolved_at']);
+		$this->assertSame(
+			'Not found in provider Sent folder ' .
+			'or logs.',
+			$row['send_resolution_evidence']
+		);
+	}
+
+	public function testResolveUncertainRejectsEmptyEvidenceAndIncompatibleStates(): void
+	{
+		pg_query(
+			self::$connection,
+			"INSERT INTO users (name) VALUES ('Admin')"
+		);
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertUncertainDraft(
+			$conversationId
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$sender->expects($this->never())
+			->method('send');
+		$service = $this->sendService(
+			$conversationId,
+			$sender
+		);
+
+		// Evidence is mandatory even for an
+		// authorized administrator: empty, blank and
+		// missing evidence are all rejected without
+		// modifying the message or its audit fields.
+		foreach ([null, '', "  \t "] as $evidence) {
+			try {
+				$service->resolveUncertainSend(
+					$draftId,
+					true,
+					null,
+					1,
+					$evidence
+				);
+				$this->fail(
+					'Empty evidence must be rejected.'
+				);
+			} catch (InvalidArgumentException $e) {
+				$this->assertStringContainsString(
+					'evidence',
+					$e->getMessage()
+				);
+			}
+			$row = $this->uncertainRow($draftId);
+			$this->assertSame(
+				'SEND_UNCERTAIN',
+				$row['status']
+			);
+			$this->assertNull(
+				$row['send_resolved_by_user_id']
+			);
+			$this->assertNull(
+				$row['send_resolved_at']
+			);
+			$this->assertNull(
+				$row['send_resolution_evidence']
+			);
+		}
+
+		// Incompatible states cannot be resolved:
+		// an APPROVED draft and a SENT message both
+		// reject the transition without changes.
+		$approvedId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		$this->assertFalse(
+			$service->resolveUncertainSend(
+				$approvedId,
+				true,
+				null,
+				1,
+				'Provider log checked.'
+			)
+		);
+		$this->assertSame(
+			'APPROVED',
+			$this->uncertainRow($approvedId)['status']
+		);
+
+		$sentId = $this->insertApprovedDraft(
+			$conversationId
+		);
+		pg_query_params(
+			self::$connection,
+			"UPDATE sales_messages SET status = 'SENT', " .
+			'sent_at = CURRENT_TIMESTAMP ' .
+			'WHERE sales_message_id = $1',
+			[$sentId]
+		);
+		$this->assertFalse(
+			$service->resolveUncertainSend(
+				$sentId,
+				false,
+				null,
+				1,
+				'Provider log checked.'
+			)
+		);
+		$row = $this->uncertainRow($sentId);
+		$this->assertSame('SENT', $row['status']);
+		$this->assertNull(
+			$row['send_resolution_evidence']
+		);
+
+		// A second resolution after a successful one
+		// is rejected and keeps the first audit.
+		$this->assertTrue(
+			$service->resolveUncertainSend(
+				$draftId,
+				false,
+				null,
+				1,
+				'First resolution evidence.'
+			)
+		);
+		$this->assertFalse(
+			$service->resolveUncertainSend(
+				$draftId,
+				true,
+				null,
+				1,
+				'Second resolution attempt.'
+			)
+		);
+		$row = $this->uncertainRow($draftId);
+		$this->assertSame('APPROVED', $row['status']);
+		$this->assertSame(
+			'First resolution evidence.',
+			$row['send_resolution_evidence']
+		);
+	}
+
+	public function testResolveUncertainDoesNotTouchForeignTransaction(): void
+	{
+		pg_query(
+			self::$connection,
+			"INSERT INTO users (name) VALUES ('Admin')"
+		);
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertUncertainDraft(
+			$conversationId
+		);
+
+		$sender = $this->createMock(
+			\App\AiSales\SalesEmailSender::class
+		);
+		$sender->expects($this->never())
+			->method('send');
+		$service = $this->sendService(
+			$conversationId,
+			$sender
+		);
+
+		// Foreign transaction owned by the caller,
+		// with an uncommitted marker row.
+		$this->assertNotFalse(
+			pg_query(self::$connection, 'BEGIN')
+		);
+		try {
+			pg_query(
+				self::$connection,
+				"INSERT INTO users (name) " .
+				"VALUES ('Foreign Tx Marker')"
+			);
+
+			try {
+				$service->resolveUncertainSend(
+					$draftId,
+					true,
+					null,
+					1,
+					'Verified in provider logs.'
+				);
+				$this->fail(
+					'Resolution inside a foreign ' .
+					'transaction must be rejected.'
+				);
+			} catch (RuntimeException $e) {
+				$this->assertStringContainsString(
+					'foreign transaction',
+					$e->getMessage()
+				);
+			}
+
+			// The foreign transaction is still open
+			// (not committed or rolled back by the
+			// resolution) and the message is
+			// untouched inside it.
+			$this->assertSame(
+				PGSQL_TRANSACTION_INTRANS,
+				pg_transaction_status(self::$connection)
+			);
+			$this->assertSame(
+				'SEND_UNCERTAIN',
+				$this->uncertainRow($draftId)['status']
+			);
+		} finally {
+			if (
+				pg_transaction_status(self::$connection)
+				!== PGSQL_TRANSACTION_IDLE
+			) {
+				pg_query(self::$connection, 'ROLLBACK');
+			}
+		}
+
+		// Rolling back the foreign transaction also
+		// removes its marker: the resolution never
+		// committed it.
+		$this->assertSame(
+			'0',
+			(string)pg_fetch_result(pg_query(
+				self::$connection,
+				'SELECT COUNT(*) FROM users ' .
+				"WHERE name = 'Foreign Tx Marker'"
+			), 0, 0)
+		);
+		$row = $this->uncertainRow($draftId);
+		$this->assertSame('SEND_UNCERTAIN', $row['status']);
+		$this->assertNull($row['send_resolved_at']);
+
+		// The send lock was not leaked either.
+		$other = self::connect();
+		try {
+			$lock = pg_query_params(
+				$other,
+				'SELECT pg_try_advisory_lock(6954, $1)',
+				[$draftId]
+			);
+			$this->assertSame(
+				't',
+				pg_fetch_result($lock, 0, 0)
+			);
+			pg_query_params(
+				$other,
+				'SELECT pg_advisory_unlock(6954, $1)',
+				[$draftId]
+			);
+		} finally {
+			pg_close($other);
+		}
+	}
+
+	public function testUncertainEndpointFieldsAndResolvePermissions(): void
+	{
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertUncertainDraft(
+			$conversationId
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_messages SET ' .
+			"send_attempt_started_at = '2026-12-16 09:00:00' " .
+			'WHERE sales_message_id = $1',
+			[$draftId]
+		);
+
+		// Permission fixtures, same pattern as the
+		// E.4 endpoint test: admin holds root_access,
+		// viewer only read_only.
+		$this->assertNotFalse(pg_query(self::$connection, "INSERT INTO permissions (permission_id, permission_name) VALUES (1, 'root_access'), (2, 'system_admin'), (10, 'read_only') ON CONFLICT (permission_id) DO UPDATE SET permission_name = EXCLUDED.permission_name"), pg_last_error(self::$connection));
+		$this->assertNotFalse(pg_query(self::$connection, "INSERT INTO roles (role_id, role_name) VALUES (1, 'Creator'), (8, 'Viewer') ON CONFLICT (role_id) DO UPDATE SET role_name = EXCLUDED.role_name"), pg_last_error(self::$connection));
+		$this->assertNotFalse(pg_query(self::$connection, 'INSERT INTO role_permissions (role_id, permission_id) SELECT 1, 1 WHERE NOT EXISTS (SELECT 1 FROM role_permissions WHERE role_id = 1 AND permission_id = 1)'), pg_last_error(self::$connection));
+		$this->assertNotFalse(pg_query(self::$connection, 'INSERT INTO role_permissions (role_id, permission_id) SELECT 8, 10 WHERE NOT EXISTS (SELECT 1 FROM role_permissions WHERE role_id = 8 AND permission_id = 10)'), pg_last_error(self::$connection));
+		$adminId = $this->insertReturningId("INSERT INTO users (name, rank) VALUES ('E5 Admin', 1) RETURNING user_id");
+		$viewerId = $this->insertReturningId("INSERT INTO users (name, rank) VALUES ('E5 Viewer', 8) RETURNING user_id");
+
+		$config = self::validateTestDatabaseConfig([
+			'AI_SALES_PG_TESTS' => getenv('AI_SALES_PG_TESTS'),
+			'AI_SALES_PG_HOST' => getenv('AI_SALES_PG_HOST'),
+			'AI_SALES_PG_PORT' => getenv('AI_SALES_PG_PORT'),
+			'AI_SALES_PG_DB' => getenv('AI_SALES_PG_DB'),
+			'AI_SALES_PG_USER' => getenv('AI_SALES_PG_USER'),
+			'AI_SALES_PG_PASSWORD' => getenv('AI_SALES_PG_PASSWORD'),
+		]);
+		$dsn = 'host=' . self::escapeConnectionValue($config['host']) . ' port=' . self::escapeConnectionValue($config['port']) . ' dbname=' . self::escapeConnectionValue($config['dbname']) . ' user=' . self::escapeConnectionValue($config['user']) . ' password=' . self::escapeConnectionValue($config['password']) . ' connect_timeout=5';
+		$root = dirname(__DIR__, 3);
+		$workerCode = str_replace(
+			'__ROOT__',
+			var_export($root, true),
+			<<<'WORKER'
+<?php
+define('DISABLE_SESSION', true);
+define('SKIP_SESSION', true);
+$_ENV['DB_HOST_LOCAL'] = getenv('E5_DB_HOST');
+$_ENV['DB_PORT_LOCAL'] = getenv('E5_DB_PORT');
+$_ENV['DB_NAME_LOCAL'] = getenv('E5_DB_NAME');
+$_ENV['DB_USER_LOCAL'] = getenv('E5_DB_USER');
+$_ENV['DB_PASSWORD_LOCAL'] = getenv('E5_DB_PASSWORD');
+$_SERVER['REQUEST_METHOD'] = getenv('E5_METHOD');
+$_SERVER['REQUEST_URI'] = '/api/' . getenv('E5_ENDPOINT');
+$_SERVER['HTTP_HOST'] = '127.0.0.1';
+$userId = (int)getenv('E5_USER_ID');
+$_SESSION = $userId > 0 ? ['sc_UserId' => $userId] : [];
+$_GET = ['conversation_id' => getenv('E5_CONVERSATION'), 'lang' => 'en'];
+$_POST = [
+	'action' => 'resolve_uncertain',
+	'sales_message_id' => getenv('E5_MESSAGE'),
+	'was_sent' => getenv('E5_WAS_SENT'),
+	'evidence' => getenv('E5_EVIDENCE'),
+];
+$GLOBALS['sql'] = pg_connect(getenv('E5_DSN'), PGSQL_CONNECT_FORCE_NEW);
+if (!$GLOBALS['sql']) { fwrite(STDERR, "Worker could not connect.\n"); exit(2); }
+$db = pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT current_database()'), 0, 0);
+if ($db !== 'allstockcontrol_test') { fwrite(STDERR, "Wrong database.\n"); exit(2); }
+chdir(__ROOT__ . '/public/api');
+require __ROOT__ . '/public/api/' . getenv('E5_ENDPOINT');
+WORKER
+		);
+		$worker = tempnam(sys_get_temp_dir(), 'e5endpoint-');
+		$this->assertNotFalse($worker);
+		$this->assertNotFalse(file_put_contents($worker, $workerCode));
+
+		$envPath = $root . '/.env';
+		$createdEnv = false;
+		if (!is_file($envPath)) {
+			$lines = [
+				'DB_HOST_LOCAL=127.0.0.1',
+				'DB_PORT_LOCAL=5432',
+				'DB_NAME_LOCAL=allstockcontrol_test',
+				'DB_USER_LOCAL=test',
+				'DB_PASSWORD_LOCAL=test',
+				'DB_HOST_PROD=127.0.0.1',
+				'DB_PORT_PROD=5432',
+				'DB_NAME_PROD=allstockcontrol_test',
+				'DB_USER_PROD=test',
+				'DB_PASSWORD_PROD=test',
+			];
+			$this->assertNotFalse(file_put_contents($envPath, implode("\n", $lines) . "\n"));
+			$createdEnv = true;
+		}
+
+		$auditCount = function () use ($draftId): int {
+			return (int)pg_fetch_result(pg_query_params(self::$connection, "SELECT COUNT(*) FROM activity_history WHERE related_table = 'sales_messages' AND related_id = $1", [$draftId]), 0, 0);
+		};
+
+		$runEndpoint = function (string $endpoint, string $method, int $userId) use ($worker, $dsn, $config, $conversationId, $draftId): array {
+			$outFile = tempnam(sys_get_temp_dir(), 'e5epout-');
+			$errFile = tempnam(sys_get_temp_dir(), 'e5eperr-');
+			$this->assertNotFalse($outFile);
+			$this->assertNotFalse($errFile);
+			$env = array_merge(getenv() ?: [], [
+				'APP_ENV' => 'local',
+				'E5_DSN' => $dsn,
+				'E5_DB_HOST' => $config['host'],
+				'E5_DB_PORT' => $config['port'],
+				'E5_DB_NAME' => $config['dbname'],
+				'E5_DB_USER' => $config['user'],
+				'E5_DB_PASSWORD' => $config['password'],
+				'E5_ENDPOINT' => $endpoint,
+				'E5_METHOD' => $method,
+				'E5_USER_ID' => (string)$userId,
+				'E5_CONVERSATION' => (string)$conversationId,
+				'E5_MESSAGE' => (string)$draftId,
+				'E5_WAS_SENT' => '0',
+				'E5_EVIDENCE' => 'Checked provider Sent folder and logs: not sent.',
+			]);
+			$process = proc_open(
+				[PHP_BINARY, $worker],
+				[
+					0 => ['file', '/dev/null', 'r'],
+					1 => ['file', $outFile, 'w'],
+					2 => ['file', $errFile, 'w'],
+				],
+				$pipes,
+				null,
+				$env
+			);
+			$this->assertIsResource($process, 'Could not spawn endpoint worker.');
+			$exit = null;
+			$deadline = microtime(true) + 15;
+			while ($exit === null) {
+				$status = proc_get_status($process);
+				if (!$status['running']) {
+					$exit = $status['exitcode'];
+					break;
+				}
+				if (microtime(true) >= $deadline) {
+					proc_terminate($process, 9);
+					$this->fail('Endpoint worker did not finish within 15 seconds.');
+				}
+				usleep(50_000);
+			}
+			proc_close($process);
+			$out = trim((string)file_get_contents($outFile));
+			$err = trim((string)file_get_contents($errFile));
+			@unlink($outFile);
+			@unlink($errFile);
+			$this->assertSame(0, $exit, 'Endpoint worker failed. stderr: ' . $err . ' stdout: ' . $out);
+			$decoded = json_decode($out, true);
+			$this->assertIsArray($decoded, 'Endpoint did not return JSON. stdout: ' . $out . ' stderr: ' . $err);
+			return $decoded;
+		};
+
+		try {
+			$auditBefore = $auditCount();
+
+			// Unauthenticated: neither the uncertain
+			// fields nor the resolution are available.
+			$unauthGet = $runEndpoint('get_sales_messages.php', 'GET', 0);
+			$this->assertFalse($unauthGet['success'] ?? true);
+			$this->assertStringNotContainsString(
+				'uncertain@example.com',
+				(string)json_encode($unauthGet)
+			);
+			$unauthManage = $runEndpoint('manage_sales_draft.php', 'POST', 0);
+			$this->assertFalse($unauthManage['success'] ?? true);
+			$this->assertSame(
+				'SEND_UNCERTAIN',
+				$this->uncertainRow($draftId)['status'],
+				'Unauthenticated resolution must not modify the message.'
+			);
+			$this->assertSame($auditBefore, $auditCount(), 'Unauthenticated resolution must not generate audit records.');
+
+			// Authenticated without permission.
+			$viewerGet = $runEndpoint('get_sales_messages.php', 'GET', $viewerId);
+			$this->assertFalse($viewerGet['success'] ?? true);
+			$this->assertSame('Permission denied.', $viewerGet['message'] ?? null);
+			$this->assertStringNotContainsString(
+				'uncertain@example.com',
+				(string)json_encode($viewerGet)
+			);
+			$viewerManage = $runEndpoint('manage_sales_draft.php', 'POST', $viewerId);
+			$this->assertFalse($viewerManage['success'] ?? true);
+			$row = $this->uncertainRow($draftId);
+			$this->assertSame('SEND_UNCERTAIN', $row['status'], 'Non-admin resolution must not modify the message.');
+			$this->assertNull($row['send_resolution_evidence']);
+			$this->assertSame($auditBefore, $auditCount(), 'Non-admin resolution must not generate audit records.');
+
+			// Admin: get_sales_messages.php really
+			// returns Message-ID, attempt date and
+			// the sanitized error for SEND_UNCERTAIN.
+			$adminGet = $runEndpoint('get_sales_messages.php', 'GET', $adminId);
+			$this->assertTrue($adminGet['success'] ?? false, 'Admin get_sales_messages failed: ' . json_encode($adminGet));
+			$uncertain = null;
+			foreach ($adminGet['data'] ?? [] as $message) {
+				if ((int)($message['sales_message_id'] ?? 0) === $draftId) {
+					$uncertain = $message;
+				}
+			}
+			$this->assertIsArray($uncertain, 'SEND_UNCERTAIN message missing from endpoint response.');
+			$this->assertSame('SEND_UNCERTAIN', $uncertain['status'] ?? null);
+			$this->assertSame(
+				'<uncertain@example.com>',
+				$uncertain['provider_message_id'] ?? null
+			);
+			$this->assertSame(
+				'2026-12-16 09:00:00',
+				$uncertain['send_attempt_started_at'] ?? null
+			);
+			$this->assertSame(
+				'Email delivery outcome is uncertain; ' .
+				'manual resolution required.',
+				$uncertain['send_error'] ?? null
+			);
+
+			// Admin resolution through the real
+			// endpoint persists decision and audit.
+			$adminManage = $runEndpoint('manage_sales_draft.php', 'POST', $adminId);
+			$this->assertTrue($adminManage['success'] ?? false, 'Admin resolve_uncertain failed: ' . json_encode($adminManage));
+			$row = $this->uncertainRow($draftId);
+			$this->assertSame('APPROVED', $row['status']);
+			$this->assertSame(
+				(string)$adminId,
+				(string)$row['send_resolved_by_user_id']
+			);
+			$this->assertNotNull($row['send_resolved_at']);
+			$this->assertSame(
+				'Checked provider Sent folder and logs: not sent.',
+				$row['send_resolution_evidence']
+			);
+			$this->assertSame($auditBefore + 1, $auditCount(), 'Admin resolution must generate exactly one audit record.');
+			$this->assertSame(
+				$adminId,
+				(int)pg_fetch_result(pg_query_params(self::$connection, "SELECT user_id FROM activity_history WHERE related_table = 'sales_messages' AND related_id = $1 ORDER BY history_id DESC LIMIT 1", [$draftId]), 0, 0)
+			);
+		} finally {
+			@unlink($worker);
+			if ($createdEnv) {
+				@unlink($envPath);
+			}
+		}
+	}
+
+	public function testSimultaneousResolveUncertainOnlyOneSucceeds(): void
+	{
+		pg_query(
+			self::$connection,
+			"INSERT INTO users (name) VALUES ('Admin A'), ('Admin B')"
+		);
+		$conversationId = $this->insertConversation();
+		$draftId = $this->insertUncertainDraft(
+			$conversationId
+		);
+
+		$config = self::validateTestDatabaseConfig([
+			'AI_SALES_PG_TESTS' => getenv('AI_SALES_PG_TESTS'),
+			'AI_SALES_PG_HOST' => getenv('AI_SALES_PG_HOST'),
+			'AI_SALES_PG_PORT' => getenv('AI_SALES_PG_PORT'),
+			'AI_SALES_PG_DB' => getenv('AI_SALES_PG_DB'),
+			'AI_SALES_PG_USER' => getenv('AI_SALES_PG_USER'),
+			'AI_SALES_PG_PASSWORD' => getenv('AI_SALES_PG_PASSWORD'),
+		]);
+		$dsn = 'host=' . self::escapeConnectionValue($config['host']) . ' port=' . self::escapeConnectionValue($config['port']) . ' dbname=' . self::escapeConnectionValue($config['dbname']) . ' user=' . self::escapeConnectionValue($config['user']) . ' password=' . self::escapeConnectionValue($config['password']) . ' connect_timeout=5';
+		$root = dirname(__DIR__, 3);
+		$workerCode = str_replace(
+			'__ROOT__',
+			var_export($root, true),
+			<<<'WORKER'
+<?php
+require __ROOT__ . '/vendor/autoload.php';
+require __ROOT__ . '/public/logic/global_arrays.php';
+require __ROOT__ . '/public/inc/functions.php';
+$GLOBALS['sql'] = pg_connect(
+	getenv('E5C_DSN'),
+	PGSQL_CONNECT_FORCE_NEW
+);
+if (!$GLOBALS['sql']) {
+	fwrite(STDERR, "Worker could not connect.\n");
+	exit(2);
+}
+$db = pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT current_database()'), 0, 0);
+if ($db !== 'allstockcontrol_test') { fwrite(STDERR, "Wrong database.\n"); exit(2); }
+pg_query($GLOBALS['sql'], "SET statement_timeout = '30s'");
+pg_query($GLOBALS['sql'], "SET lock_timeout = '25s'");
+file_put_contents(getenv('E5C_PID_FILE'), (string)pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT pg_backend_pid()'), 0, 0));
+try {
+	$service = new App\AiSales\SalesMessageService(
+		new App\AiSales\SalesMessageRepository(),
+		new App\AiSales\SalesConversationRepository(),
+		new App\AiSales\SalesLeadRepository(),
+		null,
+		null,
+		null,
+		null,
+		static fn (int $id): bool => in_array($id, [1, 2], true)
+	);
+	echo $service->resolveUncertainSend(
+		(int)getenv('E5C_MESSAGE'),
+		getenv('E5C_WAS_SENT') === '1',
+		null,
+		(int)getenv('E5C_USER'),
+		(string)getenv('E5C_EVIDENCE')
+	) ? 'OK' : 'NO';
+} catch (Throwable $e) {
+	echo 'REJECTED: ' . $e->getMessage();
+}
+WORKER
+		);
+		$worker = tempnam(sys_get_temp_dir(), 'e5cworker-');
+		$this->assertNotFalse($worker);
+		$this->assertNotFalse(file_put_contents($worker, $workerCode));
+		$holder = self::connect();
+		$processes = [];
+		try {
+			// Barrier: hold the message row lock so
+			// the first real resolution is in flight,
+			// holding the 6954 send lock and waiting
+			// in pg_locks, when the second resolution
+			// is attempted from another process and
+			// connection.
+			$this->assertNotFalse(pg_query($holder, 'BEGIN'));
+			$this->assertNotFalse(pg_query_params(
+				$holder,
+				'SELECT sales_message_id FROM sales_messages WHERE sales_message_id = $1 FOR UPDATE',
+				[$draftId]
+			));
+
+			$spawn = function (int $index, string $wasSent, int $userId, string $evidence) use ($worker, $dsn, $draftId, &$processes): void {
+				$outFile = tempnam(sys_get_temp_dir(), 'e5cout-');
+				$errFile = tempnam(sys_get_temp_dir(), 'e5cerr-');
+				$this->assertNotFalse($outFile);
+				$this->assertNotFalse($errFile);
+				$env = array_merge(getenv() ?: [], [
+					'E5C_DSN' => $dsn,
+					'E5C_MESSAGE' => (string)$draftId,
+					'E5C_WAS_SENT' => $wasSent,
+					'E5C_USER' => (string)$userId,
+					'E5C_EVIDENCE' => $evidence,
+					'E5C_PID_FILE' => $worker . '-' . $index . '.pid',
+				]);
+				$process = proc_open(
+					[PHP_BINARY, $worker],
+					[
+						0 => ['file', '/dev/null', 'r'],
+						1 => ['file', $outFile, 'w'],
+						2 => ['file', $errFile, 'w'],
+					],
+					$pipes,
+					null,
+					$env
+				);
+				$this->assertIsResource($process, 'Could not spawn resolution worker ' . $index . '.');
+				$processes[$index] = [
+					'process' => $process,
+					'out' => $outFile,
+					'err' => $errFile,
+					'pid_file' => $worker . '-' . $index . '.pid',
+					'exit' => null,
+				];
+			};
+
+			$readPid = static function (int $index) use ($worker): int {
+				for ($i = 0; $i < 100; $i++) {
+					$file = $worker . '-' . $index . '.pid';
+					if (is_file($file) && filesize($file) > 0) {
+						return (int)file_get_contents($file);
+					}
+					usleep(50_000);
+				}
+				return 0;
+			};
+
+			$lockCount = function (string $sql, array $params): int {
+				$result = pg_query_params(
+					self::$connection,
+					$sql,
+					$params
+				);
+				$this->assertNotFalse(
+					$result,
+					pg_last_error(self::$connection)
+				);
+				return (int)pg_fetch_result($result, 0, 0);
+			};
+
+			$waitExit = function (int $index) use (&$processes): void {
+				$deadline = microtime(true) + 15;
+				while ($processes[$index]['exit'] === null) {
+					$status = proc_get_status($processes[$index]['process']);
+					if (!$status['running']) {
+						$processes[$index]['exit'] = $status['exitcode'];
+						break;
+					}
+					if (microtime(true) >= $deadline) {
+						$this->fail('Resolution worker ' . $index . ' did not finish within 15 seconds.');
+					}
+					usleep(50_000);
+				}
+			};
+
+			$spawn(0, '1', 1, 'Winner evidence A.');
+			$firstPid = $readPid(0);
+			$this->assertGreaterThan(0, $firstPid);
+
+			// First worker: inside the real method,
+			// holding advisory lock 6954 for this
+			// message and blocked on the row lock.
+			$deadline = microtime(true) + 10;
+			$contended = false;
+			while (microtime(true) < $deadline) {
+				$holdsSendLock = $lockCount(
+					'SELECT COUNT(*) FROM pg_locks ' .
+					'WHERE locktype = $1 ' .
+					'AND classid = 6954 AND objid = $2 AND objsubid = 2 ' .
+					'AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) ' .
+					'AND pid = $3 AND granted',
+					['advisory', $draftId, $firstPid]
+				) === 1;
+				$waiting = $lockCount(
+					'SELECT COUNT(*) FROM pg_locks WHERE pid = $1 AND NOT granted',
+					[$firstPid]
+				) >= 1;
+				if ($holdsSendLock && $waiting) {
+					$contended = true;
+					break;
+				}
+				if (!proc_get_status($processes[0]['process'])['running']) {
+					$this->fail(
+						'First resolution worker exited before contention. stderr: ' .
+						(string)file_get_contents($processes[0]['err']) .
+						' stdout: ' .
+						(string)file_get_contents($processes[0]['out'])
+					);
+				}
+				usleep(50_000);
+			}
+			$this->assertTrue(
+				$contended,
+				'First resolution must hold 6954 and wait in pg_locks.'
+			);
+
+			// Second, simultaneous resolution from an
+			// independent process/connection with the
+			// opposite decision: it must be rejected
+			// while the first is still in flight.
+			$spawn(1, '0', 2, 'Loser evidence B.');
+			$secondPid = $readPid(1);
+			$this->assertGreaterThan(0, $secondPid);
+			$this->assertNotSame(
+				$firstPid,
+				$secondPid,
+				'Resolution workers must use independent PostgreSQL connections.'
+			);
+			$waitExit(1);
+			$this->assertSame(
+				0,
+				$processes[1]['exit'],
+				'Second worker failed. stderr: ' . (string)file_get_contents($processes[1]['err'])
+			);
+			$this->assertStringStartsWith(
+				'REJECTED: Send is still in progress',
+				trim((string)file_get_contents($processes[1]['out']))
+			);
+			$this->assertTrue(
+				proc_get_status($processes[0]['process'])['running'],
+				'First resolution must still be in flight during the second attempt.'
+			);
+
+			// Release the barrier: exactly the first
+			// resolution succeeds, with its own audit.
+			$this->assertNotFalse(pg_query($holder, 'COMMIT'));
+			$waitExit(0);
+			$this->assertSame(
+				0,
+				$processes[0]['exit'],
+				'First worker failed. stderr: ' . (string)file_get_contents($processes[0]['err'])
+			);
+			$this->assertSame(
+				'OK',
+				trim((string)file_get_contents($processes[0]['out']))
+			);
+
+			$row = $this->uncertainRow($draftId);
+			$this->assertSame('SENT', $row['status']);
+			$this->assertSame(
+				'1',
+				(string)$row['send_resolved_by_user_id']
+			);
+			$this->assertNotNull($row['send_resolved_at']);
+			$this->assertSame(
+				'Winner evidence A.',
+				$row['send_resolution_evidence'],
+				'Exactly one resolution audit must persist.'
+			);
+		} finally {
+			if (pg_transaction_status($holder) !== PGSQL_TRANSACTION_IDLE) {
+				@pg_query($holder, 'ROLLBACK');
+			}
+			pg_close($holder);
+			foreach ($processes as $info) {
+				$status = proc_get_status($info['process']);
+				if ($status['running']) {
+					proc_terminate($info['process']);
+					$deadline = microtime(true) + 5;
+					while (microtime(true) < $deadline && proc_get_status($info['process'])['running']) {
+						usleep(50_000);
+					}
+					if (proc_get_status($info['process'])['running']) {
+						proc_terminate($info['process'], 9);
+					}
+				}
+				proc_close($info['process']);
+				@unlink($info['out']);
+				@unlink($info['err']);
+				@unlink($info['pid_file']);
+			}
+			@unlink($worker);
+		}
+	}
+
 }

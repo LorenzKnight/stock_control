@@ -33,6 +33,7 @@ class SalesMessageRepository
 				"sent_at",
 				"smtp_accepted_at",
 				"send_attempt_started_at",
+				"send_error",
 				"received_at",
 				"created_at",
 				"updated_at"
