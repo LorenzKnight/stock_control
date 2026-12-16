@@ -3683,13 +3683,31 @@ WORKER
 		$sourceId = $this->insertInbound($conversationId);
 		pg_query_params(self::$connection, "INSERT INTO sales_ai_draft_jobs (source_inbound_message_id, status, attempts) VALUES ($1, 'FAILED', 3)", [$sourceId]);
 		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
-		pg_query(self::$connection, 'ALTER TABLE activity_history RENAME TO activity_history_bak');
-		try { $this->assertFalse($jobs->retryFailedWithAudit($sourceId, 1)); }
-		finally { pg_query(self::$connection, 'ALTER TABLE activity_history_bak RENAME TO activity_history'); }
+		$auditBefore = (int)pg_fetch_result(pg_query_params(self::$connection, "SELECT COUNT(*) FROM activity_history WHERE related_table = 'sales_ai_draft_jobs' AND related_id = $1", [$sourceId]), 0, 0);
+		// The intentional audit-insert failure emits exactly
+		// one PHP warning naming activity_history. Capture
+		// only that expected warning; any other warning
+		// still reaches PHPUnit.
+		$warnings = [];
+		set_error_handler(static function (int $severity, string $message) use (&$warnings): bool {
+			if (str_contains($message, 'activity_history')) {
+				$warnings[] = $message;
+				return true;
+			}
+			return false;
+		});
+		try {
+			pg_query(self::$connection, 'ALTER TABLE activity_history RENAME TO activity_history_bak');
+			try { $this->assertFalse($jobs->retryFailedWithAudit($sourceId, 1)); }
+			finally { pg_query(self::$connection, 'ALTER TABLE activity_history_bak RENAME TO activity_history'); }
+		} finally {
+			restore_error_handler();
+		}
+		$this->assertCount(1, $warnings, 'Expected exactly one warning from the intentional activity_history failure.');
 		$this->assertSame('FAILED', pg_fetch_result(pg_query_params(self::$connection, 'SELECT status FROM sales_ai_draft_jobs WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0));
 		$this->assertTrue($jobs->retryFailedWithAudit($sourceId, 1));
 		$this->assertSame('PENDING', pg_fetch_result(pg_query_params(self::$connection, 'SELECT status FROM sales_ai_draft_jobs WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0));
-		$this->assertSame('1', pg_fetch_result(pg_query_params(self::$connection, "SELECT COUNT(*) FROM activity_history WHERE related_table = 'sales_ai_draft_jobs' AND related_id = $1", [$sourceId]), 0, 0));
+		$this->assertSame($auditBefore + 1, (int)pg_fetch_result(pg_query_params(self::$connection, "SELECT COUNT(*) FROM activity_history WHERE related_table = 'sales_ai_draft_jobs' AND related_id = $1", [$sourceId]), 0, 0));
 	}
 
 	public function testSimultaneousRetryOnlyOneSucceeds(): void
@@ -3697,6 +3715,7 @@ WORKER
 		$conversationId = $this->insertConversation();
 		$sourceId = $this->insertInbound($conversationId);
 		pg_query_params(self::$connection, "INSERT INTO sales_ai_draft_jobs (source_inbound_message_id, status, attempts) VALUES ($1, 'FAILED', 3)", [$sourceId]);
+		$auditBefore = (int)pg_fetch_result(pg_query_params(self::$connection, "SELECT COUNT(*) FROM activity_history WHERE related_table = 'sales_ai_draft_jobs' AND related_id = $1", [$sourceId]), 0, 0);
 		$config = self::validateTestDatabaseConfig([
 			'AI_SALES_PG_TESTS' => getenv('AI_SALES_PG_TESTS'),
 			'AI_SALES_PG_HOST' => getenv('AI_SALES_PG_HOST'),
@@ -3707,26 +3726,393 @@ WORKER
 		]);
 		$dsn = 'host=' . self::escapeConnectionValue($config['host']) . ' port=' . self::escapeConnectionValue($config['port']) . ' dbname=' . self::escapeConnectionValue($config['dbname']) . ' user=' . self::escapeConnectionValue($config['user']) . ' password=' . self::escapeConnectionValue($config['password']) . ' connect_timeout=5';
 		$root = dirname(__DIR__, 3);
+		$workerCode = str_replace(
+			'__ROOT__',
+			var_export($root, true),
+			<<<'WORKER'
+<?php
+require __ROOT__ . '/vendor/autoload.php';
+require __ROOT__ . '/public/logic/global_arrays.php';
+require __ROOT__ . '/public/inc/functions.php';
+$GLOBALS['sql'] = pg_connect(
+	getenv('E4_DSN'),
+	PGSQL_CONNECT_FORCE_NEW
+);
+if (!$GLOBALS['sql']) {
+	fwrite(STDERR, "Worker could not connect.\n");
+	exit(2);
+}
+$db = pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT current_database()'), 0, 0);
+if ($db !== 'allstockcontrol_test') { fwrite(STDERR, "Wrong database.\n"); exit(2); }
+pg_query($GLOBALS['sql'], "SET statement_timeout = '30s'");
+pg_query($GLOBALS['sql'], "SET lock_timeout = '25s'");
+file_put_contents(getenv('E4_PID_FILE'), (string)pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT pg_backend_pid()'), 0, 0));
+try {
+	$jobs = new App\AiSales\SalesAiDraftJobRepository();
+	echo $jobs->retryFailedWithAudit((int)getenv('E4_SOURCE'), 1) ? 'OK' : 'NO';
+} catch (Throwable $e) {
+	fwrite(STDERR, get_class($e) . ': ' . $e->getMessage() . "\n");
+	exit(3);
+}
+WORKER
+		);
 		$worker = tempnam(sys_get_temp_dir(), 'e4worker-');
-		file_put_contents($worker, '<?php require ' . var_export($root . '/vendor/autoload.php', true) . '; require ' . var_export($root . '/public/logic/global_arrays.php', true) . '; require ' . var_export($root . '/public/inc/functions.php', true) . '; $GLOBALS["sql"]=pg_connect(getenv("E4_DSN"), PGSQL_CONNECT_FORCE_NEW); $j=new App\AiSales\SalesAiDraftJobRepository(); echo $j->retryFailedWithAudit((int)getenv("E4_SOURCE"), 1) ? "OK" : "NO";');
-		$procs = [];
+		$this->assertNotFalse($worker);
+		$this->assertNotFalse(file_put_contents($worker, $workerCode));
+		$holder = self::connect();
+		$processes = [];
 		try {
-			for ($i = 0; $i < 2; $i++) {
-				$out = tempnam(sys_get_temp_dir(), 'e4out-');
-				$env = array_merge(getenv() ?: [], ['E4_DSN' => $dsn, 'E4_SOURCE' => (string)$sourceId]);
-				$proc = proc_open([PHP_BINARY, $worker], [1 => ['file', $out, 'w'], 2 => ['file', $out . '.err', 'w']], $pipes, null, $env);
-				$this->assertIsResource($proc);
-				$procs[] = [$proc, $out];
+			// Barrier: hold the job row lock so both real
+			// retryFailedWithAudit() calls are in flight and
+			// waiting in pg_locks before either can proceed.
+			// Releasing the barrier lets exactly one win.
+			$this->assertNotFalse(pg_query($holder, 'BEGIN'));
+			$this->assertNotFalse(pg_query_params(
+				$holder,
+				'SELECT source_inbound_message_id FROM sales_ai_draft_jobs WHERE source_inbound_message_id = $1 FOR UPDATE',
+				[$sourceId]
+			));
+
+			$spawn = function (int $index) use ($worker, $dsn, $sourceId, &$processes): void {
+				$outFile = tempnam(sys_get_temp_dir(), 'e4out-');
+				$errFile = tempnam(sys_get_temp_dir(), 'e4err-');
+				$this->assertNotFalse($outFile);
+				$this->assertNotFalse($errFile);
+				$env = array_merge(getenv() ?: [], [
+					'E4_DSN' => $dsn,
+					'E4_SOURCE' => (string)$sourceId,
+					'E4_PID_FILE' => $worker . '-' . $index . '.pid',
+				]);
+				$process = proc_open(
+					[PHP_BINARY, $worker],
+					[
+						0 => ['file', '/dev/null', 'r'],
+						1 => ['file', $outFile, 'w'],
+						2 => ['file', $errFile, 'w'],
+					],
+					$pipes,
+					null,
+					$env
+				);
+				$this->assertIsResource($process, 'Could not spawn retry worker ' . $index . '.');
+				$processes[$index] = [
+					'process' => $process,
+					'out' => $outFile,
+					'err' => $errFile,
+					'pid_file' => $worker . '-' . $index . '.pid',
+					'exit' => null,
+				];
+			};
+
+			$waitFor = function (callable $condition, string $description) use (&$processes): void {
+				$deadline = microtime(true) + 10;
+				while (microtime(true) < $deadline) {
+					if ($condition()) {
+						return;
+					}
+					foreach ($processes as $index => $info) {
+						$status = proc_get_status($info['process']);
+						if (!$status['running'] && $info['exit'] === null) {
+							$processes[$index]['exit'] = $status['exitcode'];
+							$this->fail(
+								'Retry worker ' . $index . ' exited (' . $status['exitcode'] . ') before ' . $description . '. stderr: ' . (string)file_get_contents($info['err'])
+							);
+						}
+					}
+					usleep(50_000);
+				}
+				$this->fail('Timed out waiting for ' . $description);
+			};
+
+			$readPid = static function (int $index) use ($worker): int {
+				for ($i = 0; $i < 100; $i++) {
+					$file = $worker . '-' . $index . '.pid';
+					if (is_file($file) && filesize($file) > 0) {
+						return (int)file_get_contents($file);
+					}
+					usleep(50_000);
+				}
+				return 0;
+			};
+
+			$waitingLocks = function (int $pid): int {
+				$result = pg_query_params(
+					self::$connection,
+					'SELECT COUNT(*) FROM pg_locks WHERE pid = $1 AND NOT granted',
+					[$pid]
+				);
+				$this->assertNotFalse($result, pg_last_error(self::$connection));
+				return (int)pg_fetch_result($result, 0, 0);
+			};
+
+			$spawn(0);
+			$firstPid = $readPid(0);
+			$this->assertGreaterThan(0, $firstPid);
+			$waitFor(
+				fn(): bool => $waitingLocks($firstPid) >= 1,
+				'first retry worker to wait on the job row lock in pg_locks'
+			);
+
+			$spawn(1);
+			$secondPid = $readPid(1);
+			$this->assertGreaterThan(0, $secondPid);
+			$this->assertNotSame($firstPid, $secondPid, 'Retry workers must use independent PostgreSQL connections.');
+			$waitFor(
+				fn(): bool => $waitingLocks($secondPid) >= 1,
+				'second retry worker to wait on the job row lock in pg_locks'
+			);
+
+			// Both retries are now genuinely simultaneous:
+			// two processes, two connections, both blocked
+			// inside the real method. Release the barrier.
+			$this->assertTrue(proc_get_status($processes[0]['process'])['running']);
+			$this->assertTrue(proc_get_status($processes[1]['process'])['running']);
+			$this->assertNotFalse(pg_query($holder, 'COMMIT'));
+
+			$deadline = microtime(true) + 15;
+			foreach (array_keys($processes) as $index) {
+				while ($processes[$index]['exit'] === null) {
+					$status = proc_get_status($processes[$index]['process']);
+					if (!$status['running']) {
+						$processes[$index]['exit'] = $status['exitcode'];
+						break;
+					}
+					if (microtime(true) >= $deadline) {
+						$this->fail('Retry worker ' . $index . ' did not finish within 15 seconds.');
+					}
+					usleep(50_000);
+				}
 			}
+
 			$results = [];
-			foreach ($procs as [$proc, $out]) {
-				$this->assertSame(0, proc_close($proc));
-				$results[] = trim((string)file_get_contents($out));
-				@unlink($out); @unlink($out . '.err');
+			foreach ($processes as $index => $info) {
+				$this->assertSame(
+					0,
+					$info['exit'],
+					'Retry worker ' . $index . ' failed. stderr: ' . (string)file_get_contents($info['err'])
+				);
+				$results[] = trim((string)file_get_contents($info['out']));
 			}
 			sort($results);
-			$this->assertSame(['NO', 'OK'], $results);
-			$this->assertSame('1', pg_fetch_result(pg_query_params(self::$connection, "SELECT COUNT(*) FROM activity_history WHERE related_table = 'sales_ai_draft_jobs' AND related_id = $1", [$sourceId]), 0, 0));
-		} finally { @unlink($worker); }
+			$this->assertSame(['NO', 'OK'], $results, 'Exactly one simultaneous retry must succeed.');
+			$this->assertSame('PENDING', pg_fetch_result(pg_query_params(self::$connection, 'SELECT status FROM sales_ai_draft_jobs WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0));
+			$this->assertSame(
+				$auditBefore + 1,
+				(int)pg_fetch_result(pg_query_params(self::$connection, "SELECT COUNT(*) FROM activity_history WHERE related_table = 'sales_ai_draft_jobs' AND related_id = $1", [$sourceId]), 0, 0),
+				'Exactly one audit record must be generated.'
+			);
+		} finally {
+			if (pg_transaction_status($holder) !== PGSQL_TRANSACTION_IDLE) {
+				@pg_query($holder, 'ROLLBACK');
+			}
+			pg_close($holder);
+			foreach ($processes as $info) {
+				$status = proc_get_status($info['process']);
+				if ($status['running']) {
+					proc_terminate($info['process']);
+					$deadline = microtime(true) + 5;
+					while (microtime(true) < $deadline && proc_get_status($info['process'])['running']) {
+						usleep(50_000);
+					}
+					if (proc_get_status($info['process'])['running']) {
+						proc_terminate($info['process'], 9);
+					}
+				}
+				proc_close($info['process']);
+				@unlink($info['out']);
+				@unlink($info['err']);
+				@unlink($info['pid_file']);
+			}
+			@unlink($worker);
+		}
+	}
+
+	public function testFailedJobEndpointPermissions(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		pg_query_params(self::$connection, "INSERT INTO sales_ai_draft_jobs (source_inbound_message_id, status, attempts, last_error) VALUES ($1, 'FAILED', 3, 'AI unavailable')", [$sourceId]);
+
+		// Permission fixtures: admin role holds root_access,
+		// viewer role only read_only (higher permission id,
+		// so check_user_permission rejects root/system_admin).
+		$this->assertNotFalse(pg_query(self::$connection, "INSERT INTO permissions (permission_id, permission_name) VALUES (1, 'root_access'), (2, 'system_admin'), (10, 'read_only') ON CONFLICT (permission_id) DO UPDATE SET permission_name = EXCLUDED.permission_name"), pg_last_error(self::$connection));
+		$this->assertNotFalse(pg_query(self::$connection, "INSERT INTO roles (role_id, role_name) VALUES (1, 'Creator'), (8, 'Viewer') ON CONFLICT (role_id) DO UPDATE SET role_name = EXCLUDED.role_name"), pg_last_error(self::$connection));
+		$this->assertNotFalse(pg_query(self::$connection, 'INSERT INTO role_permissions (role_id, permission_id) SELECT 1, 1 WHERE NOT EXISTS (SELECT 1 FROM role_permissions WHERE role_id = 1 AND permission_id = 1)'), pg_last_error(self::$connection));
+		$this->assertNotFalse(pg_query(self::$connection, 'INSERT INTO role_permissions (role_id, permission_id) SELECT 8, 10 WHERE NOT EXISTS (SELECT 1 FROM role_permissions WHERE role_id = 8 AND permission_id = 10)'), pg_last_error(self::$connection));
+		$adminId = $this->insertReturningId("INSERT INTO users (name, rank) VALUES ('E4 Admin', 1) RETURNING user_id");
+		$viewerId = $this->insertReturningId("INSERT INTO users (name, rank) VALUES ('E4 Viewer', 8) RETURNING user_id");
+
+		$config = self::validateTestDatabaseConfig([
+			'AI_SALES_PG_TESTS' => getenv('AI_SALES_PG_TESTS'),
+			'AI_SALES_PG_HOST' => getenv('AI_SALES_PG_HOST'),
+			'AI_SALES_PG_PORT' => getenv('AI_SALES_PG_PORT'),
+			'AI_SALES_PG_DB' => getenv('AI_SALES_PG_DB'),
+			'AI_SALES_PG_USER' => getenv('AI_SALES_PG_USER'),
+			'AI_SALES_PG_PASSWORD' => getenv('AI_SALES_PG_PASSWORD'),
+		]);
+		$dsn = 'host=' . self::escapeConnectionValue($config['host']) . ' port=' . self::escapeConnectionValue($config['port']) . ' dbname=' . self::escapeConnectionValue($config['dbname']) . ' user=' . self::escapeConnectionValue($config['user']) . ' password=' . self::escapeConnectionValue($config['password']) . ' connect_timeout=5';
+		$root = dirname(__DIR__, 3);
+		$workerCode = str_replace(
+			'__ROOT__',
+			var_export($root, true),
+			<<<'WORKER'
+<?php
+define('DISABLE_SESSION', true);
+define('SKIP_SESSION', true);
+$_ENV['DB_HOST_LOCAL'] = getenv('E4_DB_HOST');
+$_ENV['DB_PORT_LOCAL'] = getenv('E4_DB_PORT');
+$_ENV['DB_NAME_LOCAL'] = getenv('E4_DB_NAME');
+$_ENV['DB_USER_LOCAL'] = getenv('E4_DB_USER');
+$_ENV['DB_PASSWORD_LOCAL'] = getenv('E4_DB_PASSWORD');
+$_SERVER['REQUEST_METHOD'] = getenv('E4_METHOD');
+$_SERVER['REQUEST_URI'] = '/api/' . getenv('E4_ENDPOINT');
+$_SERVER['HTTP_HOST'] = '127.0.0.1';
+$userId = (int)getenv('E4_USER_ID');
+$_SESSION = $userId > 0 ? ['sc_UserId' => $userId] : [];
+$_GET = ['conversation_id' => getenv('E4_CONVERSATION'), 'lang' => 'en'];
+$_POST = ['action' => 'retry_job', 'source_inbound_message_id' => getenv('E4_SOURCE')];
+$GLOBALS['sql'] = pg_connect(getenv('E4_DSN'), PGSQL_CONNECT_FORCE_NEW);
+if (!$GLOBALS['sql']) { fwrite(STDERR, "Worker could not connect.\n"); exit(2); }
+$db = pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT current_database()'), 0, 0);
+if ($db !== 'allstockcontrol_test') { fwrite(STDERR, "Wrong database.\n"); exit(2); }
+chdir(__ROOT__ . '/public/api');
+require __ROOT__ . '/public/api/' . getenv('E4_ENDPOINT');
+WORKER
+		);
+		$worker = tempnam(sys_get_temp_dir(), 'e4endpoint-');
+		$this->assertNotFalse($worker);
+		$this->assertNotFalse(file_put_contents($worker, $workerCode));
+
+		// public/inc/env.php throws without a .env (CI).
+		// Create a dummy one only when missing, like
+		// HttpTestCase; the worker presets $_ENV DB_*_LOCAL
+		// to the test database, so env.php cannot redirect
+		// the endpoint to another database.
+		$envPath = $root . '/.env';
+		$createdEnv = false;
+		if (!is_file($envPath)) {
+			$lines = [
+				'DB_HOST_LOCAL=127.0.0.1',
+				'DB_PORT_LOCAL=5432',
+				'DB_NAME_LOCAL=allstockcontrol_test',
+				'DB_USER_LOCAL=test',
+				'DB_PASSWORD_LOCAL=test',
+				'DB_HOST_PROD=127.0.0.1',
+				'DB_PORT_PROD=5432',
+				'DB_NAME_PROD=allstockcontrol_test',
+				'DB_USER_PROD=test',
+				'DB_PASSWORD_PROD=test',
+			];
+			$this->assertNotFalse(file_put_contents($envPath, implode("\n", $lines) . "\n"));
+			$createdEnv = true;
+		}
+
+		$auditCount = function () use ($sourceId): int {
+			return (int)pg_fetch_result(pg_query_params(self::$connection, "SELECT COUNT(*) FROM activity_history WHERE related_table = 'sales_ai_draft_jobs' AND related_id = $1", [$sourceId]), 0, 0);
+		};
+		$jobStatus = function () use ($sourceId): string {
+			return (string)pg_fetch_result(pg_query_params(self::$connection, 'SELECT status FROM sales_ai_draft_jobs WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0);
+		};
+
+		$runEndpoint = function (string $endpoint, string $method, int $userId) use ($worker, $dsn, $config, $conversationId, $sourceId): array {
+			$outFile = tempnam(sys_get_temp_dir(), 'e4epout-');
+			$errFile = tempnam(sys_get_temp_dir(), 'e4eperr-');
+			$this->assertNotFalse($outFile);
+			$this->assertNotFalse($errFile);
+			$env = array_merge(getenv() ?: [], [
+				'APP_ENV' => 'local',
+				'E4_DSN' => $dsn,
+				'E4_DB_HOST' => $config['host'],
+				'E4_DB_PORT' => $config['port'],
+				'E4_DB_NAME' => $config['dbname'],
+				'E4_DB_USER' => $config['user'],
+				'E4_DB_PASSWORD' => $config['password'],
+				'E4_ENDPOINT' => $endpoint,
+				'E4_METHOD' => $method,
+				'E4_USER_ID' => (string)$userId,
+				'E4_CONVERSATION' => (string)$conversationId,
+				'E4_SOURCE' => (string)$sourceId,
+			]);
+			$process = proc_open(
+				[PHP_BINARY, $worker],
+				[
+					0 => ['file', '/dev/null', 'r'],
+					1 => ['file', $outFile, 'w'],
+					2 => ['file', $errFile, 'w'],
+				],
+				$pipes,
+				null,
+				$env
+			);
+			$this->assertIsResource($process, 'Could not spawn endpoint worker.');
+			$exit = null;
+			$deadline = microtime(true) + 15;
+			while ($exit === null) {
+				$status = proc_get_status($process);
+				if (!$status['running']) {
+					$exit = $status['exitcode'];
+					break;
+				}
+				if (microtime(true) >= $deadline) {
+					proc_terminate($process, 9);
+					$this->fail('Endpoint worker did not finish within 15 seconds.');
+				}
+				usleep(50_000);
+			}
+			proc_close($process);
+			$out = trim((string)file_get_contents($outFile));
+			$err = trim((string)file_get_contents($errFile));
+			@unlink($outFile);
+			@unlink($errFile);
+			$this->assertSame(0, $exit, 'Endpoint worker failed. stderr: ' . $err . ' stdout: ' . $out);
+			$decoded = json_decode($out, true);
+			$this->assertIsArray($decoded, 'Endpoint did not return JSON. stdout: ' . $out . ' stderr: ' . $err);
+			return $decoded;
+		};
+
+		try {
+			$auditBefore = $auditCount();
+
+			$unauthGet = $runEndpoint('get_sales_messages.php', 'GET', 0);
+			$this->assertFalse($unauthGet['success'] ?? true);
+			$this->assertSame('NO_TOKEN', $unauthGet['reason'] ?? null);
+			$this->assertArrayNotHasKey('failed_jobs', $unauthGet);
+
+			$unauthManage = $runEndpoint('manage_sales_draft.php', 'POST', 0);
+			$this->assertFalse($unauthManage['success'] ?? true);
+			$this->assertSame('FAILED', $jobStatus(), 'Unauthenticated retry must not modify the job.');
+			$this->assertSame($auditBefore, $auditCount(), 'Unauthenticated retry must not generate audit records.');
+
+			$viewerGet = $runEndpoint('get_sales_messages.php', 'GET', $viewerId);
+			$this->assertFalse($viewerGet['success'] ?? true);
+			$this->assertSame('Permission denied.', $viewerGet['message'] ?? null);
+			$this->assertArrayNotHasKey('failed_jobs', $viewerGet);
+
+			$viewerManage = $runEndpoint('manage_sales_draft.php', 'POST', $viewerId);
+			$this->assertFalse($viewerManage['success'] ?? true);
+			$this->assertSame('FAILED', $jobStatus(), 'Non-admin retry must not modify the job.');
+			$this->assertSame($auditBefore, $auditCount(), 'Non-admin retry must not generate audit records.');
+
+			$adminGet = $runEndpoint('get_sales_messages.php', 'GET', $adminId);
+			$this->assertTrue($adminGet['success'] ?? false, 'Admin get_sales_messages failed: ' . json_encode($adminGet));
+			$this->assertCount(1, $adminGet['failed_jobs'] ?? []);
+			$this->assertSame($sourceId, (int)$adminGet['failed_jobs'][0]['source_inbound_message_id']);
+			$this->assertSame('Retry', $adminGet['translations']['retry'] ?? null);
+
+			$adminManage = $runEndpoint('manage_sales_draft.php', 'POST', $adminId);
+			$this->assertTrue($adminManage['success'] ?? false, 'Admin retry_job failed: ' . json_encode($adminManage));
+			$this->assertSame('PENDING', $jobStatus());
+			$this->assertSame($auditBefore + 1, $auditCount(), 'Admin retry must generate exactly one audit record.');
+			$this->assertSame(
+				$adminId,
+				(int)pg_fetch_result(pg_query_params(self::$connection, "SELECT user_id FROM activity_history WHERE related_table = 'sales_ai_draft_jobs' AND related_id = $1 ORDER BY history_id DESC LIMIT 1", [$sourceId]), 0, 0)
+			);
+		} finally {
+			@unlink($worker);
+			if ($createdEnv) {
+				@unlink($envPath);
+			}
+		}
 	}
 }

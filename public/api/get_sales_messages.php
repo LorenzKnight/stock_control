@@ -6,6 +6,7 @@ use App\AiSales\SalesMessageService;
 use App\AiSales\SalesAiDraftJobRepository;
 
 require_once('../logic/stock_be.php');
+require_once('../logic/mini_language_switcher.php');
 
 header("Content-Type: application/json");
 
