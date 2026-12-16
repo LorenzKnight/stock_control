@@ -3194,7 +3194,22 @@ window.loadAiSales = async function () {
 			`;
 
 
-			window.__aiSalesTranslations = data.translations || {}; if (Array.isArray(data.failed_jobs) && data.failed_jobs.length) {
+			window.__aiSalesTranslations = data.translations || {};
+			const uncertain = data.data.filter(m => m.status === 'SEND_UNCERTAIN');
+			if (uncertain.length) {
+				const tr = data.translations || {};
+				messagesContainer.innerHTML += uncertain.map(m => `
+					<div class="ai-sales-uncertain">
+						<strong>${escapeHtml(tr.uncertain || 'SEND_UNCERTAIN')}</strong>
+						<span>${escapeHtml(m.provider_message_id || '')}</span>
+						<span>${escapeHtml(m.send_attempt_started_at || m.updated_at || '')}</span>
+						<span>${escapeHtml(m.send_error || '')}</span>
+						<button type="button" class="resolve-uncertain-btn" data-message-id="${escapeHtml(m.sales_message_id)}" data-was-sent="1">${escapeHtml(tr.confirm_sent || '')}</button>
+						<button type="button" class="resolve-uncertain-btn" data-message-id="${escapeHtml(m.sales_message_id)}" data-was-sent="0">${escapeHtml(tr.confirm_not_sent || '')}</button>
+						<button type="button" class="cancel-uncertain-btn">${escapeHtml(tr.cancel || '')}</button>
+					</div>`).join('');
+			}
+			if (Array.isArray(data.failed_jobs) && data.failed_jobs.length) {
 				messagesContainer.innerHTML += data.failed_jobs.map(job => `
 					<div class="ai-sales-failed-job">
 						<strong>${escapeHtml((data.translations||{}).failed||'')}</strong>
@@ -4430,24 +4445,24 @@ document.addEventListener('click', async (e) => {
 		}
 		return;
 	}
-	const resolveBtn = e.target.closest(
-		'.resolve-uncertain-btn');
+	const cancelUncertain = e.target.closest('.cancel-uncertain-btn');
+	if (cancelUncertain) return;
+	const resolveBtn = e.target.closest('.resolve-uncertain-btn');
 	if (resolveBtn) {
-		const evidence = prompt(
-			'Evidence (required): checked provider ' +
-			'mailbox, Message-ID ' +
-			(resolveBtn.dataset.providerMessageId || '')
-		);
-		if (!evidence) return;
-		const wasSent = confirm(
-			'Was the email actually sent? OK = sent, ' +
-			'Cancel = not sent');
-		await aiSalesManageDraft({
-			action: 'resolve_uncertain',
-			sales_message_id: resolveBtn.dataset.messageId,
-			was_sent: wasSent ? '1' : '0',
-			evidence
-		});
-		location.reload();
+		const tr = window.__aiSalesTranslations || {};
+		const evidence = prompt(tr.evidence || 'Evidence (required)');
+		if (!evidence || !evidence.trim()) return;
+		resolveBtn.disabled = true;
+		try {
+			const result = await aiSalesManageDraft({
+				action: 'resolve_uncertain',
+				sales_message_id: resolveBtn.dataset.messageId,
+				was_sent: resolveBtn.dataset.wasSent,
+				evidence
+			});
+			if (result && result.success) {
+				document.dispatchEvent(new CustomEvent('ai-sales-refresh-conversation'));
+			}
+		} finally { resolveBtn.disabled = false; }
 	}
 });

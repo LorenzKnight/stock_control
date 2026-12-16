@@ -61,7 +61,12 @@ try {
 			"retry" => tr("ai_sales_retry", "Retry"),
 			"retry_confirm" => tr("ai_sales_retry_confirm", "Retry?"),
 			"connection_error" => tr("ai_sales_connection_error", "Connection error."),
-			"invalid_response" => tr("ai_sales_invalid_response", "Invalid server response.")
+			"invalid_response" => tr("ai_sales_invalid_response", "Invalid server response."),
+			"uncertain" => tr("ai_sales_uncertain", "Uncertain send"),
+			"confirm_sent" => tr("ai_sales_confirm_sent", "Confirm sent"),
+			"confirm_not_sent" => tr("ai_sales_confirm_not_sent", "Confirm not sent"),
+			"cancel" => tr("ai_sales_cancel", "Cancel"),
+			"evidence" => tr("ai_sales_evidence", "Evidence (required)")
 		]
 	];
 
