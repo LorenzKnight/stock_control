@@ -4446,13 +4446,14 @@ document.addEventListener('click', async (e) => {
 		return;
 	}
 	const cancelUncertain = e.target.closest('.cancel-uncertain-btn');
-	if (cancelUncertain) return;
+	if (cancelUncertain) { cancelUncertain.closest('.ai-sales-uncertain')?.remove(); return; }
 	const resolveBtn = e.target.closest('.resolve-uncertain-btn');
 	if (resolveBtn) {
 		const tr = window.__aiSalesTranslations || {};
 		const evidence = prompt(tr.evidence || 'Evidence (required)');
 		if (!evidence || !evidence.trim()) return;
-		resolveBtn.disabled = true;
+		const panel = resolveBtn.closest('.ai-sales-uncertain');
+		panel?.querySelectorAll('button').forEach(b => b.disabled = true);
 		try {
 			const result = await aiSalesManageDraft({
 				action: 'resolve_uncertain',
@@ -4463,6 +4464,6 @@ document.addEventListener('click', async (e) => {
 			if (result && result.success) {
 				document.dispatchEvent(new CustomEvent('ai-sales-refresh-conversation'));
 			}
-		} finally { resolveBtn.disabled = false; }
+		} finally { panel?.querySelectorAll('button').forEach(b => b.disabled = false); }
 	}
 });
