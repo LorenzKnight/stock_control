@@ -510,6 +510,13 @@ class SalesAiDraftJobRepository
                 )
                 : null;
 
+        if (array_key_exists('draft_discarded', $row)) {
+            $discarded = in_array($row['draft_discarded'], [true, 't', 'true', 1, '1'], true);
+            $row['draft_discarded'] = $discarded;
+            $row['retry_eligible'] = !$discarded;
+            $row['retry_blocked_reason'] = $discarded ? 'draft_discarded' : null;
+        }
+
         return $row;
     }
 
