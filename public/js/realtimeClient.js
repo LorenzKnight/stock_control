@@ -182,11 +182,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 
 			let data = await response.json();
 			let wsToken = '';
-			try {
-				const tr = await fetch('api/get_ws_token.php', { headers: { Accept: 'application/json' } });
-				const td = await tr.json();
-				if (td.success) wsToken = td.ws_token || '';
-			} catch (e) { /* resync still works */ }
+			let wsRenewTimer = null;
 			if (data.success && data.data) {
 				let user = data.data;
 				currentUserId = parseInt(user.user_id, 10) || 0;
@@ -237,18 +233,21 @@ document.addEventListener("DOMContentLoaded", async function () {
 
 				const socket = window.socket;
 
-				socket.addEventListener('open', async () => { try{const tr=await fetch('api/get_ws_token.php',{headers:{Accept:'application/json'}});const td=await tr.json(); if(td.success) wsToken=td.ws_token||'';}catch(e){}
+				socket.addEventListener('open', async () => {
+					const identify = async () => {
+						try {
+							const tr = await fetch('api/get_ws_token.php', { headers: { Accept: 'application/json' } });
+							const td = await tr.json();
+							wsToken = td.success ? (td.ws_token || '') : '';
+						} catch (e) { wsToken = ''; }
+						if (window.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
+						if (currentUserId > 0) socket.send(JSON.stringify({ type: 'identify', user_id: currentUserId, ws_token: wsToken }));
+					};
+					await identify();
+					clearInterval(wsRenewTimer);
+					wsRenewTimer = setInterval(identify, 240000);
 					console.log('📡 WS connected ✅');
 
-					if (currentUserId && Number(currentUserId) > 0) {
-						const payload = {
-							type: 'identify',
-							user_id: currentUserId,
-							ws_token: wsToken
-						};
-
-						socket.send(JSON.stringify(payload));
-					}
 
 					if (hasConnected) {
 						refreshAiSalesUnread();
@@ -260,7 +259,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 					reconnectDelay = 1000;
 				});
 
-				socket.addEventListener('close', () => {
+				socket.addEventListener('close', () => { clearInterval(wsRenewTimer); wsToken = '';
 					console.warn('📡 WS disconnected ⚠️');
 					clearTimeout(reconnectTimer);
 					reconnectTimer = setTimeout(

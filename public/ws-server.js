@@ -110,14 +110,16 @@ function validateNotifyPayload(body) {
 	if (typeof body.message === 'string' && body.message) {
 		// Legacy notification/message events: forward
 		// only whitelisted fields, never arbitrary data.
-		const out = { message: body.message.slice(0, 500) };
+		const out = { message: body.message };
 		for (const k of ['type','to_user_id','chat_id','from_user_id','created_at','notification_type','title','recipient_id','recipients']) {
 			if (body[k] !== undefined) out[k] = body[k];
 		}
-		if (typeof body.link==='string' && /^\/(?!\/)/.test(body.link)) out.link=body.link.slice(0,500);
+		if (typeof body.link==='string' && /^\/(?!\/)/.test(body.link)) out.link=body.link;
+		if (body.notification_link !== undefined) out.notification_link = body.notification_link;
 		if (body.to_user_id==='all') out.to_user_id='all';
 		return out;
 	}
+	if (body.type === 'force_logout') return { type: 'force_logout', to_user_id: body.to_user_id, message: body.message || '' };
 	return null;
 }
 function broadcastNotification(payload) {

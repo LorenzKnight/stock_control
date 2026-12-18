@@ -53,10 +53,15 @@ assert.strictEqual(validateNotifyPayload({message:'hi',notification_type:'info',
 assert.strictEqual(validateNotifyPayload({message:'hi',link:'https://evil.example'}).link,undefined);
 const expPast=Math.floor(Date.now()/1000)-10; const sigPast=crypto.createHmac('sha256','test-secret').update('7.'+expPast).digest('hex');
 assert.strictEqual(verifyWsToken(7,expPast+'.'+sigPast),false);
-const fs=require('fs');
-assert(fs.readFileSync('public/js/realtimeClient.js','utf8').includes('ws_token: wsToken'));
-assert(fs.readFileSync('public/js/sys-admin/aiSales.js','utf8').includes("closest('.ai-sales-draft-editor-wrap')"));
-assert(fs.readFileSync('public/js/sys-admin/aiSales.js','utf8').includes('ta.value = textEl'));
+
+// Behavioral: long legacy message not truncated, force_logout without message accepted
+const longMsg = 'x'.repeat(2000);
+const legacy = validateNotifyPayload({message: longMsg, notification_type:'General', link:'/inbox', to_user_id:'all'});
+assert(legacy.message.length === 2000, 'legacy not truncated');
+assert(legacy.link === '/inbox' && legacy.to_user_id === 'all', 'legacy fields');
+assert(validateNotifyPayload({type:'force_logout', to_user_id: 7}).type === 'force_logout', 'force_logout');
+assert(validateNotifyPayload({type:'ai_sales.operational_status', conversation_id:1, kind:'send', status:'PENDING'}) === null, 'invalid combo rejected');
+console.log('behavioral bridge checks passed');
 console.log('WsBridgeValidationTest OK');
+
 process.exit(0);
-// R1-R4 regressions (appended assertions run before exit in CI wrapper order)
