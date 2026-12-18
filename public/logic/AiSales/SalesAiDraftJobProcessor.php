@@ -12,11 +12,17 @@ namespace App\AiSales;
  */
 class SalesAiDraftJobProcessor
 {
+    private SalesOperationalNotifier $notifier;
+
     public function __construct(
         private SalesAiDraftJobRepository $jobs,
         private SalesMessageRepository $messages,
-        private SalesMessageService $service
-    ) {}
+        private SalesMessageService $service,
+        ?SalesOperationalNotifier $notifier = null
+    ) {
+        $this->notifier = $notifier
+            ?? new SalesOperationalNotifier();
+    }
 
     public function process(int $limit = 10): array
     {
@@ -58,7 +64,28 @@ class SalesAiDraftJobProcessor
 
             $stats["processed"]++;
 
+            $conversationId = 0;
+
             try {
+                $sourceMessage = $this->messages
+                    ->findById($sourceId);
+
+                $conversationId = (int)(
+                    $sourceMessage["conversation_id"]
+                    ?? 0
+                );
+
+                // The claim is already committed
+                // (autocommit statement), so the
+                // PROCESSING state can be announced.
+                $this->notifier
+                    ->notifyOperationalStatus(
+                        $conversationId,
+                        'draft_job',
+                        'PROCESSING',
+                        $sourceId
+                    );
+
                 // Reconcile: a draft already exists for
                 // this exact source, do not call the AI.
                 $existingDraft = $this->messages
@@ -80,13 +107,11 @@ class SalesAiDraftJobProcessor
                     $this->complete(
                         $sourceId,
                         $claimToken,
-                        $stats
+                        $stats,
+                        $conversationId
                     );
                     continue;
                 }
-
-                $sourceMessage = $this->messages
-                    ->findById($sourceId);
 
                 if (
                     $sourceMessage === null ||
@@ -98,10 +123,6 @@ class SalesAiDraftJobProcessor
                             "Invalid source inbound message."
                         );
                 }
-
-                $conversationId = (int)(
-                    $sourceMessage["conversation_id"] ?? 0
-                );
 
                 $draft = $this->service->generateAiDraft(
                     $conversationId,
@@ -123,7 +144,8 @@ class SalesAiDraftJobProcessor
                 $this->complete(
                     $sourceId,
                     $claimToken,
-                    $stats
+                    $stats,
+                    $conversationId
                 );
 
             } catch (\Throwable $e) {
@@ -131,7 +153,8 @@ class SalesAiDraftJobProcessor
                     $sourceId,
                     $claimToken,
                     $e,
-                    $stats
+                    $stats,
+                    $conversationId
                 );
             }
         }
@@ -142,7 +165,8 @@ class SalesAiDraftJobProcessor
     private function complete(
         int $sourceId,
         string $claimToken,
-        array &$stats
+        array &$stats,
+        int $conversationId = 0
     ): void {
         if (
             $this->jobs->markCompleted(
@@ -151,6 +175,12 @@ class SalesAiDraftJobProcessor
             )
         ) {
             $stats["completed"]++;
+            $this->notifier->notifyOperationalStatus(
+                $conversationId,
+                'draft_job',
+                'COMPLETED',
+                $sourceId
+            );
         } else {
             // Ownership was lost (job recovered as
             // abandoned); the new owner decides.
@@ -166,7 +196,8 @@ class SalesAiDraftJobProcessor
         int $sourceId,
         string $claimToken,
         \Throwable $e,
-        array &$stats
+        array &$stats,
+        int $conversationId = 0
     ): void {
         try {
             if (
@@ -182,6 +213,13 @@ class SalesAiDraftJobProcessor
                     )
                 ) {
                     $stats["released"]++;
+                    $this->notifier
+                        ->notifyOperationalStatus(
+                            $conversationId,
+                            'draft_job',
+                            'PENDING',
+                            $sourceId
+                        );
                 } else {
                     $stats["skipped"]++;
                 }
@@ -197,6 +235,19 @@ class SalesAiDraftJobProcessor
                     $stats["skipped"]++;
                 } else {
                     $stats["failed"]++;
+                    // PENDING means an automatic retry
+                    // is scheduled (next_attempt_at);
+                    // FAILED is terminal until a manual
+                    // retry. Both are already committed.
+                    $this->notifier
+                        ->notifyOperationalStatus(
+                            $conversationId,
+                            'draft_job',
+                            (string)(
+                                $updated["status"] ?? ''
+                            ),
+                            $sourceId
+                        );
                 }
             }
         } catch (\Throwable $jobError) {

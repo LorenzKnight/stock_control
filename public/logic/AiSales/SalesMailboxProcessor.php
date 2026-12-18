@@ -6,16 +6,21 @@ class SalesMailboxProcessor
 {
     private SalesAiDraftJobRepository $draftJobs;
 
+    private SalesOperationalNotifier $notifier;
+
     public function __construct(
         private SalesMailboxClient $mailbox,
         private SalesMessageRepository $messages,
         private SalesConversationRepository $conversations,
         private SalesContactRepository $contacts,
         private SalesMessageService $service,
-        ?SalesAiDraftJobRepository $draftJobs = null
+        ?SalesAiDraftJobRepository $draftJobs = null,
+        ?SalesOperationalNotifier $notifier = null
     ) {
         $this->draftJobs = $draftJobs
             ?? new SalesAiDraftJobRepository();
+        $this->notifier = $notifier
+            ?? new SalesOperationalNotifier();
     }
 
     public function process(
@@ -143,7 +148,7 @@ class SalesMailboxProcessor
                         continue;
                     }
 
-                    $existing = $this->messages
+            $existing = $this->messages
                         ->findByProviderMessageId(
                             $messageId
                         );
@@ -206,16 +211,24 @@ class SalesMailboxProcessor
 
                     $stats["processed"]++;
 
-                    try {
-                        $this->notifyNewInboundMessage();
-                    } catch (\Throwable $e) {
-                        error_log(
-                            '[AI Sales WS] notification ' .
-                            'failed (' .
-                            (new \ReflectionClass($e))
-                                ->getShortName() . ').'
+                    // registerInboundMessage() has
+                    // already committed the message and
+                    // its PENDING draft job. Both
+                    // notifications are best effort and
+                    // never throw.
+                    $this->notifier
+                        ->notifyNewInboundMessage();
+                    $this->notifier
+                        ->notifyOperationalStatus(
+                            $conversationId,
+                            'draft_job',
+                            'PENDING',
+                            (int)(
+                                $received[
+                                    "sales_message_id"
+                                ] ?? 0
+                            )
                         );
-                    }
 
                 } catch (\Throwable $e) {
                     $stats["errors"][] = [
@@ -284,6 +297,19 @@ class SalesMailboxProcessor
                 );
             }
 
+            // Serialize with send claim per conversation
+            // (namespace 6955, acquired after message lock).
+            $convLock = pg_query_params(
+                $sql,
+                "SELECT pg_advisory_xact_lock(6955, $1)",
+                [$conversationId]
+            );
+            if ($convLock === false) {
+                throw new \RuntimeException(
+                    "Could not acquire conversation lock."
+                );
+            }
+
             $existing = $this->messages
                 ->findByProviderMessageId($messageId);
 
@@ -317,62 +343,6 @@ class SalesMailboxProcessor
             throw $e;
         }
     }
-
-	private function notifyNewInboundMessage(): void
-	{
-		$url = getenv('AI_SALES_WS_BRIDGE_URL');
-
-		if (!$url) {
-			return;
-		}
-
-		$payload = json_encode([
-			'type' => 'ai_sales.new_inbound_message',
-			'message' => 'AI Sales inbox updated'
-		], JSON_THROW_ON_ERROR);
-
-		$headers = [
-			'Content-Type: application/json'
-		];
-
-		$token = getenv('NOTIFY_TOKEN');
-
-		if ($token !== false && $token !== '') {
-			$headers[] = 'X-Notify-Token: ' . $token;
-		}
-
-		$context = stream_context_create([
-			'http' => [
-				'method' => 'POST',
-				'header' => implode("\r\n", $headers),
-				'content' => $payload,
-				'timeout' => 2,
-				'ignore_errors' => true
-			]
-		]);
-
-		$response = @file_get_contents(
-			$url,
-			false,
-			$context
-		);
-
-		$statusLine = $http_response_header[0] ?? '';
-
-		if (
-			$response === false ||
-			!preg_match(
-				'~^HTTP/\S+\s+2\d\d\b~',
-				$statusLine
-			)
-		) {
-			error_log(
-				'[AI Sales WS] Notification delivery failed: ' .
-				$statusLine
-			);
-		}
-	}
-
 
 	private function extractReplyText(string $body): string
 	{

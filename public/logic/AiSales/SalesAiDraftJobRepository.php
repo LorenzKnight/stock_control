@@ -19,6 +19,15 @@ class SalesAiDraftJobRepository
     public const MAX_ATTEMPTS = 3;
     public const STALE_AFTER_SECONDS = 900;
 
+    private SalesOperationalNotifier $notifier;
+
+    public function __construct(
+        ?SalesOperationalNotifier $notifier = null
+    ) {
+        $this->notifier = $notifier
+            ?? new SalesOperationalNotifier();
+    }
+
     private function connection()
     {
         global $sql;
@@ -213,7 +222,12 @@ class SalesAiDraftJobRepository
              WHERE status = 'PROCESSING'
                AND claimed_at < CURRENT_TIMESTAMP
                    - ($1 || ' seconds')::interval
-             RETURNING source_inbound_message_id",
+             RETURNING source_inbound_message_id, status,
+                 (SELECT conversation_id
+                  FROM sales_messages
+                  WHERE sales_message_id =
+                      job.source_inbound_message_id)
+                     AS conversation_id",
             [$staleAfterSeconds, self::MAX_ATTEMPTS]
         );
 
@@ -223,7 +237,26 @@ class SalesAiDraftJobRepository
             );
         }
 
-        return pg_num_rows($result);
+        $recovered = pg_fetch_all($result) ?: [];
+
+        // The UPDATE above is a single autocommit
+        // statement in the scheduler flow, so the new
+        // states are already committed here. The
+        // notifier itself refuses to deliver while a
+        // transaction is still open.
+        foreach ($recovered as $row) {
+            $this->notifier->notifyOperationalStatus(
+                (int)($row['conversation_id'] ?? 0),
+                'draft_job',
+                (string)($row['status'] ?? ''),
+                (int)(
+                    $row['source_inbound_message_id']
+                    ?? 0
+                )
+            );
+        }
+
+        return count($recovered);
     }
 
     /**
@@ -374,5 +407,229 @@ class SalesAiDraftJobRepository
         );
 
         return substr(trim($error), 0, 500);
+    }
+
+    public function listFailedByConversation(
+        int $conversationId
+    ): array {
+        $result = pg_query_params(
+            $this->connection(),
+            "SELECT j.source_inbound_message_id,
+                    j.status, j.attempts,
+                    j.last_error, j.updated_at,
+                    EXISTS (SELECT 1 FROM sales_messages d
+                     WHERE d.source_inbound_message_id = j.source_inbound_message_id
+                       AND d.status = 'DISCARDED') AS draft_discarded
+             FROM sales_ai_draft_jobs j
+             JOIN sales_messages m
+               ON m.sales_message_id =
+                  j.source_inbound_message_id
+             WHERE m.conversation_id = $1
+               AND j.status = 'FAILED'
+             ORDER BY j.updated_at DESC",
+            [$conversationId]
+        );
+        if ($result === false) {
+            return [];
+        }
+        $rows = [];
+        while ($row = pg_fetch_assoc($result)) {
+            $rows[] = $this->operationalRow($row);
+        }
+        return $rows;
+    }
+
+    /**
+     * Operational state of every draft job in one
+     * conversation: real lifecycle status (PENDING,
+     * PROCESSING, COMPLETED, FAILED), attempts, next
+     * automatic retry, claim/start time and the last
+     * error sanitized on read as well as on write.
+     * Claim tokens and other internals never leave
+     * the repository. Scoped strictly by the source
+     * message's conversation.
+     */
+    public function listOperationalByConversation(
+        int $conversationId
+    ): array {
+        if ($conversationId <= 0) {
+            return [];
+        }
+
+        $result = pg_query_params(
+            $this->connection(),
+            "SELECT j.source_inbound_message_id,
+                    m.conversation_id,
+                    j.status, j.attempts,
+                    j.next_attempt_at, j.claimed_at,
+                    j.last_error,
+                    j.created_at, j.updated_at
+             FROM sales_ai_draft_jobs j
+             JOIN sales_messages m
+               ON m.sales_message_id =
+                  j.source_inbound_message_id
+             WHERE m.conversation_id = $1
+             ORDER BY j.updated_at DESC,
+                      j.source_inbound_message_id DESC",
+            [$conversationId]
+        );
+
+        if ($result === false) {
+            return [];
+        }
+
+        $rows = [];
+        while ($row = pg_fetch_assoc($result)) {
+            $rows[] = $this->operationalRow($row);
+        }
+        return $rows;
+    }
+
+    private function operationalRow(array $row): array
+    {
+        $row['source_inbound_message_id'] = (int)(
+            $row['source_inbound_message_id'] ?? 0
+        );
+
+        if (isset($row['conversation_id'])) {
+            $row['conversation_id'] =
+                (int)$row['conversation_id'];
+        }
+
+        $row['attempts'] =
+            (int)($row['attempts'] ?? 0);
+
+        // Errors are sanitized when stored; sanitize
+        // again on exposure so no credential-shaped
+        // text can reach the UI even from older rows.
+        $row['last_error'] =
+            isset($row['last_error']) &&
+            $row['last_error'] !== ''
+                ? self::sanitizeError(
+                    (string)$row['last_error']
+                )
+                : null;
+
+        if (array_key_exists('draft_discarded', $row)) {
+            $discarded = in_array($row['draft_discarded'], [true, 't', 'true', 1, '1'], true);
+            $row['draft_discarded'] = $discarded;
+            $row['retry_eligible'] = !$discarded;
+            $row['retry_blocked_reason'] = $discarded ? 'draft_discarded' : null;
+        }
+
+        return $row;
+    }
+
+    public function retryFailedWithAudit(
+        int $sourceInboundMessageId,
+        int $userId
+    ): bool {
+        if ($userId <= 0) {
+            return false;
+        }
+        $conn = $this->connection();
+        if (pg_transaction_status($conn) !== PGSQL_TRANSACTION_IDLE) {
+            return false;
+        }
+        if (!pg_query($conn, 'BEGIN')) {
+            return false;
+        }
+        try {
+            if (!$this->retryFailed($sourceInboundMessageId)) {
+                pg_query($conn, 'ROLLBACK');
+                return false;
+            }
+            $audit = pg_query_params(
+                $conn,
+                "INSERT INTO activity_history
+                 (user_id, action_type, action_description,
+                  related_table, related_id)
+                 VALUES ($1, 'manage_ai_sales_draft',
+                         $2, 'sales_ai_draft_jobs', $3)",
+                [$userId, 'AI Sales draft action retry_job for message/job ID: ' . $sourceInboundMessageId, $sourceInboundMessageId]
+            );
+            if ($audit === false) {
+                pg_query($conn, 'ROLLBACK');
+                return false;
+            }
+            if (!pg_query($conn, 'COMMIT')) {
+                pg_query($conn, 'ROLLBACK');
+                return false;
+            }
+        } catch (\Throwable $e) {
+            @pg_query($conn, 'ROLLBACK');
+            throw $e;
+        }
+
+        // Only after the retry + audit transaction is
+        // committed. A notification failure never
+        // undoes the retry or its audit record.
+        $this->notifyJobStatus(
+            $sourceInboundMessageId,
+            'PENDING'
+        );
+
+        return true;
+    }
+
+    private function notifyJobStatus(
+        int $sourceInboundMessageId,
+        string $status
+    ): void {
+        try {
+            $result = pg_query_params(
+                $this->connection(),
+                'SELECT conversation_id
+                 FROM sales_messages
+                 WHERE sales_message_id = $1',
+                [$sourceInboundMessageId]
+            );
+
+            $conversationId =
+                $result === false ||
+                pg_num_rows($result) !== 1
+                    ? 0
+                    : (int)pg_fetch_result(
+                        $result,
+                        0,
+                        0
+                    );
+
+            $this->notifier->notifyOperationalStatus(
+                $conversationId,
+                'draft_job',
+                $status,
+                $sourceInboundMessageId
+            );
+        } catch (\Throwable $e) {
+            error_log(
+                '[AI Sales] Operational notification ' .
+                'lookup failed (' .
+                (new \ReflectionClass($e))
+                    ->getShortName() . ').'
+            );
+        }
+    }
+
+    public function retryFailed(
+        int $sourceInboundMessageId
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_ai_draft_jobs
+             SET status = 'PENDING',
+                 attempts = 0,
+                 next_attempt_at = CURRENT_TIMESTAMP,
+                 claimed_at = NULL,
+                 claim_token = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE source_inbound_message_id = $1
+               AND status = 'FAILED'
+               AND NOT EXISTS (SELECT 1 FROM sales_messages d WHERE d.source_inbound_message_id = $1 AND d.status = 'DISCARDED')
+             RETURNING source_inbound_message_id",
+            [$sourceInboundMessageId]
+        );
+        return $result !== false &&
+            pg_num_rows($result) === 1;
     }
 }
