@@ -41,6 +41,7 @@ class SalesMessageRepository
 				"email_references",
 				"sent_at",
 				"smtp_accepted_at",
+				"send_resolved_at",
 				"send_attempt_started_at",
 				"send_error",
 				"post_send_pending",
