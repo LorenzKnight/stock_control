@@ -1,16 +1,15 @@
 window.__aiSalesFmtDate = (v) => v ? String(v).replace(/\.\d+/, '').replace('T',' ').slice(0,19) : '';
+window.__aiSalesConvIdOf = (el) => { const c = el?.closest?.('[id^="ai-sales-messages-"]'); return c ? Number(c.id.replace('ai-sales-messages-','')) : 0; };
+window.__aiSalesRefresh = (conversationId) => { if (conversationId) document.dispatchEvent(new CustomEvent('ai-sales-refresh-conversation', { detail: { conversation_id: Number(conversationId) } })); };
 window.loadAiSales = async function () {
 	if (!window.__aiSalesRefreshBound) {
 		window.__aiSalesRefreshBound = true;
 		document.addEventListener(
-			'ai-sales-refresh-conversation', () => {
-				if (window.__aiSalesContext) {
-					loadSalesMessages(
-						window.__aiSalesContext.conversationId,
-						window.__aiSalesContext.salesCompanyId,
-						window.__aiSalesContext.salesContactId
-					);
-				}
+			'ai-sales-refresh-conversation', (event) => {
+				const conversationId = Number(event.detail?.conversation_id);
+				if (!conversationId) return;
+				const ctx = window.__aiSalesContexts?.[conversationId];
+				if (ctx) loadSalesMessages(ctx.conversationId, ctx.salesCompanyId, ctx.salesContactId);
 			});
 
 		// Operational status (E.6): one listener for
@@ -59,13 +58,8 @@ window.loadAiSales = async function () {
 		// from the endpoint, not replayed.
 		window.addEventListener(
 			'ai-sales:resync', () => {
-				if (window.__aiSalesContext) {
-					loadSalesMessages(
-						window.__aiSalesContext.conversationId,
-						window.__aiSalesContext.salesCompanyId,
-						window.__aiSalesContext.salesContactId
-					);
-				}
+				Object.values(window.__aiSalesContexts || {}).forEach(ctx =>
+					loadSalesMessages(ctx.conversationId, ctx.salesCompanyId, ctx.salesContactId));
 			});
 	}
 	const companyContainer = document.getElementById('ai-sales-company-list');
@@ -657,8 +651,6 @@ window.loadAiSales = async function () {
 
 			const data =
 				await response.json();
-			const trd = data.translations || {};
-			window.__aiSalesTranslations = trd;
 
 
 			if (!data.success) {
@@ -2934,9 +2926,6 @@ window.loadAiSales = async function () {
 		salesCompanyId,
 		salesContactId = null
 	) {
-		window.__aiSalesContext = {
-			conversationId, salesCompanyId, salesContactId
-		};
 		window.__aiSalesContexts =
 			window.__aiSalesContexts || {};
 		window.__aiSalesContexts[conversationId] = {
@@ -2987,6 +2976,8 @@ window.loadAiSales = async function () {
 
 			const data =
 				await response.json();
+			const trd = data.translations || {};
+			window.__aiSalesTranslations = trd;
 
 			if (
 				window.__aiSalesLoadSeq?.[conversationId]
@@ -3011,6 +3002,7 @@ window.loadAiSales = async function () {
 				!Array.isArray(data.data) ||
 				data.data.length === 0
 			) {
+				if (!messagesContainer.isConnected || document.getElementById(`ai-sales-messages-${conversationId}`) !== messagesContainer) return;
 				messagesContainer.innerHTML = `
 					<h4>Messages</h4>
 
@@ -3432,6 +3424,7 @@ window.loadAiSales = async function () {
 				error
 			);
 
+			if (window.__aiSalesLoadSeq?.[conversationId] !== loadSeq || !messagesContainer.isConnected || document.getElementById(`ai-sales-messages-${conversationId}`) !== messagesContainer || messagesContainer.querySelector('.ai-sales-draft-editor')) return;
 			messagesContainer.innerHTML = `
 				<h4>Messages</h4>
 
@@ -4475,7 +4468,7 @@ document.addEventListener('click', async (event) => {
 	const button = event.target.closest(
 		'.discard-sales-message-btn'
 	);
-	if (!button || button.disabled) return; aiSalesDisableCard(button,true);
+	if (!button || button.disabled) return; const _discardConvId = window.__aiSalesConvIdOf(button); aiSalesDisableCard(button,true);
 	try {
 	if (!(await aiSalesConfirm((window.__aiSalesTranslations||{}).discard_confirm || 'Discard?'))) return;
 	const body = new FormData();
@@ -4497,7 +4490,7 @@ document.addEventListener('click', async (event) => {
 		await aiSalesAlert(data.message || (window.__aiSalesTranslations||{}).action_failed || '');
 		return;
 	}
-	document.dispatchEvent(new CustomEvent('ai-sales-refresh-conversation'));
+	window.__aiSalesRefresh(_discardConvId);
 	} catch(e) { await aiSalesAlert((window.__aiSalesTranslations||{}).connection_error || ''); } finally { aiSalesDisableCard(button,false); }
 });
 
@@ -4585,8 +4578,7 @@ document.addEventListener('click', async (e) => {
 			aiSalesEditingMessageId = null;
 			editor.remove();
 			if(_convId) window.__aiSalesPendingRefresh?.delete(_convId);
-			document.dispatchEvent(new CustomEvent(
-				'ai-sales-refresh-conversation'));
+			window.__aiSalesRefresh(_convId);
 		} else {
 			editor.querySelectorAll('button').forEach(b=>b.disabled=false);
 		}
@@ -4620,18 +4612,14 @@ document.addEventListener('click', async (e) => {
 			);
 			const ctx =
 				window.__aiSalesContexts?.[conversationId];
-			if (ctx) {
-				window.__aiSalesContext = ctx;
-				document.dispatchEvent(new CustomEvent(
-					'ai-sales-refresh-conversation'));
-			}
+			if (ctx) window.__aiSalesRefresh(conversationId);
 		}
 		return;
 	}
 	const regenBtn = e.target.closest(
 		'.regenerate-sales-message-btn');
 	if (regenBtn) {
-		if (regenBtn.disabled) return; aiSalesDisableCard(regenBtn, true);
+		if (regenBtn.disabled) return; const _regenConvId = window.__aiSalesConvIdOf(regenBtn); aiSalesDisableCard(regenBtn, true);
 		if (!(await aiSalesConfirm((window.__aiSalesTranslations||{}).regenerate_confirm || 'Regenerate?'))) { aiSalesDisableCard(regenBtn,false); return; }
 		let _r; try { _r = await aiSalesManageDraft({
 			action: 'regenerate',
@@ -4639,13 +4627,13 @@ document.addEventListener('click', async (e) => {
 			expected_updated_at:
 				regenBtn.dataset.updatedAt || ''
 		}); } finally { aiSalesDisableCard(regenBtn, false); }
-		if(_r&&_r.success) document.dispatchEvent(new CustomEvent('ai-sales-refresh-conversation'));
+		if(_r&&_r.success) window.__aiSalesRefresh(_regenConvId);
 		return;
 	}
 	const retryBtn = e.target.closest(
 		'.retry-failed-job-btn');
 	if (retryBtn) {
-		if (retryBtn.disabled) return; aiSalesDisableCard(retryBtn,true);
+		if (retryBtn.disabled) return; const _retryConvId = window.__aiSalesConvIdOf(retryBtn); aiSalesDisableCard(retryBtn,true);
 		if (!(await aiSalesConfirm((window.__aiSalesTranslations||{}).retry_confirm || 'Retry?'))) { aiSalesDisableCard(retryBtn,false); return; }
 		try {
 			const result = await aiSalesManageDraft({
@@ -4654,8 +4642,7 @@ document.addEventListener('click', async (e) => {
 					retryBtn.dataset.sourceId
 			});
 			if (result && result.success) {
-				document.dispatchEvent(new CustomEvent(
-					'ai-sales-refresh-conversation'));
+				window.__aiSalesRefresh(_retryConvId);
 			}
 		} finally { aiSalesDisableCard(retryBtn,false); }
 		return;
@@ -4665,7 +4652,7 @@ document.addEventListener('click', async (e) => {
 	const resolveBtn = e.target.closest('.resolve-uncertain-btn');
 	if (resolveBtn) {
 		const tr = window.__aiSalesTranslations || {};
-		if (resolveBtn.disabled) return; const _panel0 = resolveBtn.closest('.ai-sales-uncertain'); _panel0?.querySelectorAll('button').forEach(b=>{b.dataset.wasDisabled=b.disabled?'1':'0';b.disabled=true;});
+		if (resolveBtn.disabled) return; const _resolveConvId = window.__aiSalesConvIdOf(resolveBtn); const _panel0 = resolveBtn.closest('.ai-sales-uncertain'); _panel0?.querySelectorAll('button').forEach(b=>{b.dataset.wasDisabled=b.disabled?'1':'0';b.disabled=true;});
 		const evidence = await aiSalesModal({title: tr.resolve || tr.uncertain, message: (resolveBtn.dataset.wasSent === '1' ? tr.confirm_sent : tr.confirm_not_sent) + ' — ' + (tr.evidence || ''), confirmLabel: tr.confirm, withEvidence: true});
 		if (!evidence) { _panel0?.querySelectorAll('button').forEach(b=>b.disabled=b.dataset.wasDisabled==='1'); return; }
 		const panel = _panel0;
@@ -4677,7 +4664,7 @@ document.addEventListener('click', async (e) => {
 				evidence
 			});
 			if (result && result.success) {
-				document.dispatchEvent(new CustomEvent('ai-sales-refresh-conversation'));
+				window.__aiSalesRefresh(_resolveConvId);
 			}
 		} finally { panel?.querySelectorAll('button').forEach(b => b.disabled = b.dataset.wasDisabled==='1'); }
 	}

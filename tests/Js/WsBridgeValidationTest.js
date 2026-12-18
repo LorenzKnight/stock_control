@@ -61,6 +61,9 @@ assert(legacy.message.length === 2000, 'legacy not truncated');
 assert(legacy.link === '/inbox' && legacy.to_user_id === 'all', 'legacy fields');
 assert(validateNotifyPayload({type:'force_logout', to_user_id: 7}).type === 'force_logout', 'force_logout');
 assert(validateNotifyPayload({type:'ai_sales.operational_status', conversation_id:1, kind:'send', status:'PENDING'}) === null, 'invalid combo rejected');
+assert.deepStrictEqual(validateNotifyPayload({type:'force_logout', user_id: 7}), {type:'force_logout', to_user_id:7, message:''});
+assert.strictEqual(validateNotifyPayload({type:'force_logout'}), null);
+assert.strictEqual(call({type:'force_logout', user_id:7},'test-secret').status,200);
 console.log('behavioral bridge checks passed');
 console.log('WsBridgeValidationTest OK');
 

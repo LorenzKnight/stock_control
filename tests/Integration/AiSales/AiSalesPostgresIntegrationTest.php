@@ -3706,6 +3706,32 @@ WORKER
 		$this->assertFalse($failed[0]['retry_eligible']);
 		$this->assertSame('draft_discarded', $failed[0]['retry_blocked_reason']);
 		$this->assertFalse((new \App\AiSales\SalesAiDraftJobRepository())->retryFailed($sourceId), 'R12: backend must reject discarded-draft retry.');
+		$this->assertFalse((new \App\AiSales\SalesAiDraftJobRepository())->retryFailedWithAudit($sourceId, 1));
+		$this->assertSame('FAILED', pg_fetch_result(pg_query_params(self::$connection, 'SELECT status FROM sales_ai_draft_jobs WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0));
+		$this->assertSame('DISCARDED', pg_fetch_result(pg_query_params(self::$connection, 'SELECT status FROM sales_messages WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0));
+	}
+
+	public function testManuallyResolvedSentOrderingInContext(): void
+	{
+		// R13: sent_at stays NULL; send_resolved_at is only an
+		// ordering reference. Resolved after the source => the
+		// outbound was not known when the source arrived and
+		// must not enter historical AI context.
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId, 'Source question');
+		pg_query_params(self::$connection, "UPDATE sales_messages SET created_at = '2026-01-01 10:00:00' WHERE sales_message_id = $1", [$sourceId]);
+		pg_query_params(self::$connection, "INSERT INTO sales_messages (conversation_id, direction, sender_type, message, status, sent_at, send_resolved_at, created_at) VALUES ($1, 'OUTBOUND', 'AI', 'Resolved after source', 'SENT', NULL, '2026-01-01 11:00:00', '2026-01-01 09:00:00')", [$conversationId]);
+		pg_query_params(self::$connection, "INSERT INTO sales_messages (conversation_id, direction, sender_type, message, status, sent_at, send_resolved_at, created_at) VALUES ($1, 'OUTBOUND', 'AI', 'Resolved before source', 'SENT', NULL, '2026-01-01 09:30:00', '2026-01-01 09:00:00')", [$conversationId]);
+		$draftId = $this->insertApprovedDraft($conversationId, $sourceId);
+		$captured = [];
+		$agent = $this->createMock(\App\AiSales\AiSalesAgentClient::class);
+		$agent->expects($this->once())->method('generateReply')->willReturnCallback(function (array $context) use (&$captured): array { $captured = $context; return ['message' => 'Regenerated', 'subject' => 'Re', 'model' => 'test']; });
+		$service = new \App\AiSales\SalesMessageService(new \App\AiSales\SalesMessageRepository(), new \App\AiSales\SalesConversationRepository(), new \App\AiSales\SalesLeadRepository(), null, null, $agent);
+		$this->assertTrue($service->regenerateDraft($draftId, $this->versionOf($draftId)));
+		$texts = array_column($captured['messages'] ?? [], 'message');
+		$this->assertContains('Resolved before source', $texts);
+		$this->assertNotContains('Resolved after source', $texts);
+		$this->assertNull(pg_fetch_result(pg_query_params(self::$connection, "SELECT sent_at FROM sales_messages WHERE message = 'Resolved after source'", []), 0, 0));
 	}
 
 	public function testRetryFailedWithAuditTransactional(): void

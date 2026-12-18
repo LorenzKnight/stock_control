@@ -119,7 +119,7 @@ function validateNotifyPayload(body) {
 		if (body.to_user_id==='all') out.to_user_id='all';
 		return out;
 	}
-	if (body.type === 'force_logout') return { type: 'force_logout', to_user_id: body.to_user_id, message: body.message || '' };
+	if (body.type === 'force_logout') { const uid = Number(body.to_user_id ?? body.user_id); if (!Number.isInteger(uid) || uid <= 0) return null; return { type: 'force_logout', to_user_id: uid, message: typeof body.message === 'string' ? body.message : '' }; }
 	return null;
 }
 function broadcastNotification(payload) {

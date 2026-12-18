@@ -244,6 +244,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 						if (currentUserId > 0) socket.send(JSON.stringify({ type: 'identify', user_id: currentUserId, ws_token: wsToken }));
 					};
 					await identify();
+					if (window.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
 					clearInterval(wsRenewTimer);
 					wsRenewTimer = setInterval(identify, 240000);
 					console.log('📡 WS connected ✅');
@@ -259,7 +260,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 					reconnectDelay = 1000;
 				});
 
-				socket.addEventListener('close', () => { clearInterval(wsRenewTimer); wsToken = '';
+				socket.addEventListener('close', () => { if (window.socket === socket) { clearInterval(wsRenewTimer); wsRenewTimer = null; wsToken = ''; }
 					console.warn('📡 WS disconnected ⚠️');
 					clearTimeout(reconnectTimer);
 					reconnectTimer = setTimeout(
