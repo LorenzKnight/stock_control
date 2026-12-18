@@ -47,6 +47,11 @@ try {
 			$conversationId
 		);
 
+	foreach ($messages as &$m) {
+		$m["can_regenerate"] = !empty($m["source_inbound_message_id"]);
+		$m["can_send"] = empty($m["possibly_stale"]);
+	}
+	unset($m);
 	$response = [
 		"success" => true,
 		"message" => empty($messages)
@@ -56,6 +61,26 @@ try {
 		"failed_jobs" => (new SalesAiDraftJobRepository())->listFailedByConversation($conversationId),
 		"operational_jobs" => (new SalesAiDraftJobRepository())->listOperationalByConversation($conversationId),
 		"translations" => [
+			"approve" => tr("ai_sales_approve", "Approve"), "edit" => tr("ai_sales_edit", "Edit"),
+			"regenerate" => tr("ai_sales_regenerate", "Regenerate"), "discard" => tr("ai_sales_discard", "Discard"),
+			"save" => tr("ai_sales_save", "Save"), "send" => tr("ai_sales_send", "Send"),
+			"stale_warning" => tr("ai_sales_stale_warning", "Stale draft"),
+			"legacy_no_source" => tr("ai_sales_legacy_no_source", "No source message"),
+			"discard_confirm" => tr("ai_sales_discard_confirm", "Discard?"),
+			"regenerate_confirm" => tr("ai_sales_regenerate_confirm", "Regenerate?"),
+			"confirm_title" => tr("ai_sales_confirm_title", "Confirm"),
+			"confirm" => tr("confirm", "Confirm"),
+			"evidence_required" => tr("ai_sales_evidence_required", "Evidence required"),
+			"message_id_label" => tr("ai_sales_message_id", "Message-ID"),
+			"attempted_at" => tr("ai_sales_attempted_at", "Send attempted"),
+			"error_label" => tr("ai_sales_error", "Error"),
+			"previous_error" => tr("ai_sales_previous_error", "Previous error"),
+			"resolve" => tr("ai_sales_resolve", "Resolve"),
+			"loading" => tr("ai_sales_loading", "Working"),
+			"action_failed" => tr("ai_sales_action_failed", "Action failed"),
+			"edit_conflict" => tr("ai_sales_edit_conflict", "Edit conflict"),
+			"retry_invalid_discarded" => tr("ai_sales_retry_invalid_discarded", "Retry unavailable"),
+			"approved_label" => tr("ai_sales_approved", "Approved"),
 			"failed" => tr("ai_sales_failed", "FAILED"),
 			"attempts" => tr("ai_sales_attempts", "Attempts"),
 			"message" => tr("ai_sales_message", "Message"),

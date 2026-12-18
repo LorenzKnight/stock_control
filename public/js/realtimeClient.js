@@ -181,6 +181,12 @@ document.addEventListener("DOMContentLoaded", async function () {
 			});
 
 			let data = await response.json();
+			let wsToken = '';
+			try {
+				const tr = await fetch('api/get_ws_token.php', { headers: { Accept: 'application/json' } });
+				const td = await tr.json();
+				if (td.success) wsToken = td.ws_token || '';
+			} catch (e) { /* resync still works */ }
 			if (data.success && data.data) {
 				let user = data.data;
 				currentUserId = parseInt(user.user_id, 10) || 0;

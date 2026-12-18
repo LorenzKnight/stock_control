@@ -416,7 +416,10 @@ class SalesAiDraftJobRepository
             $this->connection(),
             "SELECT j.source_inbound_message_id,
                     j.status, j.attempts,
-                    j.last_error, j.updated_at
+                    j.last_error, j.updated_at,
+                    EXISTS (SELECT 1 FROM sales_messages d
+                     WHERE d.source_inbound_message_id = j.source_inbound_message_id
+                       AND d.status = 'DISCARDED') AS draft_discarded
              FROM sales_ai_draft_jobs j
              JOIN sales_messages m
                ON m.sales_message_id =

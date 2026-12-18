@@ -3694,6 +3694,19 @@ WORKER
 		$this->assertSame('1', $count);
 	}
 
+	public function testFailedJobRetryIneligibleWhenDraftDiscarded(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		pg_query_params(self::$connection, "INSERT INTO sales_messages (conversation_id, direction, sender_type, message, status, source_inbound_message_id) VALUES ($1, 'OUTBOUND', 'AI', 'old', 'DISCARDED', $2)", [$conversationId, $sourceId]);
+		pg_query_params(self::$connection, "INSERT INTO sales_ai_draft_jobs (source_inbound_message_id, status, attempts, last_error) VALUES ($1, 'FAILED', 3, 'x')", [$sourceId]);
+		$failed = (new \App\AiSales\SalesAiDraftJobRepository())->listFailedByConversation($conversationId);
+		$this->assertCount(1, $failed);
+		$this->assertTrue($failed[0]['draft_discarded']);
+		$this->assertFalse($failed[0]['retry_eligible']);
+		$this->assertSame('draft_discarded', $failed[0]['retry_blocked_reason']);
+	}
+
 	public function testRetryFailedWithAuditTransactional(): void
 	{
 		$conversationId = $this->insertConversation();
