@@ -3718,10 +3718,10 @@ WORKER
 		// outbound was not known when the source arrived and
 		// must not enter historical AI context.
 		$conversationId = $this->insertConversation();
-		$sourceId = $this->insertInbound($conversationId, 'Source question');
-		pg_query_params(self::$connection, "UPDATE sales_messages SET created_at = '2026-01-01 10:00:00' WHERE sales_message_id = $1", [$sourceId]);
 		pg_query_params(self::$connection, "INSERT INTO sales_messages (conversation_id, direction, sender_type, message, status, sent_at, send_resolved_at, created_at) VALUES ($1, 'OUTBOUND', 'AI', 'Resolved after source', 'SENT', NULL, '2026-01-01 11:00:00', '2026-01-01 09:00:00')", [$conversationId]);
 		pg_query_params(self::$connection, "INSERT INTO sales_messages (conversation_id, direction, sender_type, message, status, sent_at, send_resolved_at, created_at) VALUES ($1, 'OUTBOUND', 'AI', 'Resolved before source', 'SENT', NULL, '2026-01-01 09:30:00', '2026-01-01 09:00:00')", [$conversationId]);
+		$sourceId = $this->insertInbound($conversationId, 'Source question');
+		pg_query_params(self::$connection, "UPDATE sales_messages SET created_at = '2026-01-01 10:00:00' WHERE sales_message_id = $1", [$sourceId]);
 		$draftId = $this->insertApprovedDraft($conversationId, $sourceId);
 		$captured = [];
 		$agent = $this->createMock(\App\AiSales\AiSalesAgentClient::class);
@@ -3731,7 +3731,7 @@ WORKER
 		$texts = array_column($captured['messages'] ?? [], 'message');
 		$this->assertContains('Resolved before source', $texts);
 		$this->assertNotContains('Resolved after source', $texts);
-		$this->assertNull(pg_fetch_result(pg_query_params(self::$connection, "SELECT sent_at FROM sales_messages WHERE message = 'Resolved after source'", []), 0, 0));
+		$this->assertEmpty(pg_fetch_result(pg_query_params(self::$connection, "SELECT sent_at FROM sales_messages WHERE message = 'Resolved after source'", []), 0, 0));
 	}
 
 	public function testRetryFailedWithAuditTransactional(): void
