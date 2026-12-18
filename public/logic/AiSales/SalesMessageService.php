@@ -2421,15 +2421,12 @@ class SalesMessageService
 			$sourceCreatedAt =
 				$sourceMessage["created_at"] ?? null;
 
-			// Unknown delivery ordering (manually resolved
-			// SENT with sent_at NULL and no ordering
-			// reference) is handled conservatively:
-			// excluded, since it cannot be proven to
-			// precede the source inbound message.
-			if ($sentAt === null) {
-				continue;
-			}
+			// Manually resolved SENT (sent_at NULL) uses
+			// smtp_accepted_at/send_resolved_at only as
+			// ordering reference; legacy SENT without any
+			// reference keeps historical inclusion.
 			if (
+				$sentAt !== null &&
 				$sourceCreatedAt !== null &&
 				strtotime((string)$sentAt) >
 					strtotime((string)$sourceCreatedAt)
