@@ -625,6 +625,7 @@ class SalesAiDraftJobRepository
                  updated_at = CURRENT_TIMESTAMP
              WHERE source_inbound_message_id = $1
                AND status = 'FAILED'
+               AND NOT EXISTS (SELECT 1 FROM sales_messages d WHERE d.source_inbound_message_id = $1 AND d.status = 'DISCARDED')
              RETURNING source_inbound_message_id",
             [$sourceInboundMessageId]
         );

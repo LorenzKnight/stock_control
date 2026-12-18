@@ -237,13 +237,14 @@ document.addEventListener("DOMContentLoaded", async function () {
 
 				const socket = window.socket;
 
-				socket.addEventListener('open', () => {
+				socket.addEventListener('open', async () => { try{const tr=await fetch('api/get_ws_token.php',{headers:{Accept:'application/json'}});const td=await tr.json(); if(td.success) wsToken=td.ws_token||'';}catch(e){}
 					console.log('📡 WS connected ✅');
 
 					if (currentUserId && Number(currentUserId) > 0) {
 						const payload = {
 							type: 'identify',
-							user_id: currentUserId
+							user_id: currentUserId,
+							ws_token: wsToken
 						};
 
 						socket.send(JSON.stringify(payload));

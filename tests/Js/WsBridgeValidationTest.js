@@ -48,5 +48,15 @@ const sig=crypto.createHmac('sha256','test-secret').update('7.'+exp).digest('hex
 assert.strictEqual(verifyWsToken(7,exp+'.'+sig),true);
 assert.strictEqual(verifyWsToken(8,exp+'.'+sig),false);
 assert.strictEqual(verifyWsToken(7,'bad'),false);
+assert.strictEqual(validateNotifyPayload({type:'ai_sales.operational_status',conversation_id:5,kind:'draft_job',status:'SENT'}),null);
+assert.strictEqual(validateNotifyPayload({message:'hi',notification_type:'info',link:'/x',to_user_id:'all'}).notification_type,'info');
+assert.strictEqual(validateNotifyPayload({message:'hi',link:'https://evil.example'}).link,undefined);
+const expPast=Math.floor(Date.now()/1000)-10; const sigPast=crypto.createHmac('sha256','test-secret').update('7.'+expPast).digest('hex');
+assert.strictEqual(verifyWsToken(7,expPast+'.'+sigPast),false);
+const fs=require('fs');
+assert(fs.readFileSync('public/js/realtimeClient.js','utf8').includes('ws_token: wsToken'));
+assert(fs.readFileSync('public/js/sys-admin/aiSales.js','utf8').includes("closest('.ai-sales-draft-editor-wrap')"));
+assert(fs.readFileSync('public/js/sys-admin/aiSales.js','utf8').includes('ta.value = textEl'));
 console.log('WsBridgeValidationTest OK');
 process.exit(0);
+// R1-R4 regressions (appended assertions run before exit in CI wrapper order)

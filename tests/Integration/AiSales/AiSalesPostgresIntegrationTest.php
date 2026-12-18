@@ -3705,6 +3705,7 @@ WORKER
 		$this->assertTrue($failed[0]['draft_discarded']);
 		$this->assertFalse($failed[0]['retry_eligible']);
 		$this->assertSame('draft_discarded', $failed[0]['retry_blocked_reason']);
+		$this->assertFalse((new \App\AiSales\SalesAiDraftJobRepository())->retryFailed($sourceId), 'R12: backend must reject discarded-draft retry.');
 	}
 
 	public function testRetryFailedWithAuditTransactional(): void

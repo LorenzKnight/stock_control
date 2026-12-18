@@ -2417,12 +2417,19 @@ class SalesMessageService
 			// conversation when the source arrived.
 			// Compare the effective send time, not the
 			// creation time.
-			$sentAt = $message["sent_at"] ?? null;
+			$sentAt = $message["sent_at"] ?? $message["smtp_accepted_at"] ?? $message["send_resolved_at"] ?? null; // ordering reference only, never fabricated sent_at
 			$sourceCreatedAt =
 				$sourceMessage["created_at"] ?? null;
 
+			// Unknown delivery ordering (manually resolved
+			// SENT with sent_at NULL and no ordering
+			// reference) is handled conservatively:
+			// excluded, since it cannot be proven to
+			// precede the source inbound message.
+			if ($sentAt === null) {
+				continue;
+			}
 			if (
-				$sentAt !== null &&
 				$sourceCreatedAt !== null &&
 				strtotime((string)$sentAt) >
 					strtotime((string)$sourceCreatedAt)
