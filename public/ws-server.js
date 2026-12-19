@@ -116,7 +116,9 @@ function validateNotifyPayload(body) {
 	if (body.type === 'ai_sales.new_inbound_message') {
 		return { type: body.type, message: 'AI Sales inbox updated' };
 	}
-	if (body.to_user_id !== undefined && body.to_user_id !== 'all' && !(Array.isArray(body.to_user_id) ? body.to_user_id.length && body.to_user_id.every(v=>Number.isInteger(Number(v))&&Number(v)>0) : Number.isInteger(Number(body.to_user_id)) && Number(body.to_user_id)>0)) return null;
+	// Private legacy events require explicit recipient; broadcast only via to_user_id='all'.
+	if (body.to_user_id === undefined || body.to_user_id === null || body.to_user_id === '') return null;
+	if (body.to_user_id !== 'all' && !(Array.isArray(body.to_user_id) ? body.to_user_id.length && body.to_user_id.every(v=>Number.isInteger(Number(v))&&Number(v)>0) : Number.isInteger(Number(body.to_user_id)) && Number(body.to_user_id)>0)) return null;
 	if (typeof body.message === 'string' && body.message) {
 		// Legacy notification/message events: forward
 		// only whitelisted fields, never arbitrary data.

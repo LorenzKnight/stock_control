@@ -50,7 +50,7 @@ assert.strictEqual(verifyWsToken(8,exp+'.admin.'+sig),null);
 assert.strictEqual(verifyWsToken(7,'bad'),null);
 assert.strictEqual(validateNotifyPayload({type:'ai_sales.operational_status',conversation_id:5,kind:'draft_job',status:'SENT'}),null);
 assert.strictEqual(validateNotifyPayload({message:'hi',notification_type:'info',link:'/x',to_user_id:'all'}).notification_type,'info');
-assert.strictEqual(validateNotifyPayload({message:'hi',link:'https://evil.example'}).link,undefined);
+assert.strictEqual(validateNotifyPayload({message:'hi',link:'https://evil.example',to_user_id:2}).link,undefined);
 const expPast=Math.floor(Date.now()/1000)-10; const sigPast=crypto.createHmac('sha256','test-secret').update('7.'+expPast+'.admin').digest('hex');
 assert.strictEqual(verifyWsToken(7,expPast+'.admin.'+sigPast),null);
 
@@ -74,5 +74,13 @@ assert.strictEqual(isAuthenticated({userId:7,aiSalesAuthExp:Date.now()-1000}),fa
 assert.strictEqual(isAuthenticated({userId:null,aiSalesAuthExp:Date.now()+1000}),false);
 console.log('behavioral bridge checks passed');
 console.log('WsBridgeValidationTest OK');
+
+
+// PR F private recipient validation
+assert.strictEqual(validateNotifyPayload({type:'notification',message:'x'}), null);
+assert.strictEqual(validateNotifyPayload({type:'direct_message',message:'x'}), null);
+assert.ok(validateNotifyPayload({type:'notification',message:'x',to_user_id:'all'}));
+assert.ok(validateNotifyPayload({type:'notification',message:'x',to_user_id:2}));
+console.log('private recipient OK');
 
 process.exit(0);
