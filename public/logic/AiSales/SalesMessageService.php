@@ -1771,6 +1771,9 @@ class SalesMessageService
 					);
 
 
+			$this->assertCompleteGeneratedMessage(
+				(string)($generatedReply["message"] ?? '')
+			);
 			$now =
 				date(
 					"Y-m-d H:i:s"
@@ -2286,6 +2289,9 @@ class SalesMessageService
 					$messages,
 					$source
 				)));
+			$this->assertCompleteGeneratedMessage(
+				(string)($generated["message"] ?? '')
+			);
 			return $this->repository->editDraft(
 				$salesMessageId,
 				(string)$generated["message"],
@@ -2294,6 +2300,23 @@ class SalesMessageService
 		} finally {
 			$this->repository->releaseAiDraftLock(
 				$conversationId
+			);
+		}
+	}
+
+
+	private function assertCompleteGeneratedMessage(string $message): void
+	{
+		$trimmed = trim($message);
+		// E7-030: a clearly truncated generation
+		// (e.g. "Hola Anna, much ...") must never
+		// replace a usable draft. Legitimate short
+		// replies are allowed; only empty content
+		// and trailing ellipsis truncation reject.
+		if ($trimmed === '' || str_ends_with($trimmed, '...')
+			|| str_ends_with($trimmed, "\u{2026}")) {
+			throw new \Exception(
+				'AI generated an incomplete draft.'
 			);
 		}
 	}

@@ -100,7 +100,9 @@ try {
 			"next_retry" => tr("ai_sales_next_retry", "Next automatic retry"),
 			"started_at" => tr("ai_sales_started_at", "Started"),
 			"sending" => tr("ai_sales_sending", "Sending"),
-			"post_send_pending" => tr("ai_sales_post_send_pending", "Sent, finalizing")
+			"post_send_pending" => tr("ai_sales_post_send_pending", "Sent, finalizing"),
+			"generating_title" => tr("ai_sales_generating_title", "Generating a new draft..."),
+			"generating_text" => tr("ai_sales_generating_text", "AI is working on your message")
 		]
 	];
 

@@ -2804,6 +2804,34 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		), 0, 0);
 		$this->assertSame('1', $count);
 	}
+
+	public function testRegenerateRejectsTruncatedGeneratedDraft(): void
+	{
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$draftId = $this->insertApprovedDraft($conversationId);
+		pg_query_params(self::$connection,
+			'UPDATE sales_messages SET source_inbound_message_id = $2 WHERE sales_message_id = $1',
+			[$draftId, $sourceId]);
+		$before = pg_fetch_assoc(pg_query_params(self::$connection,
+			'SELECT message, status, approved FROM sales_messages WHERE sales_message_id = $1', [$draftId]));
+		$agent = $this->createMock(\App\AiSales\AiSalesAgentClient::class);
+		$agent->expects($this->once())->method('generateReply')
+			->willReturn(['message' => 'Hola Anna, much ...', 'subject' => 'Re', 'model' => 'test']);
+		$service = new \App\AiSales\SalesMessageService(
+			new \App\AiSales\SalesMessageRepository(),
+			new \App\AiSales\SalesConversationRepository(),
+			new \App\AiSales\SalesLeadRepository(), null, null, $agent);
+		try {
+			$service->regenerateDraft($draftId, $this->versionOf($draftId));
+			$this->fail('Expected incomplete draft rejection');
+		} catch (\Exception $e) {
+			$this->assertStringContainsString('incomplete', $e->getMessage());
+		}
+		$after = pg_fetch_assoc(pg_query_params(self::$connection,
+			'SELECT message, status, approved FROM sales_messages WHERE sales_message_id = $1', [$draftId]));
+		$this->assertSame($before, $after);
+	}
 	public function testRegenerateDraftUsesExactSourceContext(): void
 	{
 		$conversationId = $this->insertConversation();
