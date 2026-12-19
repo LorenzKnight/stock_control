@@ -51,7 +51,7 @@ def validate_agent_token(
     ).strip()
 
     if expected_token == "":
-        return
+        raise HTTPException(status_code=503, detail="AI Sales agent authentication is not configured.")
 
     if not authorization:
         raise HTTPException(

@@ -49,6 +49,7 @@ wss.on('connection', function connection(ws, req) {
 			return;
 		}
 
+		if (!data || typeof data !== 'object' || Array.isArray(data)) return;
 		// 🔐 IDENTIFICAR USUARIO
 		if (data.type === 'identify') {
 			const uid = Number(data.user_id);
@@ -65,10 +66,10 @@ wss.on('connection', function connection(ws, req) {
 			const toUserId = Number(data.to_user_id);
 			const fromUserId = ws.userId || null;
 
-			if (!toUserId || !fromUserId) return;
+			if (!Number.isInteger(toUserId) || toUserId<=0 || !isAuthenticated(ws)) return;
 
 			clients.forEach(client => {
-				if (client.readyState === WebSocket.OPEN && client.userId === toUserId) {
+				if (client.readyState === WebSocket.OPEN && isAuthenticated(client) && client.userId === toUserId) {
 					client.send(JSON.stringify({
 						type: 'direct_message',
 						from_user_id: fromUserId,
@@ -83,6 +84,7 @@ wss.on('connection', function connection(ws, req) {
 
 const AI_SALES_KINDS = ['draft_job', 'send'];
 const AI_SALES_STATUSES = ['PENDING','PROCESSING','COMPLETED','FAILED','SENDING','SEND_UNCERTAIN','POST_SEND_PENDING','SENT','APPROVED'];
+function isAuthenticated(client){return !!(client && client.userId && client.aiSalesAuthExp && client.aiSalesAuthExp >= Date.now());}
 function verifyWsToken(userId, token) {
 	if (!NOTIFY_TOKEN) return null; // fail closed
 	if (!token || typeof token !== 'string') return null;
@@ -94,7 +96,8 @@ function verifyWsToken(userId, token) {
 	try { return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected)) ? scope : null; } catch (e) { return null; }
 }
 function validateNotifyPayload(body) {
-	if (!body || typeof body !== 'object') return null;
+	if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+	if (body.type === 'force_logout') { const uid = Number(body.to_user_id ?? body.user_id); if (!Number.isInteger(uid) || uid <= 0) return null; return { type: 'force_logout', to_user_id: uid, message: typeof body.message === 'string' ? body.message : '' }; }
 	if (body.type === 'ai_sales.operational_status') {
 		const cid = Number(body.conversation_id);
 		if (!Number.isInteger(cid) || cid <= 0) return null;
@@ -113,6 +116,7 @@ function validateNotifyPayload(body) {
 	if (body.type === 'ai_sales.new_inbound_message') {
 		return { type: body.type, message: 'AI Sales inbox updated' };
 	}
+	if (body.to_user_id !== undefined && body.to_user_id !== 'all' && !(Array.isArray(body.to_user_id) ? body.to_user_id.length && body.to_user_id.every(v=>Number.isInteger(Number(v))&&Number(v)>0) : Number.isInteger(Number(body.to_user_id)) && Number(body.to_user_id)>0)) return null;
 	if (typeof body.message === 'string' && body.message) {
 		// Legacy notification/message events: forward
 		// only whitelisted fields, never arbitrary data.
@@ -125,7 +129,6 @@ function validateNotifyPayload(body) {
 		if (body.to_user_id==='all') out.to_user_id='all';
 		return out;
 	}
-	if (body.type === 'force_logout') { const uid = Number(body.to_user_id ?? body.user_id); if (!Number.isInteger(uid) || uid <= 0) return null; return { type: 'force_logout', to_user_id: uid, message: typeof body.message === 'string' ? body.message : '' }; }
 	return null;
 }
 function broadcastNotification(payload) {
@@ -133,7 +136,8 @@ function broadcastNotification(payload) {
 	clients.forEach(client => {
 		if (client.readyState !== WebSocket.OPEN) return;
 		if (aiSales && (!client.aiSalesAuthorized || !client.aiSalesAuthExp || client.aiSalesAuthExp < Date.now())) { client.aiSalesAuthorized=false; return; }
-		if (!aiSales && payload.to_user_id && payload.to_user_id!=='all' && (!client.userId || !client.aiSalesAuthExp || client.aiSalesAuthExp < Date.now() || !(Array.isArray(payload.to_user_id)?payload.to_user_id.map(Number).includes(client.userId):client.userId===Number(payload.to_user_id)))) return;
+		if (!aiSales && !isAuthenticated(client)) return;
+		if (!aiSales && payload.to_user_id && payload.to_user_id!=='all' && !(Array.isArray(payload.to_user_id)?payload.to_user_id.map(Number).includes(client.userId):client.userId===Number(payload.to_user_id))) return;
 		client.send(JSON.stringify(payload));
 	});
 }
@@ -157,11 +161,11 @@ app.use(express.json());
 
 app.post('/notify', (req, res) => {
 	// Seguridad: token simple (si existe NOTIFY_TOKEN)
-	if (NOTIFY_TOKEN && req.get('X-Notify-Token') !== NOTIFY_TOKEN) {
+	if (!NOTIFY_TOKEN) return res.status(503).json({success:false,message:'Notification authentication not configured.'});
+	if (req.get('X-Notify-Token') !== NOTIFY_TOKEN) {
 		return res.status(401).json({ success: false, message: 'Unauthorized' });
 	}
 
-	if (req.body && typeof req.body.type==='string' && req.body.type.startsWith('ai_sales.') && !NOTIFY_TOKEN) return res.status(503).json({success:false,message:'Notification authentication not configured.'});
 	const payload = validateNotifyPayload(req.body);
 	if (!payload) {
 		return res.status(400).json({ success: false, message: 'Invalid notification payload.' });
@@ -179,4 +183,4 @@ if (require.main === module) server.listen(WS_PORT, WS_HOST, () => {
 if (require.main === module) app.listen(BRIDGE_PORT, BRIDGE_HOST, () => {
 	console.log(`🟢 Bridge listening on http://${BRIDGE_HOST}:${BRIDGE_PORT}/notify (${isProd ? 'PROD' : 'LOCAL'})`);
 });
-module.exports = { app, validateNotifyPayload, verifyWsToken, broadcastNotification, wss, server, clients: () => clients };
+module.exports = { app, validateNotifyPayload, verifyWsToken, isAuthenticated, broadcastNotification, wss, server, clients: () => clients };

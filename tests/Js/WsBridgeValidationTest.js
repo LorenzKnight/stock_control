@@ -16,7 +16,7 @@ Module._load = function (req, ...rest) {
   if (req === 'cors') return () => (req,res,next)=>next&&next();
   return origLoad.call(this, req, ...rest);
 };
-const { validateNotifyPayload, verifyWsToken } = require('../../public/ws-server.js');
+const { validateNotifyPayload, verifyWsToken, isAuthenticated } = require('../../public/ws-server.js');
 Module._load = origLoad;
 assert(notifyHandler, 'notify handler registered');
 function call(body, token) {
@@ -51,8 +51,8 @@ assert.strictEqual(verifyWsToken(7,'bad'),null);
 assert.strictEqual(validateNotifyPayload({type:'ai_sales.operational_status',conversation_id:5,kind:'draft_job',status:'SENT'}),null);
 assert.strictEqual(validateNotifyPayload({message:'hi',notification_type:'info',link:'/x',to_user_id:'all'}).notification_type,'info');
 assert.strictEqual(validateNotifyPayload({message:'hi',link:'https://evil.example'}).link,undefined);
-const expPast=Math.floor(Date.now()/1000)-10; const sigPast=crypto.createHmac('sha256','test-secret').update('7.'+expPast).digest('hex');
-assert.strictEqual(verifyWsToken(7,expPast+'.'+sigPast),false);
+const expPast=Math.floor(Date.now()/1000)-10; const sigPast=crypto.createHmac('sha256','test-secret').update('7.'+expPast+'.admin').digest('hex');
+assert.strictEqual(verifyWsToken(7,expPast+'.admin.'+sigPast),null);
 
 // Behavioral: long legacy message not truncated, force_logout without message accepted
 const longMsg = 'x'.repeat(2000);
@@ -64,6 +64,14 @@ assert(validateNotifyPayload({type:'ai_sales.operational_status', conversation_i
 assert.deepStrictEqual(validateNotifyPayload({type:'force_logout', user_id: 7}), {type:'force_logout', to_user_id:7, message:''});
 assert.strictEqual(validateNotifyPayload({type:'force_logout'}), null);
 assert.strictEqual(call({type:'force_logout', user_id:7},'test-secret').status,200);
+assert.strictEqual(validateNotifyPayload(null),null);
+assert.strictEqual(validateNotifyPayload([]),null);
+assert.strictEqual(validateNotifyPayload('x'),null);
+assert.strictEqual(validateNotifyPayload({message:'hi',to_user_id:0}),null);
+assert.strictEqual(validateNotifyPayload({message:'hi',to_user_id:'evil'}),null);
+assert.strictEqual(isAuthenticated({userId:7,aiSalesAuthExp:Date.now()+1000}),true);
+assert.strictEqual(isAuthenticated({userId:7,aiSalesAuthExp:Date.now()-1000}),false);
+assert.strictEqual(isAuthenticated({userId:null,aiSalesAuthExp:Date.now()+1000}),false);
 console.log('behavioral bridge checks passed');
 console.log('WsBridgeValidationTest OK');
 
