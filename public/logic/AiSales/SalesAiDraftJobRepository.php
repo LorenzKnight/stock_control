@@ -614,22 +614,53 @@ class SalesAiDraftJobRepository
     public function retryFailed(
         int $sourceInboundMessageId
     ): bool {
-        $result = pg_query_params(
-            $this->connection(),
-            "UPDATE sales_ai_draft_jobs
-             SET status = 'PENDING',
-                 attempts = 0,
-                 next_attempt_at = CURRENT_TIMESTAMP,
-                 claimed_at = NULL,
-                 claim_token = NULL,
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE source_inbound_message_id = $1
-               AND status = 'FAILED'
-               AND NOT EXISTS (SELECT 1 FROM sales_messages d WHERE d.source_inbound_message_id = $1 AND d.status = 'DISCARDED')
-             RETURNING source_inbound_message_id",
-            [$sourceInboundMessageId]
-        );
-        return $result !== false &&
-            pg_num_rows($result) === 1;
+        $conn = $this->connection();
+        $status = pg_transaction_status($conn);
+        if ($status === PGSQL_TRANSACTION_INERROR) {
+            return false;
+        }
+        $ownTransaction = $status === PGSQL_TRANSACTION_IDLE;
+        if ($ownTransaction && !pg_query($conn, 'BEGIN')) {
+            return false;
+        }
+        try {
+            // Same serialization as discardDraft(): the
+            // NOT EXISTS discarded check and the discard
+            // transition can no longer interleave.
+            $lock = pg_query_params(
+                $conn,
+                'SELECT pg_advisory_xact_lock(6956, $1)',
+                [$sourceInboundMessageId]
+            );
+            if ($lock === false) {
+                throw new \RuntimeException('Could not acquire retry lock.');
+            }
+            $result = pg_query_params(
+                $conn,
+                "UPDATE sales_ai_draft_jobs
+                 SET status = 'PENDING',
+                     attempts = 0,
+                     next_attempt_at = CURRENT_TIMESTAMP,
+                     claimed_at = NULL,
+                     claim_token = NULL,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE source_inbound_message_id = $1
+                   AND status = 'FAILED'
+                   AND NOT EXISTS (SELECT 1 FROM sales_messages d WHERE d.source_inbound_message_id = $1 AND d.status = 'DISCARDED')
+                 RETURNING source_inbound_message_id",
+                [$sourceInboundMessageId]
+            );
+            $retried = $result !== false &&
+                pg_num_rows($result) === 1;
+            if ($ownTransaction && !pg_query($conn, $retried ? 'COMMIT' : 'ROLLBACK')) {
+                throw new \RuntimeException('Could not finish retry transaction.');
+            }
+            return $retried;
+        } catch (\Throwable $e) {
+            if ($ownTransaction) {
+                @pg_query($conn, 'ROLLBACK');
+            }
+            throw $e;
+        }
     }
 }

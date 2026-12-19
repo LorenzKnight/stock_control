@@ -16,7 +16,7 @@ Module._load = function (req, ...rest) {
   if (req === 'cors') return () => (req,res,next)=>next&&next();
   return origLoad.call(this, req, ...rest);
 };
-const { validateNotifyPayload, verifyWsToken } = require('../../public/ws-server.js');
+const { validateNotifyPayload, verifyWsToken, isAuthenticated } = require('../../public/ws-server.js');
 Module._load = origLoad;
 assert(notifyHandler, 'notify handler registered');
 function call(body, token) {
@@ -44,15 +44,15 @@ assert.deepStrictEqual(validateNotifyPayload({type:'ai_sales.operational_status'
   {type:'ai_sales.operational_status',conversation_id:5,kind:'send',status:'SENT'});
 // ws token HMAC
 const crypto=require('crypto'); const exp=Math.floor(Date.now()/1000)+600;
-const sig=crypto.createHmac('sha256','test-secret').update('7.'+exp).digest('hex');
-assert.strictEqual(verifyWsToken(7,exp+'.'+sig),true);
-assert.strictEqual(verifyWsToken(8,exp+'.'+sig),false);
-assert.strictEqual(verifyWsToken(7,'bad'),false);
+const sig=crypto.createHmac('sha256','test-secret').update('7.'+exp+'.admin').digest('hex');
+assert.strictEqual(verifyWsToken(7,exp+'.admin.'+sig),'admin');
+assert.strictEqual(verifyWsToken(8,exp+'.admin.'+sig),null);
+assert.strictEqual(verifyWsToken(7,'bad'),null);
 assert.strictEqual(validateNotifyPayload({type:'ai_sales.operational_status',conversation_id:5,kind:'draft_job',status:'SENT'}),null);
 assert.strictEqual(validateNotifyPayload({message:'hi',notification_type:'info',link:'/x',to_user_id:'all'}).notification_type,'info');
-assert.strictEqual(validateNotifyPayload({message:'hi',link:'https://evil.example'}).link,undefined);
-const expPast=Math.floor(Date.now()/1000)-10; const sigPast=crypto.createHmac('sha256','test-secret').update('7.'+expPast).digest('hex');
-assert.strictEqual(verifyWsToken(7,expPast+'.'+sigPast),false);
+assert.strictEqual(validateNotifyPayload({message:'hi',link:'https://evil.example',to_user_id:2}).link,undefined);
+const expPast=Math.floor(Date.now()/1000)-10; const sigPast=crypto.createHmac('sha256','test-secret').update('7.'+expPast+'.admin').digest('hex');
+assert.strictEqual(verifyWsToken(7,expPast+'.admin.'+sigPast),null);
 
 // Behavioral: long legacy message not truncated, force_logout without message accepted
 const longMsg = 'x'.repeat(2000);
@@ -64,7 +64,29 @@ assert(validateNotifyPayload({type:'ai_sales.operational_status', conversation_i
 assert.deepStrictEqual(validateNotifyPayload({type:'force_logout', user_id: 7}), {type:'force_logout', to_user_id:7, message:''});
 assert.strictEqual(validateNotifyPayload({type:'force_logout'}), null);
 assert.strictEqual(call({type:'force_logout', user_id:7},'test-secret').status,200);
+assert.strictEqual(validateNotifyPayload(null),null);
+assert.strictEqual(validateNotifyPayload([]),null);
+assert.strictEqual(validateNotifyPayload('x'),null);
+assert.strictEqual(validateNotifyPayload({message:'hi',to_user_id:0}),null);
+assert.strictEqual(validateNotifyPayload({message:'hi',to_user_id:'evil'}),null);
+assert.strictEqual(isAuthenticated({userId:7,aiSalesAuthExp:Date.now()+1000}),true);
+assert.strictEqual(isAuthenticated({userId:7,aiSalesAuthExp:Date.now()-1000}),false);
+assert.strictEqual(isAuthenticated({userId:null,aiSalesAuthExp:Date.now()+1000}),false);
 console.log('behavioral bridge checks passed');
 console.log('WsBridgeValidationTest OK');
+
+
+// PR F private recipient validation
+assert.strictEqual(validateNotifyPayload({type:'notification',message:'x'}), null);
+assert.strictEqual(validateNotifyPayload({type:'direct_message',message:'x'}), null);
+assert.ok(validateNotifyPayload({type:'notification',message:'x',to_user_id:'all'}));
+assert.ok(validateNotifyPayload({type:'notification',message:'x',to_user_id:2}));
+console.log('private recipient OK');
+
+// direct_message never broadcasts
+assert.strictEqual(validateNotifyPayload({type:'direct_message',message:'x',to_user_id:'all'}),null);
+assert.strictEqual(validateNotifyPayload({type:'direct_message',message:'x',to_user_id:[1,2]}),null);
+assert.ok(validateNotifyPayload({type:'direct_message',message:'x',to_user_id:2}));
+console.log('direct_message broadcast rejected OK');
 
 process.exit(0);

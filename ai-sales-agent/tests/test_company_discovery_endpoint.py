@@ -301,7 +301,7 @@ class CompanyDiscoveryEndpointTest(
 
         self.assertEqual(
             response.json()["detail"],
-            "Company discovery failed."
+            "AI Sales agent request failed."
         )
 
 

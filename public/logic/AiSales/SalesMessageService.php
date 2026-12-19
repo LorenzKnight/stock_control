@@ -2313,8 +2313,17 @@ class SalesMessageService
 		// replace a usable draft. Legitimate short
 		// replies are allowed; only empty content
 		// and trailing ellipsis truncation reject.
-		if ($trimmed === '' || str_ends_with($trimmed, '...')
-			|| str_ends_with($trimmed, "\u{2026}")) {
+		// Provider finish_reason/status is the primary
+		// completeness signal; this is only a fallback.
+		// Legitimate trailing ellipsis after a complete
+		// clause (e.g. "Quedo atento...") is allowed;
+		// the observed fragment pattern "Hola Anna, much ..."
+		// (spaced ellipsis, no sentence terminator) rejects.
+		$spacedEllipsisFragment = (bool)preg_match(
+			'/^[^.!?]*,\s*\S+\s+(\.\.\.|\x{2026})$/u',
+			$trimmed
+		);
+		if ($trimmed === '' || $spacedEllipsisFragment) {
 			throw new \Exception(
 				'AI generated an incomplete draft.'
 			);
