@@ -83,4 +83,10 @@ assert.ok(validateNotifyPayload({type:'notification',message:'x',to_user_id:'all
 assert.ok(validateNotifyPayload({type:'notification',message:'x',to_user_id:2}));
 console.log('private recipient OK');
 
+// direct_message never broadcasts
+assert.strictEqual(validateNotifyPayload({type:'direct_message',message:'x',to_user_id:'all'}),null);
+assert.strictEqual(validateNotifyPayload({type:'direct_message',message:'x',to_user_id:[1,2]}),null);
+assert.ok(validateNotifyPayload({type:'direct_message',message:'x',to_user_id:2}));
+console.log('direct_message broadcast rejected OK');
+
 process.exit(0);

@@ -2832,6 +2832,28 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			'SELECT message, status, approved FROM sales_messages WHERE sales_message_id = $1', [$draftId]));
 		$this->assertSame($before, $after);
 	}
+	public function testRegenerateAcceptsShortAndLegitEllipsisDraft(): void
+	{
+		foreach (['Ok.', 'Quedo atento...'] as $generated) {
+			$conversationId = $this->insertConversation();
+			$sourceId = $this->insertInbound($conversationId);
+			$draftId = $this->insertApprovedDraft($conversationId);
+			pg_query_params(self::$connection,
+				'UPDATE sales_messages SET source_inbound_message_id = $2 WHERE sales_message_id = $1',
+				[$draftId, $sourceId]);
+			$agent = $this->createMock(\App\AiSales\AiSalesAgentClient::class);
+			$agent->expects($this->once())->method('generateReply')
+				->willReturn(['message' => $generated, 'subject' => 'Re', 'model' => 'test']);
+			$service = new \App\AiSales\SalesMessageService(
+				new \App\AiSales\SalesMessageRepository(),
+				new \App\AiSales\SalesConversationRepository(),
+				new \App\AiSales\SalesLeadRepository(), null, null, $agent);
+			$service->regenerateDraft($draftId, $this->versionOf($draftId));
+			$row = pg_fetch_assoc(pg_query_params(self::$connection,
+				'SELECT message FROM sales_messages WHERE sales_message_id = $1', [$draftId]));
+			$this->assertSame($generated, $row['message']);
+		}
+	}
 	public function testRegenerateDraftUsesExactSourceContext(): void
 	{
 		$conversationId = $this->insertConversation();

@@ -117,6 +117,8 @@ function validateNotifyPayload(body) {
 		return { type: body.type, message: 'AI Sales inbox updated' };
 	}
 	// Private legacy events require explicit recipient; broadcast only via to_user_id='all'.
+	// direct_message is always private: never broadcast to all recipients.
+	if (body.type === 'direct_message' && (body.to_user_id === 'all' || Array.isArray(body.to_user_id))) return null;
 	if (body.to_user_id === undefined || body.to_user_id === null || body.to_user_id === '') return null;
 	if (body.to_user_id !== 'all' && !(Array.isArray(body.to_user_id) ? body.to_user_id.length && body.to_user_id.every(v=>Number.isInteger(Number(v))&&Number(v)>0) : Number.isInteger(Number(body.to_user_id)) && Number(body.to_user_id)>0)) return null;
 	if (typeof body.message === 'string' && body.message) {
