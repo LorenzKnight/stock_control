@@ -737,6 +737,28 @@ class SalesMessageRepository
      * Only one concurrent request can win; the message
      * moves APPROVED -> SENDING.
      */
+    private function pruneClosedSendLock(int $salesMessageId): void
+    {
+        if (!isset(self::$heldSendLocks[$salesMessageId])) {
+            return;
+        }
+        $held = self::$heldSendLocks[$salesMessageId];
+        // A closed session releases its advisory locks
+        // server-side; keeping the reference would block
+        // every later acquisition in this process forever.
+        try {
+            $alive = $held instanceof \PgSql\Connection &&
+                pg_connection_status($held) === PGSQL_CONNECTION_OK;
+        } catch (\Throwable $e) {
+            // pg_connection_status() throws Error on a
+            // connection that has already been closed.
+            $alive = false;
+        }
+        if (!$alive) {
+            unset(self::$heldSendLocks[$salesMessageId]);
+        }
+    }
+
     public function claimForSend(
 		int $salesMessageId,
 		string $claimToken,
@@ -745,6 +767,7 @@ class SalesMessageRepository
 		?string $inReplyTo = null,
 		?string $references = null
 	): bool {
+		$this->pruneClosedSendLock($salesMessageId);
 		if (isset(self::$heldSendLocks[$salesMessageId])) {
 			return false;
 		}
@@ -927,6 +950,7 @@ class SalesMessageRepository
     public function releaseSendLock(
         int $salesMessageId
     ): void {
+        $this->pruneClosedSendLock($salesMessageId);
         if (empty(self::$heldSendLocks[$salesMessageId])) {
             return;
         }
@@ -966,6 +990,7 @@ class SalesMessageRepository
     public function tryAcquireSendLock(
         int $salesMessageId
     ): bool {
+        $this->pruneClosedSendLock($salesMessageId);
         if (isset(self::$heldSendLocks[$salesMessageId])) {
             return false;
         }
@@ -1273,23 +1298,86 @@ class SalesMessageRepository
         int $salesMessageId,
         string $expectedUpdatedAt
     ): bool {
-        $result = pg_query_params(
-            $this->connection(),
-            "UPDATE sales_messages
-             SET status = 'DISCARDED',
-                 approved = FALSE,
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE sales_message_id = $1
-               AND direction = 'OUTBOUND'
-               AND status IN (
-                   'PENDING_APPROVAL', 'APPROVED', 'DRAFT'
-               )
-               AND updated_at = $2::timestamp
-             RETURNING sales_message_id",
-            [$salesMessageId, $expectedUpdatedAt]
-        );
-        return $result !== false &&
-            pg_num_rows($result) === 1;
+        $conn = $this->connection();
+        $status = pg_transaction_status($conn);
+        if ($status === PGSQL_TRANSACTION_INERROR) {
+            return false;
+        }
+        $ownTransaction = $status === PGSQL_TRANSACTION_IDLE;
+        if ($ownTransaction && !pg_query($conn, 'BEGIN')) {
+            return false;
+        }
+        try {
+            $source = pg_query_params(
+                $conn,
+                'SELECT source_inbound_message_id FROM sales_messages WHERE sales_message_id = $1',
+                [$salesMessageId]
+            );
+            if ($source === false || pg_num_rows($source) !== 1) {
+                if ($ownTransaction) {
+                    pg_query($conn, 'ROLLBACK');
+                }
+                return false;
+            }
+            $sourceId = pg_fetch_result($source, 0, 0);
+            // Serialize with retryFailed() (namespace 6956
+            // keyed by source) so a concurrent retry cannot
+            // observe the pre-discard state and resurrect a
+            // PENDING job for a discarded draft.
+            $lock = pg_query_params(
+                $conn,
+                'SELECT pg_advisory_xact_lock(6956, $1)',
+                [(int)($sourceId ?: 0)]
+            );
+            if ($lock === false) {
+                throw new \RuntimeException('Could not acquire discard lock.');
+            }
+            $result = pg_query_params(
+                $conn,
+                "UPDATE sales_messages
+                 SET status = 'DISCARDED',
+                     approved = FALSE,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE sales_message_id = $1
+                   AND direction = 'OUTBOUND'
+                   AND status IN (
+                       'PENDING_APPROVAL', 'APPROVED', 'DRAFT'
+                   )
+                   AND updated_at = $2::timestamp
+                 RETURNING sales_message_id",
+                [$salesMessageId, $expectedUpdatedAt]
+            );
+            $discarded = $result !== false &&
+                pg_num_rows($result) === 1;
+            if ($discarded && $sourceId) {
+                // A retry that won the race left a PENDING
+                // job; discarding must not leave it runnable.
+                $job = pg_query_params(
+                    $conn,
+                    "UPDATE sales_ai_draft_jobs
+                     SET status = 'FAILED',
+                         last_error = 'draft_discarded',
+                         claimed_at = NULL,
+                         claim_token = NULL,
+                         updated_at = CURRENT_TIMESTAMP
+                     WHERE source_inbound_message_id = $1
+                       AND status IN ('PENDING', 'FAILED')",
+                    [(int)$sourceId]
+                );
+                if ($job === false) {
+                    throw new \RuntimeException('Could not stop draft job for discarded draft.');
+                }
+            }
+            if ($ownTransaction && !pg_query($conn, $discarded ? 'COMMIT' : 'ROLLBACK')) {
+                throw new \RuntimeException('Could not finish discard transaction.');
+            }
+            return $discarded;
+        } catch (\Throwable $e) {
+            if ($ownTransaction) {
+                @pg_query($conn, 'ROLLBACK');
+            }
+            throw $e;
+        }
     }
 
     public function hasNewerInbound(

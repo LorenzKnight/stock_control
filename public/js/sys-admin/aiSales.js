@@ -4643,15 +4643,53 @@ document.addEventListener('click', async (e) => {
 	const regenBtn = e.target.closest(
 		'.regenerate-sales-message-btn');
 	if (regenBtn) {
-		if (regenBtn.disabled) return; const _regenConvId = window.__aiSalesConvIdOf(regenBtn); aiSalesDisableCard(regenBtn, true);
-		if (!(await aiSalesConfirm((window.__aiSalesTranslations||{}).regenerate_confirm || 'Regenerate?'))) { aiSalesDisableCard(regenBtn,false); return; }
-		window.__aiSalesActiveRegen = window.__aiSalesActiveRegen || new Set(); window.__aiSalesActiveRegen.add(Number(_regenConvId)); const _card=regenBtn.closest('.ai-sales-message'); const _text=_card?.querySelector('.ai-sales-message-text'); const _gen=document.createElement('div'); _gen.innerHTML=window.__aiSalesGeneratingHtml(window.__aiSalesTranslations||{}); if(_text){_text.style.display='none';_text.after(_gen);} let _r; try { _r = await aiSalesManageDraft({
-			action: 'regenerate',
-			sales_message_id: regenBtn.dataset.messageId,
-			expected_updated_at:
-				regenBtn.dataset.updatedAt || ''
-		}); } finally { _gen.remove(); if(_text) _text.style.removeProperty('display'); aiSalesDisableCard(regenBtn, false); window.__aiSalesActiveRegen?.delete(Number(_regenConvId)); }
-		if(_r&&_r.success){window.__aiSalesPendingRefresh?.delete(Number(_regenConvId));window.__aiSalesRefresh(_regenConvId);}
+		const _regenConvId = Number(window.__aiSalesConvIdOf(regenBtn));
+		window.__aiSalesActiveRegen = window.__aiSalesActiveRegen || new Set();
+		// One regeneration per conversation, including while
+		// its confirmation modal is open.
+		if (regenBtn.disabled || window.__aiSalesActiveRegen.has(_regenConvId)) return;
+		window.__aiSalesActiveRegen.add(_regenConvId);
+		aiSalesDisableCard(regenBtn, true);
+		const _consumePendingRefresh = () => {
+			if (window.__aiSalesPendingRefresh?.has(_regenConvId)) {
+				window.__aiSalesPendingRefresh.delete(_regenConvId);
+				window.__aiSalesRefresh(_regenConvId);
+			}
+		};
+		if (!(await aiSalesConfirm((window.__aiSalesTranslations||{}).regenerate_confirm || 'Regenerate?'))) {
+			window.__aiSalesActiveRegen.delete(_regenConvId);
+			aiSalesDisableCard(regenBtn, false);
+			_consumePendingRefresh();
+			return;
+		}
+		const _card = regenBtn.closest('.ai-sales-message');
+		const _text = _card?.querySelector('.ai-sales-message-text');
+		const _gen = document.createElement('div');
+		_gen.innerHTML = window.__aiSalesGeneratingHtml(window.__aiSalesTranslations || {});
+		if (_text) { _text.style.display = 'none'; _text.after(_gen); }
+		let _r;
+		try {
+			_r = await aiSalesManageDraft({
+				action: 'regenerate',
+				sales_message_id: regenBtn.dataset.messageId,
+				expected_updated_at: regenBtn.dataset.updatedAt || ''
+			});
+		} finally {
+			_gen.remove();
+			if (_text) _text.style.removeProperty('display');
+			window.__aiSalesActiveRegen.delete(_regenConvId);
+		}
+		if (_r && _r.success) {
+			// The rendered card now carries a stale version:
+			// keep its actions disabled until the refresh
+			// replaces it. If that refresh fails, stale
+			// buttons must not become actionable again.
+			window.__aiSalesPendingRefresh?.delete(_regenConvId);
+			window.__aiSalesRefresh(_regenConvId);
+		} else {
+			aiSalesDisableCard(regenBtn, false);
+			_consumePendingRefresh();
+		}
 		return;
 	}
 	const retryBtn = e.target.closest(

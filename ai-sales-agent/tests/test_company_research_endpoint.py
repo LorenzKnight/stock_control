@@ -298,7 +298,7 @@ class CompanyResearchEndpointTest(
 
         self.assertEqual(
             response.json()["detail"],
-            "Company research failed."
+            "AI Sales agent request failed."
         )
 
 

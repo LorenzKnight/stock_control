@@ -83,3 +83,15 @@ here): update Composer tooling, then patched versions package-by-package with fu
 quality gate; flag phpmailer/guzzle/jwt as urgent hotfix candidates pending advisory
 severity detail. No Composer dependencies modified in PR F. Production release remains
 conditional on acceptable findings.
+
+### Validation 2026-12-19 (F-R06/F-R07)
+- `ai-sales-agent/Dockerfile` copies both `requirements.txt` and `constraints.txt`
+  before `pip install` (previously the build failed: requirements references
+  constraints). Clean-context pip install of the pinned set verified in an
+  isolated venv (29 packages resolved exactly); a real `docker build` still
+  needs Lorenz's Docker host (no Docker in the agent environment).
+- `npm ci` in `public/` from the pinned lockfile verified clean (70 packages,
+  no upgrades); tracked `node_modules` still not removed.
+- Remaining before production: hash-verified Python lockfile + platform
+  markers, Node/Python security audit (npm audit / pip-audit) with approval
+  for any resulting upgrades, Composer remediation branch above.

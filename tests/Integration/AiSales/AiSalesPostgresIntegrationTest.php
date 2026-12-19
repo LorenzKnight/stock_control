@@ -6066,4 +6066,113 @@ WORKER
 		$this->assertCount(1, $events);
 	}
 
+	public function testDiscardRetryRaceSerializedBothOrders(): void
+	{
+		$messages = new \App\AiSales\SalesMessageRepository();
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+		$make = function (): array {
+			$conversationId = $this->insertConversation();
+			$sourceId = $this->insertInbound($conversationId);
+			$draftId = $this->insertApprovedDraft($conversationId, $sourceId);
+			pg_query_params(self::$connection, "INSERT INTO sales_ai_draft_jobs (source_inbound_message_id, status, attempts) VALUES ($1, 'FAILED', 3)", [$sourceId]);
+			return [$sourceId, $draftId];
+		};
+		$expectLockTimeout = function (callable $fn): void {
+			$warnings = [];
+			set_error_handler(static function (int $s, string $m) use (&$warnings): bool {
+				if (str_contains($m, 'lock timeout') || str_contains($m, 'canceling statement')) { $warnings[] = $m; return true; }
+				return false;
+			});
+			try {
+				$fn();
+				$this->fail('Concurrent discard/retry must block on the shared advisory lock.');
+			} catch (\RuntimeException $e) {
+				$this->assertStringContainsString('lock', $e->getMessage());
+			} finally {
+				restore_error_handler();
+			}
+			$this->assertNotSame([], $warnings, 'Expected a real PostgreSQL lock timeout.');
+		};
+
+		// Discard first (uncommitted): retry must wait, then reject.
+		[$sourceId, $draftId] = $make();
+		$version = $this->versionOf($draftId);
+		$other = self::connect();
+		try {
+			pg_query($other, 'BEGIN');
+			$GLOBALS['sql'] = $other;
+			$this->assertTrue($messages->discardDraft($draftId, $version));
+			$GLOBALS['sql'] = self::$connection;
+			pg_query(self::$connection, "SET lock_timeout = '300ms'");
+			$expectLockTimeout(static fn() => $jobs->retryFailed($sourceId));
+			pg_query(self::$connection, 'ROLLBACK');
+			pg_query(self::$connection, "SET lock_timeout = '0'");
+			pg_query($other, 'COMMIT');
+			$this->assertFalse($jobs->retryFailed($sourceId), 'Retry after discard must reject.');
+			$this->assertSame('FAILED', pg_fetch_result(pg_query_params(self::$connection, 'SELECT status FROM sales_ai_draft_jobs WHERE source_inbound_message_id = $1', [$sourceId]), 0, 0));
+		} finally {
+			$GLOBALS['sql'] = self::$connection;
+			@pg_query(self::$connection, 'ROLLBACK');
+			@pg_query(self::$connection, "SET lock_timeout = '0'");
+			@pg_query($other, 'ROLLBACK');
+			pg_close($other);
+		}
+
+		// Retry first (uncommitted): discard must wait; after it
+		// commits, discard stops the PENDING job instead of
+		// leaving it runnable for a discarded draft.
+		[$sourceId, $draftId] = $make();
+		$version = $this->versionOf($draftId);
+		$other = self::connect();
+		try {
+			pg_query($other, 'BEGIN');
+			$GLOBALS['sql'] = $other;
+			$this->assertTrue($jobs->retryFailed($sourceId));
+			$GLOBALS['sql'] = self::$connection;
+			pg_query(self::$connection, "SET lock_timeout = '300ms'");
+			$expectLockTimeout(static fn() => $messages->discardDraft($draftId, $version));
+			pg_query(self::$connection, 'ROLLBACK');
+			pg_query(self::$connection, "SET lock_timeout = '0'");
+			pg_query($other, 'COMMIT');
+			$this->assertTrue($messages->discardDraft($draftId, $version));
+			$row = pg_fetch_assoc(pg_query_params(self::$connection, 'SELECT status, last_error FROM sales_ai_draft_jobs WHERE source_inbound_message_id = $1', [$sourceId]));
+			$this->assertSame('FAILED', $row['status'], 'Discard must not leave a PENDING job.');
+			$this->assertSame('draft_discarded', $row['last_error']);
+		} finally {
+			$GLOBALS['sql'] = self::$connection;
+			@pg_query(self::$connection, 'ROLLBACK');
+			@pg_query(self::$connection, "SET lock_timeout = '0'");
+			@pg_query($other, 'ROLLBACK');
+			pg_close($other);
+		}
+	}
+
+	public function testClosedSendLockReferenceIsPruned(): void
+	{
+		$conversationId = $this->insertConversation();
+		// Explicit high ID: identity restart reuses small IDs
+		// across tests and earlier tests may still hold the
+		// advisory lock for a reused ID on another session.
+		$draftId = 900001;
+		pg_query_params(self::$connection, "INSERT INTO sales_messages (sales_message_id, conversation_id, direction, sender_type, message, status, approved) VALUES ($1, $2, 'OUTBOUND', 'AI', 'Draft body.', 'APPROVED', TRUE)", [$draftId, $conversationId]);
+		$repository = new \App\AiSales\SalesMessageRepository();
+		$repository->releaseSendLock($draftId);
+		$other = self::connect();
+		$GLOBALS['sql'] = $other;
+		$this->assertTrue($repository->tryAcquireSendLock($draftId));
+		pg_close($other);
+		$GLOBALS['sql'] = self::$connection;
+		// The closed session released the lock server-side;
+		// the stale registry reference must not block forever.
+		$acquired = false;
+		for ($i = 0; $i < 40 && !$acquired; $i++) {
+			$acquired = $repository->tryAcquireSendLock($draftId);
+			if (!$acquired) {
+				usleep(50000);
+			}
+		}
+		$this->assertTrue($acquired, 'Closed-connection lock reference must be pruned.');
+		$repository->releaseSendLock($draftId);
+	}
+
 }
