@@ -14,6 +14,8 @@ services:
 
     environment:
       AI_SALES_AGENT_URL: ${AI_SALES_AGENT_URL}
+      AI_SALES_WS_BRIDGE_URL: http://host.docker.internal:3002/notify
+      NOTIFY_TOKEN: ${NOTIFY_TOKEN:-}
       AI_SALES_AGENT_TOKEN: ${AI_SALES_AGENT_TOKEN}
       
     volumes:
@@ -33,6 +35,7 @@ services:
       AI_SALES_AGENT_URL: ${AI_SALES_AGENT_URL}
       AI_SALES_AGENT_TOKEN: ${AI_SALES_AGENT_TOKEN}
       AI_SALES_WS_BRIDGE_URL: http://host.docker.internal:3002/notify
+      NOTIFY_TOKEN: ${NOTIFY_TOKEN:-}
     volumes:
       - .:/app
     working_dir: /app

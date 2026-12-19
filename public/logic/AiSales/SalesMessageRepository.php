@@ -4,7 +4,16 @@ namespace App\AiSales;
 
 class SalesMessageRepository
 {
-    private array $heldSendLocks = [];
+    private static array $heldSendLocks = [];
+
+    private SalesOperationalNotifier $notifier;
+
+    public function __construct(
+        ?SalesOperationalNotifier $notifier = null
+    ) {
+        $this->notifier = $notifier
+            ?? new SalesOperationalNotifier();
+    }
 
 	public function findByConversationId(
 		int $conversationId
@@ -32,7 +41,10 @@ class SalesMessageRepository
 				"email_references",
 				"sent_at",
 				"smtp_accepted_at",
+				"send_resolved_at",
 				"send_attempt_started_at",
+				"send_error",
+				"post_send_pending",
 				"received_at",
 				"created_at",
 				"updated_at"
@@ -170,32 +182,124 @@ class SalesMessageRepository
 
 	public function approve(
 		int $salesMessageId,
-		int $approvedByUserId
+		int $approvedByUserId,
+		string $expectedUpdatedAt
 	): void {
-		// Guarded transition: SENDING, SEND_UNCERTAIN
-		// and SENT can never return to APPROVED here.
-		$result = pg_query_params(
-			$this->connection(),
-			"UPDATE sales_messages
-			 SET status = 'APPROVED',
-			     approved = TRUE,
-			     approved_by_user_id = $2,
-			     approved_at = CURRENT_TIMESTAMP,
-			     updated_at = CURRENT_TIMESTAMP
-			 WHERE sales_message_id = $1
-			   AND status = 'PENDING_APPROVAL'
-			   AND direction = 'OUTBOUND'
-			 RETURNING sales_message_id",
-			[$salesMessageId, $approvedByUserId]
-		);
+		$conn = $this->connection();
 
 		if (
-			$result === false ||
-			pg_num_rows($result) !== 1
+			pg_transaction_status($conn) !== PGSQL_TRANSACTION_IDLE ||
+			!pg_query($conn, "BEGIN ISOLATION LEVEL READ COMMITTED")
 		) {
 			throw new \RuntimeException(
-				"Could not approve sales message."
+				"Could not begin approval transaction."
 			);
+		}
+
+		try {
+			$message = \select_from(
+				"sales_messages",
+				[
+					"conversation_id"
+				],
+				[
+					"sales_message_id" => $salesMessageId
+				],
+				[
+					"fetch_first" => true,
+					"return_type" => "array"
+				]
+			);
+
+			if (
+				!is_array($message) ||
+				empty($message["success"]) ||
+				empty($message["data"]["conversation_id"])
+			) {
+				throw new \RuntimeException(
+					"Could not find sales message."
+				);
+			}
+
+			$conversationId = (int)$message["data"]["conversation_id"];
+
+			// Serialize with inbound reception (6955).
+			$convLock = pg_query_params(
+				$conn,
+				"SELECT pg_advisory_xact_lock(6955, $1)",
+				[$conversationId]
+			);
+
+			if ($convLock === false) {
+				throw new \RuntimeException(
+					"Could not acquire conversation lock."
+				);
+			}
+
+			$result = \update_table(
+				"sales_messages",
+				[
+					"status" => "APPROVED",
+					"approved" => true,
+					"approved_by_user_id" => $approvedByUserId,
+					"approved_at" => [
+						"expression" => "CURRENT_TIMESTAMP"
+					],
+					"updated_at" => [
+						"expression" => "CURRENT_TIMESTAMP"
+					]
+				],
+				[
+					"sales_message_id" => $salesMessageId,
+					"conversation_id" => $conversationId,
+					"status" => "PENDING_APPROVAL",
+					"direction" => "OUTBOUND",
+					"updated_at" => $expectedUpdatedAt,
+					"RAW" => "NOT EXISTS (
+						SELECT 1
+						FROM sales_messages newer
+						WHERE newer.conversation_id =
+							sales_messages.conversation_id
+						AND newer.direction = 'INBOUND'
+						AND newer.status = 'RECEIVED'
+						AND newer.sales_message_id >
+							sales_messages.source_inbound_message_id
+					)"
+				],
+				[
+					"return_type" => "array"
+				]
+			);
+
+			if (
+				!is_array($result) ||
+				empty($result["success"]) ||
+				(int)($result["count"] ?? 0) !== 1
+			) {
+				throw new \RuntimeException(
+					"Could not approve sales message."
+				);
+			}
+
+			if (!pg_query($conn, "COMMIT")) {
+				throw new \RuntimeException(
+					"Could not commit approval."
+				);
+			}
+		} catch (\Throwable $e) {
+			try {
+				if (!pg_query($conn, "ROLLBACK")) {
+					error_log(
+						"Could not rollback approval transaction."
+					);
+				}
+			} catch (\Throwable $cleanup) {
+				error_log(
+					"Approval cleanup: " . $cleanup->getMessage()
+				);
+			}
+
+			throw $e;
 		}
 	}
 
@@ -634,116 +738,237 @@ class SalesMessageRepository
      * moves APPROVED -> SENDING.
      */
     public function claimForSend(
-        int $salesMessageId,
-        string $claimToken,
-        ?string $providerMessageId = null,
-        ?string $inReplyTo = null,
-        ?string $references = null
-    ): bool {
-        // Session advisory lock held for the whole send
-        // attempt (namespace 6954, independent from AI
-        // generation locks). Recovery and manual
-        // resolution cannot preempt an active worker.
-        if (isset($this->heldSendLocks[$salesMessageId])) {
-            return false;
-        }
+		int $salesMessageId,
+		string $claimToken,
+		string $expectedUpdatedAt,
+		?string $providerMessageId = null,
+		?string $inReplyTo = null,
+		?string $references = null
+	): bool {
+		if (isset(self::$heldSendLocks[$salesMessageId])) {
+			return false;
+		}
 
-        $lock = pg_query_params(
-            $this->connection(),
-            "SELECT pg_try_advisory_lock(6954, $1)",
-            [$salesMessageId]
-        );
+		$conn = $this->connection();
 
-        if (
-            $lock === false ||
-            pg_fetch_result($lock, 0, 0) !== 't'
-        ) {
-            return false;
-        }
+		if (pg_transaction_status($conn) !== PGSQL_TRANSACTION_IDLE) {
+			return false;
+		}
 
-        $this->heldSendLocks[$salesMessageId] =
-            $this->connection();
+		// Session lock held throughout the send attempt.
+		$lock = pg_query_params(
+			$conn,
+			"SELECT pg_try_advisory_lock(6954, $1)",
+			[$salesMessageId]
+		);
 
-        $result = pg_query_params(
-            $this->connection(),
-            "UPDATE sales_messages
-             SET status = 'SENDING',
-                 send_claimed_at = CURRENT_TIMESTAMP,
-                 send_attempt_started_at = CURRENT_TIMESTAMP,
-                 send_claim_token = $2,
-                 provider_message_id = $3::varchar,
-                 in_reply_to_provider_message_id = $4,
-                 email_references = $5,
-                 send_attempt_history =
-                     COALESCE(
-                         send_attempt_history || ' ',
-                         ''
-                     ) || COALESCE($3::text, ''),
-                 send_error = NULL,
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE sales_message_id = (
-                 SELECT sales_message_id
-                 FROM sales_messages
-                 WHERE sales_message_id = $1
-                   AND status = 'APPROVED'
-                   AND approved = TRUE
-                   AND direction = 'OUTBOUND'
-                 FOR UPDATE SKIP LOCKED
-             )
-             RETURNING sales_message_id",
-            [
-                $salesMessageId,
-                $claimToken,
-                $providerMessageId,
-                $inReplyTo,
-                $references
-            ]
-        );
+		if (
+			$lock === false ||
+			pg_fetch_result($lock, 0, 0) !== 't'
+		) {
+			return false;
+		}
 
-        if ($result === false) {
-            $this->releaseSendLock($salesMessageId);
-            throw new \RuntimeException(
-                "Could not claim sales message for sending."
-            );
-        }
+		self::$heldSendLocks[$salesMessageId] = $conn;
 
-        if (pg_num_rows($result) !== 1) {
-            $this->releaseSendLock($salesMessageId);
-            return false;
-        }
+		$claimConfirmed = false;
+		$transactionStarted = false;
 
-        return true;
-    }
+		try {
+			if (!pg_query(
+				$conn,
+				"BEGIN ISOLATION LEVEL READ COMMITTED"
+			)) {
+				throw new \RuntimeException(
+					"Could not begin claim transaction."
+				);
+			}
+
+			$transactionStarted = true;
+
+			$message = \select_from(
+				"sales_messages",
+				[
+					"conversation_id"
+				],
+				[
+					"sales_message_id" => $salesMessageId
+				],
+				[
+					"fetch_first" => true,
+					"return_type" => "array"
+				]
+			);
+
+			if (
+				!is_array($message) ||
+				empty($message["success"]) ||
+				empty($message["data"]["conversation_id"])
+			) {
+				throw new \RuntimeException(
+					"Could not find sales message."
+				);
+			}
+
+			$conversationId = (int)$message["data"]["conversation_id"];
+
+			// Serialize with inbound reception.
+			$convLock = pg_query_params(
+				$conn,
+				"SELECT pg_advisory_xact_lock(6955, $1)",
+				[$conversationId]
+			);
+
+			if ($convLock === false) {
+				throw new \RuntimeException(
+					"Could not acquire conversation lock."
+				);
+			}
+
+			$result = pg_query_params(
+				$conn,
+				"UPDATE sales_messages
+				SET status = 'SENDING',
+					send_claimed_at = CURRENT_TIMESTAMP,
+					send_attempt_started_at = CURRENT_TIMESTAMP,
+					send_claim_token = $2,
+					provider_message_id = $3::varchar,
+					in_reply_to_provider_message_id = $4,
+					email_references = $5,
+					send_attempt_history =
+						COALESCE(
+							send_attempt_history || ' ',
+							''
+						) || COALESCE($3::text, ''),
+					send_error = NULL,
+					updated_at = CURRENT_TIMESTAMP
+				WHERE sales_message_id = (
+					SELECT sales_message_id
+					FROM sales_messages
+					WHERE sales_message_id = $1
+					AND conversation_id = $7
+					AND status = 'APPROVED'
+					AND approved = TRUE
+					AND direction = 'OUTBOUND'
+					AND updated_at = $6::timestamp
+					AND NOT EXISTS (
+						SELECT 1
+						FROM sales_messages newer
+						WHERE newer.conversation_id =
+							sales_messages.conversation_id
+						AND newer.direction = 'INBOUND'
+						AND newer.status = 'RECEIVED'
+						AND newer.sales_message_id >
+							sales_messages.source_inbound_message_id
+					)
+					FOR UPDATE SKIP LOCKED
+				)
+				RETURNING sales_message_id",
+				[
+					$salesMessageId,
+					$claimToken,
+					$providerMessageId,
+					$inReplyTo,
+					$references,
+					$expectedUpdatedAt,
+					$conversationId
+				]
+			);
+
+			if ($result === false) {
+				throw new \RuntimeException(
+					"Could not claim sales message for sending."
+				);
+			}
+
+			$updated = pg_num_rows($result) === 1;
+
+			if (!pg_query($conn, "COMMIT")) {
+				throw new \RuntimeException(
+					"Could not commit claim transaction."
+				);
+			}
+
+			$transactionStarted = false;
+			$claimConfirmed = $updated;
+
+			return $claimConfirmed;
+
+		} catch (\Throwable $e) {
+			if ($transactionStarted) {
+				try {
+					if (!pg_query($conn, "ROLLBACK")) {
+						error_log(
+							"Could not rollback claim transaction."
+						);
+					}
+				} catch (\Throwable $cleanup) {
+					error_log(
+						"Claim cleanup: " . $cleanup->getMessage()
+					);
+				}
+			}
+
+			throw $e;
+
+		} finally {
+			if (!$claimConfirmed) {
+				try {
+					$this->releaseSendLock($salesMessageId);
+				} catch (\Throwable $cleanup) {
+					error_log(
+						"Send lock release: " . $cleanup->getMessage()
+					);
+				}
+			}
+		}
+	}
 
     public function releaseSendLock(
         int $salesMessageId
     ): void {
-        if (empty($this->heldSendLocks[$salesMessageId])) {
+        if (empty(self::$heldSendLocks[$salesMessageId])) {
             return;
         }
         $lockConnection =
-            $this->heldSendLocks[$salesMessageId];
-        unset($this->heldSendLocks[$salesMessageId]);
-        // After a SQL error the transaction is aborted
-        // and every command is ignored; roll back first
-        // so the unlock actually executes.
+            self::$heldSendLocks[$salesMessageId];
+        // Never roll back a transaction we do not own.
+        // In an aborted transaction the unlock would be
+        // ignored, so keep the reference for a later retry.
         if (
             pg_transaction_status($lockConnection)
                 === PGSQL_TRANSACTION_INERROR
         ) {
-            pg_query($lockConnection, "ROLLBACK");
+            error_log(
+                'releaseSendLock: connection in error ' .
+                'state; keeping lock reference.'
+            );
+            return;
         }
-
-        pg_query_params(
+        $result = pg_query_params(
             $lockConnection,
             "SELECT pg_advisory_unlock(6954, $1)",
             [$salesMessageId]
         );
+        if (
+            $result === false ||
+            pg_fetch_result($result, 0, 0) !== 't'
+        ) {
+            error_log(
+                'releaseSendLock: pg_advisory_unlock ' .
+                'did not confirm release.'
+            );
+            return;
+        }
+        unset(self::$heldSendLocks[$salesMessageId]);
     }
 
     public function tryAcquireSendLock(
         int $salesMessageId
     ): bool {
+        if (isset(self::$heldSendLocks[$salesMessageId])) {
+            return false;
+        }
         $lock = pg_query_params(
             $this->connection(),
             "SELECT pg_try_advisory_lock(6954, $1)",
@@ -754,7 +979,7 @@ class SalesMessageRepository
             pg_fetch_result($lock, 0, 0) === 't';
 
         if ($acquired) {
-            $this->heldSendLocks[$salesMessageId] =
+            self::$heldSendLocks[$salesMessageId] =
             $this->connection();
         }
 
@@ -886,7 +1111,7 @@ class SalesMessageRepository
                AND pg_try_advisory_lock(
                    6954, sales_message_id
                )
-             RETURNING sales_message_id",
+             RETURNING sales_message_id, conversation_id",
             [$staleAfterSeconds]
         );
 
@@ -900,9 +1125,18 @@ class SalesMessageRepository
 
         foreach ($recovered as $row) {
             $recoveredId = (int)$row['sales_message_id'];
-            $this->heldSendLocks[$recoveredId] =
+            self::$heldSendLocks[$recoveredId] =
                 $this->connection();
             $this->releaseSendLock($recoveredId);
+
+            // Already committed by the autocommit
+            // UPDATE above; never resent automatically.
+            $this->notifier->notifyOperationalStatus(
+                (int)($row['conversation_id'] ?? 0),
+                'send',
+                'SEND_UNCERTAIN',
+                $recoveredId
+            );
         }
 
         return count($recovered);
@@ -1004,6 +1238,74 @@ class SalesMessageRepository
             [$salesMessageId]
         );
 
+        return $result !== false &&
+            pg_num_rows($result) === 1;
+    }
+
+    public function editDraft(
+        int $salesMessageId,
+        string $message,
+        string $expectedUpdatedAt
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_messages
+             SET message = $2,
+                 status = 'PENDING_APPROVAL',
+                 approved = FALSE,
+                 approved_by_user_id = NULL,
+                 approved_at = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE sales_message_id = $1
+               AND direction = 'OUTBOUND'
+               AND status IN (
+                   'PENDING_APPROVAL', 'APPROVED', 'DRAFT'
+               )
+               AND updated_at = $3::timestamp
+             RETURNING sales_message_id",
+            [$salesMessageId, $message, $expectedUpdatedAt]
+        );
+        return $result !== false &&
+            pg_num_rows($result) === 1;
+    }
+
+    public function discardDraft(
+        int $salesMessageId,
+        string $expectedUpdatedAt
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_messages
+             SET status = 'DISCARDED',
+                 approved = FALSE,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE sales_message_id = $1
+               AND direction = 'OUTBOUND'
+               AND status IN (
+                   'PENDING_APPROVAL', 'APPROVED', 'DRAFT'
+               )
+               AND updated_at = $2::timestamp
+             RETURNING sales_message_id",
+            [$salesMessageId, $expectedUpdatedAt]
+        );
+        return $result !== false &&
+            pg_num_rows($result) === 1;
+    }
+
+    public function hasNewerInbound(
+        int $conversationId,
+        int $sourceInboundMessageId
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "SELECT 1 FROM sales_messages
+             WHERE conversation_id = $1
+               AND direction = 'INBOUND'
+               AND status = 'RECEIVED'
+               AND sales_message_id > $2
+             LIMIT 1",
+            [$conversationId, $sourceInboundMessageId]
+        );
         return $result !== false &&
             pg_num_rows($result) === 1;
     }

@@ -20,6 +20,8 @@ class SalesMessageService
 
 	private $adminAuthorizer;
 
+	private SalesOperationalNotifier $notifier;
+
 	public function __construct(
 		SalesMessageRepository $repository,
 		SalesConversationRepository $conversationRepository,
@@ -28,7 +30,8 @@ class SalesMessageService
 		?SalesContactRepository $contactRepository = null,
 		?AiSalesAgentClient $aiSalesAgentClient = null,
 		?SalesEmailSender $emailSender = null,
-		?callable $adminAuthorizer = null
+		?callable $adminAuthorizer = null,
+		?SalesOperationalNotifier $notifier = null
 	) {
 		$this->repository =
 			$repository;
@@ -65,6 +68,9 @@ class SalesMessageService
 					)
 				);
 			};
+
+		$this->notifier = $notifier
+			?? new SalesOperationalNotifier();
 	}
 
 	public function getMessagesByConversation(
@@ -134,8 +140,50 @@ class SalesMessageService
 				$this->isDatabaseTrue(
 					$message["approved"] ?? false
 				);
+
+			$message["post_send_pending"] =
+				$this->isDatabaseTrue(
+					$message["post_send_pending"]
+					?? false
+				);
+
+			if (
+				isset($message["send_error"]) &&
+				$message["send_error"] !== ''
+			) {
+				$message["send_error"] =
+					SalesAiDraftJobRepository
+						::sanitizeError(
+							(string)$message["send_error"]
+						);
+			}
 		}
 
+		unset($message);
+
+		$maxInboundId = 0;
+		foreach ($messages as $message) {
+			if ($message["direction"] === "INBOUND" &&
+				$message["status"] === "RECEIVED") {
+				$maxInboundId = max(
+					$maxInboundId,
+					$message["sales_message_id"]
+				);
+			}
+		}
+		foreach ($messages as &$message) {
+			$sourceId = (int)(
+				$message["source_inbound_message_id"] ?? 0
+			);
+			$message["possibly_stale"] =
+				$sourceId > 0 &&
+				$maxInboundId > $sourceId &&
+				in_array(
+					$message["status"],
+					["PENDING_APPROVAL", "APPROVED", "DRAFT"],
+					true
+				);
+		}
 		unset($message);
 
 		return $messages;
@@ -143,7 +191,8 @@ class SalesMessageService
 
 
 	public function sendMessage(
-		int $salesMessageId
+		int $salesMessageId,
+		string $expectedUpdatedAt
 	): array {
 		if ($salesMessageId <= 0) {
 			throw new \InvalidArgumentException(
@@ -458,16 +507,39 @@ class SalesMessageService
 				!$this->repository->claimForSend(
 					$salesMessageId,
 					$claimToken,
+					$expectedUpdatedAt,
 					$providerMessageId,
 					$inReplyTo,
 					$references
 				)
 			) {
+				$sourceId = (int)($message[
+					"source_inbound_message_id"
+				] ?? 0);
+				if ($sourceId > 0 && $this->repository
+					->hasNewerInbound(
+						(int)$message["conversation_id"],
+						$sourceId
+					)) {
+					throw new \RuntimeException(
+						"STALE_DRAFT: a newer inbound " .
+						"message makes this draft stale."
+					);
+				}
 				throw new \RuntimeException(
 					"Sales message is already being " .
 					"sent or is no longer approved."
 				);
 			}
+
+			// Claim committed (SENDING persisted)
+			// before any SMTP call.
+			$this->notifier->notifyOperationalStatus(
+				$conversationId,
+				'send',
+				'SENDING',
+				$salesMessageId
+			);
 
 			try {
 				try {
@@ -482,23 +554,39 @@ class SalesMessageService
 				} catch (
 					EmailSendConfirmedFailureException $e
 				) {
-					$this->repository->failSend(
+					if ($this->repository->failSend(
 						$salesMessageId,
 						$claimToken,
 						"Email delivery failed before " .
 						"provider acceptance.",
 						false
-					);
+					)) {
+						$this->notifier
+							->notifyOperationalStatus(
+								$conversationId,
+								'send',
+								'APPROVED',
+								$salesMessageId
+							);
+					}
 					throw $e;
 				} catch (EmailSendUncertainException $e) {
-					$this->repository->failSend(
+					if ($this->repository->failSend(
 						$salesMessageId,
 						$claimToken,
 						"Email delivery outcome is " .
 						"uncertain; manual resolution " .
 						"required.",
 						true
-					);
+					)) {
+						$this->notifier
+							->notifyOperationalStatus(
+								$conversationId,
+								'send',
+								'SEND_UNCERTAIN',
+								$salesMessageId
+							);
+					}
 					throw $e;
 				} catch (\Throwable $e) {
 					$this->repository->releaseSendLock(
@@ -530,7 +618,7 @@ class SalesMessageService
 					// failed: park as uncertain with the
 					// provider ID, never resend blindly.
 					try {
-						$this->repository->failSend(
+						if ($this->repository->failSend(
 							$salesMessageId,
 							$claimToken,
 							"Sent but local persistence " .
@@ -539,7 +627,15 @@ class SalesMessageService
 							true,
 							$providerMessageId,
 							$now
-						);
+						)) {
+							$this->notifier
+								->notifyOperationalStatus(
+									$conversationId,
+									'send',
+									'SEND_UNCERTAIN',
+									$salesMessageId
+								);
+						}
 					} catch (\Throwable $ignored) {
 						// Stale SENDING recovery will park
 						// it as SEND_UNCERTAIN.
@@ -564,6 +660,18 @@ class SalesMessageService
 				}
 
 				$sentPersisted = true;
+
+				// SENT persisted with
+				// post_send_pending = TRUE until the
+				// finalization transaction below.
+				$this->notifier
+					->notifyOperationalStatus(
+						$conversationId,
+						'send',
+						'POST_SEND_PENDING',
+						$salesMessageId
+					);
+
 				$this->repository->releaseSendLock(
 					$salesMessageId
 				);
@@ -618,6 +726,13 @@ class SalesMessageService
 					$newStage,
 					"Wait for reply"
 				);
+
+			$this->notifier->notifyOperationalStatus(
+				$conversationId,
+				'send',
+				'SENT',
+				$salesMessageId
+			);
 		} else {
 			// Short finalization transaction only;
 			// guarded updates never overwrite newer
@@ -662,6 +777,16 @@ class SalesMessageService
 						"Could not commit finalization."
 					);
 				}
+
+				// post_send_pending cleared and
+				// committed: fully finalized.
+				$this->notifier
+					->notifyOperationalStatus(
+						$conversationId,
+						'send',
+						'SENT',
+						$salesMessageId
+					);
 			} catch (\Throwable $e) {
 				if ($sql) {
 					pg_query($sql, "ROLLBACK");
@@ -1613,87 +1738,10 @@ class SalesMessageService
 				);
 
 
-			$messageContext = [];
-
-			foreach ($messages as $message) {
-				$direction =
-					(string)(
-						$message["direction"]
-							?? ''
-					);
-
-				$status =
-					(string)(
-						$message["status"]
-							?? ''
-					);
-
-
-				if (
-					$direction === "OUTBOUND" &&
-					!in_array(
-						$status,
-						[
-							"SENT",
-							"DELIVERED"
-						],
-						true
-					)
-				) {
-					continue;
-				}
-
-				if ($direction === "OUTBOUND") {
-					// A draft created before the source message
-					// but sent after it was not part of the
-					// conversation when the source arrived.
-					// Compare the effective send time, not the
-					// creation time.
-					$sentAt = $message["sent_at"] ?? null;
-					$sourceCreatedAt =
-						$sourceMessage["created_at"] ?? null;
-
-					if (
-						$sentAt !== null &&
-						$sourceCreatedAt !== null &&
-						strtotime((string)$sentAt) >
-							strtotime((string)$sourceCreatedAt)
-					) {
-						continue;
-					}
-				}
-
-
-				if (
-					$direction === "INBOUND" &&
-					$status !== "RECEIVED"
-				) {
-					continue;
-				}
-
-
-				$messageContext[] = [
-					"direction" =>
-						$direction,
-
-					"sender_type" =>
-						(string)(
-							$message["sender_type"]
-								?? ''
-						),
-
-					"subject" =>
-						$message["subject"]
-							?? null,
-
-					"message" =>
-						(string)(
-							$message["message"]
-								?? ''
-						)
-				];
-			}
-
+			$messageContext = $this->buildDraftMessageContext(
+				$messages,
+				$sourceMessage ?? null
+			);
 
 			if (empty($messageContext)) {
 				throw new \Exception(
@@ -1702,76 +1750,14 @@ class SalesMessageService
 			}
 
 
-			$context = [
-				"product" => [
-					"name" =>
-						"AllStockControl",
-
-					"verified_facts" => [
-						"AllStockControl helps companies manage inventory and stock operations from one system."
-					]
-				],
-
-				"company" => [
-					"name" =>
-						(string)(
-							$company["company_name"]
-								?? ''
-						),
-
-					"industry" =>
-						$company["industry"]
-							?? null,
-
-					"country" =>
-						$company["country"]
-							?? null,
-
-					"city" =>
-						$company["city"]
-							?? null
-				],
-
-				"contact" => [
-					"name" =>
-						$contactName,
-
-					"job_title" =>
-						$contact["job_title"]
-							?? null
-				],
-
-				"lead" => [
-					"stage" =>
-						(string)(
-							$lead["stage"]
-								?? ''
-						),
-
-					"market" =>
-						$lead["market"]
-							?? null,
-
-					"country" =>
-						$lead["country"]
-							?? null
-				],
-
-				"conversation" => [
-					"channel" =>
-						(string)(
-							$conversation["channel"]
-								?? ''
-						),
-
-					"subject" =>
-						$conversation["subject"]
-							?? null
-				],
-
-				"messages" =>
-					$messageContext
-			];
+			$context = $this->buildDraftContext(
+				$company,
+				$contactName,
+				$contact,
+				$lead,
+				$conversation,
+				$messageContext
+			);
 
 
 			$this->aiSalesAgentClient ??=
@@ -1785,6 +1771,9 @@ class SalesMessageService
 					);
 
 
+			$this->assertCompleteGeneratedMessage(
+				(string)($generatedReply["message"] ?? '')
+			);
 			$now =
 				date(
 					"Y-m-d H:i:s"
@@ -1935,6 +1924,29 @@ class SalesMessageService
             );
         }
 
+        global $sql;
+
+        // Never join, commit or roll back a transaction
+        // owned by the caller: resolution must run in
+        // its own transaction on an idle connection.
+        if (
+            $sql &&
+            pg_transaction_status($sql) !==
+                PGSQL_TRANSACTION_IDLE
+        ) {
+            throw new \RuntimeException(
+                "Manual resolution requires an idle " .
+                "database connection; a foreign " .
+                "transaction is active."
+            );
+        }
+
+        $existingMessage = $this->repository
+            ->findById($salesMessageId);
+        $conversationId = (int)(
+            $existingMessage["conversation_id"] ?? 0
+        );
+
         // An active send worker holds this lock; a
         // premature resolution cannot preempt it.
         if (
@@ -1947,8 +1959,6 @@ class SalesMessageService
                 "resolution is not allowed yet."
             );
         }
-
-        global $sql;
 
         try {
             if ($sql && !pg_query($sql, "BEGIN")) {
@@ -2036,6 +2046,20 @@ class SalesMessageService
                 throw $e;
             }
 
+            // Resolution (and its audit fields) is
+            // committed; only now announce it. A
+            // notification failure never reopens the
+            // resolution or triggers a resend.
+            if ($resolved) {
+                $this->notifier
+                    ->notifyOperationalStatus(
+                        $conversationId,
+                        'send',
+                        $wasSent ? 'SENT' : 'APPROVED',
+                        $salesMessageId
+                    );
+            }
+
             return $resolved;
         } finally {
             $this->repository->releaseSendLock(
@@ -2108,6 +2132,14 @@ class SalesMessageService
                     );
                 }
 
+                $this->notifier
+                    ->notifyOperationalStatus(
+                        $conversationId,
+                        'send',
+                        'SENT',
+                        $messageId
+                    );
+
                 $reconciled++;
             } catch (\Throwable $e) {
                 if ($sql) {
@@ -2123,7 +2155,8 @@ class SalesMessageService
 
     public function approveMessage(
 		int $salesMessageId,
-		int $approvedByUserId
+		int $approvedByUserId,
+		string $expectedUpdatedAt
 	): void {
 		if ($salesMessageId <= 0) {
 			throw new \InvalidArgumentException(
@@ -2168,7 +2201,295 @@ class SalesMessageService
 
 		$this->repository->approve(
 			$salesMessageId,
-			$approvedByUserId
+			$approvedByUserId,
+			$expectedUpdatedAt
 		);
+	}
+	public function regenerateDraft(
+		int $salesMessageId,
+		string $expectedUpdatedAt
+	): bool {
+		$draft = $this->repository->findById(
+			$salesMessageId
+		);
+		if (
+			$draft === null ||
+			!in_array(
+				$draft["status"] ?? '',
+				["PENDING_APPROVAL", "APPROVED", "DRAFT"],
+				true
+			) ||
+			(string)($draft["updated_at"] ?? '') !==
+				$expectedUpdatedAt
+		) {
+			return false;
+		}
+		$sourceId = (int)(
+			$draft["source_inbound_message_id"] ?? 0
+		);
+		$conversationId =
+			(int)$draft["conversation_id"];
+		$source = $sourceId > 0
+			? $this->repository->findById($sourceId)
+			: null;
+		if (
+			$source === null ||
+			(int)$source["conversation_id"] !==
+				$conversationId ||
+			$source["direction"] !== "INBOUND" ||
+			$source["status"] !== "RECEIVED"
+		) {
+			return false;
+		}
+		if (!$this->repository->acquireAiDraftLock(
+			$conversationId
+		)) {
+			throw new DraftGenerationLockConflictException(
+				"AI draft generation is already running."
+			);
+		}
+		try {
+			$messages = array_values(array_filter(
+				$this->getMessagesByConversation(
+					$conversationId
+				),
+				fn ($m) =>
+					$m["sales_message_id"] <= $sourceId
+			));
+			$this->aiSalesAgentClient ??=
+				new AiSalesAgentClient();
+			$conversation = $this->conversationRepository
+				->findById($conversationId) ?? [];
+			$lead = $this->leadRepository->findById(
+				(int)($conversation["sales_lead_id"] ?? 0)
+			) ?? [];
+			$this->companyRepository ??=
+				new SalesCompanyRepository();
+			$company = $this->companyRepository->findById(
+				(int)($lead["sales_company_id"] ?? 0)
+			) ?? [];
+			$this->contactRepository ??=
+				new SalesContactRepository();
+			$contact = $this->contactRepository->findById(
+				(int)($conversation["sales_contact_id"]
+					?? $lead["primary_contact_id"] ?? 0)
+			) ?? [];
+			$contactName = trim(
+				($contact["first_name"] ?? '') . ' ' .
+				($contact["last_name"] ?? '')
+			);
+			$generated = $this->aiSalesAgentClient
+				->generateReply($this->buildDraftContext(
+					$company,
+					$contactName,
+					$contact,
+					$lead,
+					$conversation,
+					$this->buildDraftMessageContext(
+					$messages,
+					$source
+				)));
+			$this->assertCompleteGeneratedMessage(
+				(string)($generated["message"] ?? '')
+			);
+			return $this->repository->editDraft(
+				$salesMessageId,
+				(string)$generated["message"],
+				$expectedUpdatedAt
+			);
+		} finally {
+			$this->repository->releaseAiDraftLock(
+				$conversationId
+			);
+		}
+	}
+
+
+	private function assertCompleteGeneratedMessage(string $message): void
+	{
+		$trimmed = trim($message);
+		// E7-030: a clearly truncated generation
+		// (e.g. "Hola Anna, much ...") must never
+		// replace a usable draft. Legitimate short
+		// replies are allowed; only empty content
+		// and trailing ellipsis truncation reject.
+		if ($trimmed === '' || str_ends_with($trimmed, '...')
+			|| str_ends_with($trimmed, "\u{2026}")) {
+			throw new \Exception(
+				'AI generated an incomplete draft.'
+			);
+		}
+	}
+
+	private function buildDraftContext(
+		array $company,
+		string $contactName,
+		array $contact,
+		array $lead,
+		array $conversation,
+		array $messageContext
+	): array {
+	return [
+		"product" => [
+			"name" =>
+				"AllStockControl",
+
+			"verified_facts" => [
+				"AllStockControl helps companies manage inventory and stock operations from one system."
+			]
+		],
+
+		"company" => [
+			"name" =>
+				(string)(
+					$company["company_name"]
+						?? ''
+				),
+
+			"industry" =>
+				$company["industry"]
+					?? null,
+
+			"country" =>
+				$company["country"]
+					?? null,
+
+			"city" =>
+				$company["city"]
+					?? null
+		],
+
+		"contact" => [
+			"name" =>
+				$contactName,
+
+			"job_title" =>
+				$contact["job_title"]
+					?? null
+		],
+
+		"lead" => [
+			"stage" =>
+				(string)(
+					$lead["stage"]
+						?? ''
+				),
+
+			"market" =>
+				$lead["market"]
+					?? null,
+
+			"country" =>
+				$lead["country"]
+					?? null
+		],
+
+		"conversation" => [
+			"channel" =>
+				(string)(
+					$conversation["channel"]
+						?? ''
+				),
+
+			"subject" =>
+				$conversation["subject"]
+					?? null
+		],
+
+		"messages" =>
+			$messageContext
+	];
+	}
+	private function buildDraftMessageContext(
+		array $messages,
+		?array $sourceMessage
+	): array {
+	$messageContext = [];
+
+	foreach ($messages as $message) {
+		$direction =
+			(string)(
+				$message["direction"]
+					?? ''
+			);
+
+		$status =
+			(string)(
+				$message["status"]
+					?? ''
+			);
+
+
+		if (
+			$direction === "OUTBOUND" &&
+			!in_array(
+				$status,
+				[
+					"SENT",
+					"DELIVERED"
+				],
+				true
+			)
+		) {
+			continue;
+		}
+
+		if ($direction === "OUTBOUND") {
+			// A draft created before the source message
+			// but sent after it was not part of the
+			// conversation when the source arrived.
+			// Compare the effective send time, not the
+			// creation time.
+			$sentAt = $message["sent_at"] ?? $message["smtp_accepted_at"] ?? $message["send_resolved_at"] ?? null; // ordering reference only, never fabricated sent_at
+			$sourceCreatedAt =
+				$sourceMessage["created_at"] ?? null;
+
+			// Manually resolved SENT (sent_at NULL) uses
+			// smtp_accepted_at/send_resolved_at only as
+			// ordering reference; legacy SENT without any
+			// reference keeps historical inclusion.
+			if (
+				$sentAt !== null &&
+				$sourceCreatedAt !== null &&
+				strtotime((string)$sentAt) >
+					strtotime((string)$sourceCreatedAt)
+			) {
+				continue;
+			}
+		}
+
+
+		if (
+			$direction === "INBOUND" &&
+			$status !== "RECEIVED"
+		) {
+			continue;
+		}
+
+
+		$messageContext[] = [
+			"direction" =>
+				$direction,
+
+			"sender_type" =>
+				(string)(
+					$message["sender_type"]
+						?? ''
+				),
+
+			"subject" =>
+				$message["subject"]
+					?? null,
+
+			"message" =>
+				(string)(
+					$message["message"]
+						?? ''
+				)
+		];
+	}
+
+
+		return $messageContext;
 	}
 }

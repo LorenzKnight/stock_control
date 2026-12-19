@@ -98,9 +98,17 @@ try {
 	// No outer transaction: the send claim must be
 	// committed before SMTP, and no rollback may ever
 	// return a possibly-sent message to APPROVED.
+	$expectedUpdatedAt =
+		$_POST["expected_updated_at"] ?? "";
+	if ($expectedUpdatedAt === "") {
+		throw new InvalidArgumentException(
+			"expected_updated_at is required."
+		);
+	}
 	$result =
 		$service->sendMessage(
-			$salesMessageId
+			$salesMessageId,
+			$expectedUpdatedAt
 		);
 
 	try {
