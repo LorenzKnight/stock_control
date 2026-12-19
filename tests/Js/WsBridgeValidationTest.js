@@ -44,10 +44,10 @@ assert.deepStrictEqual(validateNotifyPayload({type:'ai_sales.operational_status'
   {type:'ai_sales.operational_status',conversation_id:5,kind:'send',status:'SENT'});
 // ws token HMAC
 const crypto=require('crypto'); const exp=Math.floor(Date.now()/1000)+600;
-const sig=crypto.createHmac('sha256','test-secret').update('7.'+exp).digest('hex');
-assert.strictEqual(verifyWsToken(7,exp+'.'+sig),true);
-assert.strictEqual(verifyWsToken(8,exp+'.'+sig),false);
-assert.strictEqual(verifyWsToken(7,'bad'),false);
+const sig=crypto.createHmac('sha256','test-secret').update('7.'+exp+'.admin').digest('hex');
+assert.strictEqual(verifyWsToken(7,exp+'.admin.'+sig),'admin');
+assert.strictEqual(verifyWsToken(8,exp+'.admin.'+sig),null);
+assert.strictEqual(verifyWsToken(7,'bad'),null);
 assert.strictEqual(validateNotifyPayload({type:'ai_sales.operational_status',conversation_id:5,kind:'draft_job',status:'SENT'}),null);
 assert.strictEqual(validateNotifyPayload({message:'hi',notification_type:'info',link:'/x',to_user_id:'all'}).notification_type,'info');
 assert.strictEqual(validateNotifyPayload({message:'hi',link:'https://evil.example'}).link,undefined);

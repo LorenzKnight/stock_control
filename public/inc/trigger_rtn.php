@@ -23,7 +23,6 @@ function getNotifyHeaders(): array
 	$token = getenv('NOTIFY_TOKEN');
 	if ($token) {
 			$headers[] = 'X-Notify-Token: ' . $token;
-		}
 	}
 
 	return $headers;
