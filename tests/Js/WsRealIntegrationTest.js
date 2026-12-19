@@ -11,6 +11,7 @@ process.env.WS_PORT = '0'; process.env.BRIDGE_PORT = '0';
 const { app, server, wss } = require('../../public/ws-server.js');
 const WebSocket = require('../../public/node_modules/ws');
 function token(uid, scope, expOffset=600){const exp=Math.floor(Date.now()/1000)+expOffset;const sig=crypto.createHmac('sha256','test-secret').update(uid+'.'+exp+'.'+scope).digest('hex');return exp+'.'+scope+'.'+sig;}
+function tokenWithExp(uid, scope, expOffset){const exp=Math.floor(Date.now()/1000)+expOffset;const sig=crypto.createHmac('sha256','test-secret').update(uid+'.'+exp+'.'+scope).digest('hex');return {value:exp+'.'+scope+'.'+sig,exp};}
 function post(port, body, tok){return new Promise((resolve,reject)=>{const data=JSON.stringify(body);const req=http.request({host:'127.0.0.1',port,path:'/notify',method:'POST',headers:{'Content-Type':'application/json','Content-Length':Buffer.byteLength(data),...(tok?{'X-Notify-Token':tok}:{})}},res=>{let b='';res.on('data',c=>b+=c);res.on('end',()=>resolve({status:res.statusCode,body:b}));});req.on('error',reject);req.end(data);});}
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const watchdog=setTimeout(()=>{console.error('WsRealIntegrationTest timeout');process.exit(1);},30000);
@@ -65,12 +66,27 @@ try{
   // token identifies, then expires; private delivery and
   // direct_message sending must both stop.
   const shortLived=await mk();
-  shortLived.send(JSON.stringify({type:'identify',user_id:4,ws_token:token(4,'user',1)}));
-  await sleep(150);
-  r=await post(bridgePort,{type:'notification',message:'before-expiry',to_user_id:4},'test-secret'); assert.strictEqual(r.status,200);
-  await sleep(200);
-  assert(has(shortLived,'notification','before-expiry'),'identified before expiry receives');
-  await sleep(1200);
+  // 3s lifetime: integer-second exp rounding can shave up to
+  // 1s, so a 1s token may already be expired before the first
+  // delivery on a slow runner. Anchor every wait to the actual
+  // signed exp timestamp instead of fixed sleeps.
+  const shortToken=tokenWithExp(4,'user',3);
+  const waitFor=async(pred,deadlineMs,label)=>{while(!pred()){if(Date.now()>=deadlineMs)throw new Error('timeout waiting for '+label);await sleep(10);}};
+  shortLived.send(JSON.stringify({type:'identify',user_id:4,ws_token:shortToken.value}));
+  // No identify ack exists; delivery of this private event is
+  // the observable proof identification succeeded pre-expiry.
+  // Retry the post until delivered or exp approaches, so a
+  // slow identify cannot race the assertion.
+  const preExpiryDeadline=shortToken.exp*1000-250;
+  while(!has(shortLived,'notification','before-expiry')){
+    assert(Date.now()<preExpiryDeadline,'token still valid while awaiting initial delivery');
+    r=await post(bridgePort,{type:'notification',message:'before-expiry',to_user_id:4},'test-secret'); assert.strictEqual(r.status,200);
+    await waitFor(()=>has(shortLived,'notification','before-expiry'),Math.min(Date.now()+250,preExpiryDeadline),'before-expiry delivery').catch(async e=>{if(Date.now()>=preExpiryDeadline)throw e;});
+  }
+  assert(Date.now()<shortToken.exp*1000,'identified before expiry receives');
+  // Wait until the signed exp has actually passed (+margin),
+  // however long that takes from here.
+  await waitFor(()=>Date.now()>=shortToken.exp*1000+250,shortToken.exp*1000+10000,'token expiration');
   r=await post(bridgePort,{type:'notification',message:'after-expiry',to_user_id:4},'test-secret'); assert.strictEqual(r.status,200);
   shortLived.send(JSON.stringify({type:'direct_message',to_user_id:1,message:'expired-sender'}));
   await sleep(250);
