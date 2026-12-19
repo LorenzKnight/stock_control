@@ -600,6 +600,281 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		}
 	}
 
+	public function testMigrationRunnerStatusApplyChecksumAndRollback(): void
+	{
+		// Exercises the actual bin/migrate-database.sh
+		// runner (native mode, psql) against the guarded
+		// test database: --status with absent
+		// schema_migrations, --status connection failure,
+		// fresh apply, idempotent re-run, checksum
+		// mismatch abort and per-migration rollback.
+		$root = dirname(__DIR__, 3);
+		$runner = $root . '/bin/migrate-database.sh';
+		$this->assertFileExists($runner);
+
+		$envNames = [
+			'DB_HOST', 'DB_PORT', 'DB_USER', 'DB_NAME',
+			'PGPASSWORD',
+		];
+		$savedEnv = [];
+		foreach ($envNames as $name) {
+			$savedEnv[$name] = getenv($name);
+		}
+		putenv('DB_HOST=' . getenv('AI_SALES_PG_HOST'));
+		putenv('DB_PORT=' . getenv('AI_SALES_PG_PORT'));
+		putenv('DB_USER=' . getenv('AI_SALES_PG_USER'));
+		putenv('DB_NAME=' . getenv('AI_SALES_PG_DB'));
+		putenv(
+			'PGPASSWORD=' .
+			getenv('AI_SALES_PG_PASSWORD')
+		);
+
+		$run = function (
+			string $script,
+			bool $status = false
+		): array {
+			$command = 'bash ' . escapeshellarg($script) .
+				' native' . ($status ? ' --status' : '') .
+				' 2>&1; echo __EXIT__:$?';
+			$output = (string)shell_exec($command);
+			$exit = -1;
+			if (preg_match(
+				'/__EXIT__:(\d+)\s*$/',
+				$output,
+				$matches
+			)) {
+				$exit = (int)$matches[1];
+				$output = preg_replace(
+					'/__EXIT__:\d+\s*$/',
+					'',
+					$output
+				);
+			}
+			return [$exit, $output];
+		};
+
+		$tempTrees = [];
+		$makeTree = function (
+			bool $tamperMigration,
+			bool $failingSecond
+		) use ($root, $runner, &$tempTrees): string {
+			$tree = sys_get_temp_dir() .
+				'/ai-sales-runner-test-' .
+				bin2hex(random_bytes(6));
+			mkdir($tree . '/bin', 0777, true);
+			mkdir(
+				$tree . '/.conf/postgresql/migrations',
+				0777,
+				true
+			);
+			copy($runner, $tree . '/bin/migrate-database.sh');
+			$migration = file_get_contents(
+				$root .
+				'/.conf/postgresql/migrations/' .
+				'001_ai_sales_p1.sql'
+			);
+			if ($tamperMigration) {
+				$migration .= "\n-- tampered after apply\n";
+			}
+			file_put_contents(
+				$tree .
+				'/.conf/postgresql/migrations/' .
+				'001_ai_sales_p1.sql',
+				$migration
+			);
+			if ($failingSecond) {
+				file_put_contents(
+					$tree .
+					'/.conf/postgresql/migrations/' .
+					'002_runner_rollback_probe.sql',
+					"CREATE TABLE runner_rollback_probe " .
+					"(id INTEGER);\nSELECT 1 / 0;\n"
+				);
+			}
+			$tempTrees[] = $tree;
+			return $tree .
+				'/bin/migrate-database.sh';
+		};
+
+		$dropAiTables = 'DROP TABLE IF EXISTS ' .
+			'sales_ai_draft_jobs, sales_message_reads, ' .
+			'sales_messages, sales_activities, ' .
+			'sales_conversations, sales_leads, ' .
+			'sales_contacts, sales_companies CASCADE';
+
+		try {
+			// Fresh state: no AI Sales tables and no
+			// schema_migrations (core users stays).
+			pg_query(
+				self::$connection,
+				'DROP TABLE IF EXISTS schema_migrations, ' .
+				'runner_rollback_probe CASCADE'
+			);
+			pg_query(self::$connection, $dropAiTables);
+
+			// --status, absent table: PENDING + note,
+			// exit 0, and still read-only.
+			[$exit, $output] = $run($runner, true);
+			$this->assertSame(0, $exit, $output);
+			$this->assertStringContainsString(
+				'PENDING  001_ai_sales_p1.sql',
+				$output
+			);
+			$this->assertStringContainsString(
+				'schema_migrations table does not exist',
+				$output
+			);
+			$exists = pg_query(
+				self::$connection,
+				"SELECT to_regclass(" .
+				"'public.schema_migrations') IS NULL"
+			);
+			$this->assertSame(
+				't',
+				pg_fetch_result($exists, 0, 0),
+				'--status must not create schema_migrations.'
+			);
+
+			// --status, connection failure: nonzero,
+			// error shown, never reported as PENDING.
+			putenv('DB_HOST=127.0.0.1');
+			putenv('DB_PORT=55999');
+			[$exit, $output] = $run($runner, true);
+			putenv('DB_HOST=' . getenv('AI_SALES_PG_HOST'));
+			putenv('DB_PORT=' . getenv('AI_SALES_PG_PORT'));
+			$this->assertNotSame(0, $exit, $output);
+			$this->assertStringContainsString(
+				'ERROR: could not query database',
+				$output
+			);
+			$this->assertStringNotContainsString(
+				'PENDING',
+				$output
+			);
+
+			// Fresh apply through the runner.
+			[$exit, $output] = $run($runner);
+			$this->assertSame(0, $exit, $output);
+			$this->assertStringContainsString(
+				'Applying migration: 001_ai_sales_p1.sql',
+				$output
+			);
+			$row = pg_fetch_assoc(pg_query(
+				self::$connection,
+				'SELECT version, checksum ' .
+				'FROM schema_migrations'
+			));
+			$this->assertSame(
+				'001_ai_sales_p1.sql',
+				$row['version']
+			);
+			$this->assertSame(64, strlen($row['checksum']));
+			$jobs = pg_query(
+				self::$connection,
+				"SELECT to_regclass(" .
+				"'public.sales_ai_draft_jobs') IS NOT NULL"
+			);
+			$this->assertSame(
+				't',
+				pg_fetch_result($jobs, 0, 0)
+			);
+
+			// Idempotent re-run and APPLIED status.
+			[$exit, $output] = $run($runner);
+			$this->assertSame(0, $exit, $output);
+			$this->assertStringContainsString(
+				'Already applied: 001_ai_sales_p1.sql',
+				$output
+			);
+			$count = pg_query(
+				self::$connection,
+				'SELECT count(*) FROM schema_migrations'
+			);
+			$this->assertSame(
+				'1',
+				pg_fetch_result($count, 0, 0)
+			);
+			[$exit, $output] = $run($runner, true);
+			$this->assertSame(0, $exit, $output);
+			$this->assertStringContainsString(
+				'APPLIED  001_ai_sales_p1.sql',
+				$output
+			);
+
+			// Checksum mismatch: changed file for an
+			// applied migration aborts, nonzero.
+			[$exit, $output] = $run($makeTree(true, false));
+			$this->assertNotSame(0, $exit, $output);
+			$this->assertStringContainsString(
+				'different checksum',
+				$output
+			);
+
+			// Rollback: a failing migration leaves
+			// neither its table nor its
+			// schema_migrations row behind.
+			[$exit, $output] = $run($makeTree(false, true));
+			$this->assertNotSame(0, $exit, $output);
+			$probe = pg_query(
+				self::$connection,
+				"SELECT to_regclass(" .
+				"'public.runner_rollback_probe') IS NULL"
+			);
+			$this->assertSame(
+				't',
+				pg_fetch_result($probe, 0, 0),
+				'Failed migration must roll back completely.'
+			);
+			$count = pg_query(
+				self::$connection,
+				'SELECT count(*) FROM schema_migrations ' .
+				"WHERE version LIKE '002_%'"
+			);
+			$this->assertSame(
+				'0',
+				pg_fetch_result($count, 0, 0)
+			);
+		} finally {
+			foreach ($tempTrees as $tree) {
+				foreach ([
+					'/bin/migrate-database.sh',
+					'/.conf/postgresql/migrations/' .
+						'001_ai_sales_p1.sql',
+					'/.conf/postgresql/migrations/' .
+						'002_runner_rollback_probe.sql',
+				] as $file) {
+					if (file_exists($tree . $file)) {
+						unlink($tree . $file);
+					}
+				}
+				@rmdir($tree . '/.conf/postgresql/migrations');
+				@rmdir($tree . '/.conf/postgresql');
+				@rmdir($tree . '/.conf');
+				@rmdir($tree . '/bin');
+				@rmdir($tree);
+			}
+			foreach ($savedEnv as $name => $value) {
+				putenv($value === false
+					? $name
+					: $name . '=' . $value);
+			}
+			// Restore the dump schema for the
+			// remaining tests, whatever happened.
+			pg_query(
+				self::$connection,
+				'DROP TABLE IF EXISTS schema_migrations, ' .
+				'runner_rollback_probe CASCADE'
+			);
+			pg_query(self::$connection, $dropAiTables);
+			$dump = file_get_contents(
+				$root . '/.conf/postgresql/postgresql-dump.sql'
+			);
+			if ($dump !== false) {
+				pg_query(self::$connection, $dump);
+			}
+		}
+	}
+
 	public function testUniquePartialIndexRejectsSecondDraftForSameSource(): void
 	{
 		$conversationId = $this->insertConversation();
@@ -1072,6 +1347,104 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 		$this->assertSame(
 			'COMPLETED',
+			$this->jobRow($sourceId)['status']
+		);
+	}
+
+	public function testDiscardedDraftStopsProcessingAndAbandonedRecovery(): void
+	{
+		$messages = new \App\AiSales\SalesMessageRepository();
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+
+		// Claim first, then discard: the PROCESSING job
+		// must end FAILED/draft_discarded and the old
+		// worker must not complete or fail it afterwards.
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId,
+			$sourceId
+		);
+		$jobs->enqueue($sourceId);
+		$claimed = $jobs->claimNext('worker-a');
+		$this->assertSame('PROCESSING', $claimed['status']);
+
+		$this->assertTrue($messages->discardDraft(
+			$draftId,
+			$this->versionOf($draftId)
+		));
+		$row = $this->jobRow($sourceId);
+		$this->assertSame('FAILED', $row['status']);
+		$this->assertSame(
+			'draft_discarded',
+			$row['last_error']
+		);
+		$this->assertNull($row['claim_token']);
+		$this->assertFalse(
+			$jobs->markCompleted($sourceId, 'worker-a')
+		);
+		$this->assertNull($jobs->recordFailure(
+			$sourceId,
+			'worker-a',
+			'late failure'
+		));
+		$this->assertNull($jobs->claimNext('worker-b'));
+
+		// Abandoned PROCESSING with an already discarded
+		// draft (e.g. discarded before this guard
+		// existed): recovery must not resurrect it to
+		// PENDING, consume an attempt, allow manual
+		// retry, or let the processor generate.
+		$sourceId = $this->insertInbound($conversationId);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId,
+			$sourceId
+		);
+		$jobs->enqueue($sourceId);
+		$jobs->claimNext('abandoned-worker');
+		pg_query_params(
+			self::$connection,
+			"UPDATE sales_messages SET status = 'DISCARDED' " .
+			'WHERE sales_message_id = $1',
+			[$draftId]
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_ai_draft_jobs SET ' .
+			'claimed_at = CURRENT_TIMESTAMP - ' .
+			"INTERVAL '2 hours' WHERE " .
+			'source_inbound_message_id = $1',
+			[$sourceId]
+		);
+
+		$this->assertSame(1, $jobs->recoverAbandoned());
+		$row = $this->jobRow($sourceId);
+		$this->assertSame(
+			'FAILED',
+			$row['status'],
+			'Recovery must not resurrect a discarded draft.'
+		);
+		$this->assertSame(
+			'draft_discarded',
+			$row['last_error']
+		);
+		$this->assertSame('0', $row['attempts']);
+		$this->assertFalse($jobs->retryFailed($sourceId));
+
+		$service = $this->createMock(
+			\App\AiSales\SalesMessageService::class
+		);
+		$service->expects($this->never())
+			->method('generateAiDraft');
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			$messages,
+			$service
+		);
+		$stats = $processor->process(10);
+		$this->assertSame(0, $stats['processed']);
+		$this->assertSame(
+			'FAILED',
 			$this->jobRow($sourceId)['status']
 		);
 	}

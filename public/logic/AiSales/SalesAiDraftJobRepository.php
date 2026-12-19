@@ -159,6 +159,12 @@ class SalesAiDraftJobRepository
      * outcome is recorded cannot loop forever: after
      * MAX_ATTEMPTS the job ends FAILED.
      *
+     * A discarded draft is terminal here too: an abandoned
+     * PROCESSING job whose draft was discarded ends
+     * FAILED/draft_discarded instead of returning to
+     * PENDING, so recovery can never resurrect or
+     * regenerate it.
+     *
      * The stale threshold (900s) is far above the AI
      * client timeout (30s curl, 5s connect), so a live
      * worker is never recovered while generating; the
@@ -172,6 +178,14 @@ class SalesAiDraftJobRepository
             $this->connection(),
             "UPDATE sales_ai_draft_jobs AS job
              SET attempts = CASE
+                     WHEN EXISTS (
+                         SELECT 1
+                         FROM sales_messages draft
+                         WHERE draft.source_inbound_message_id
+                               = job.source_inbound_message_id
+                           AND draft.status = 'DISCARDED'
+                     )
+                     THEN attempts
                      WHEN EXISTS (
                          SELECT 1
                          FROM sales_messages draft
@@ -196,6 +210,14 @@ class SalesAiDraftJobRepository
                      WHEN EXISTS (
                          SELECT 1
                          FROM sales_messages draft
+                         WHERE draft.source_inbound_message_id
+                               = job.source_inbound_message_id
+                           AND draft.status = 'DISCARDED'
+                     )
+                     THEN 'FAILED'
+                     WHEN EXISTS (
+                         SELECT 1
+                         FROM sales_messages draft
                          JOIN sales_messages source
                            ON source.sales_message_id =
                               job.source_inbound_message_id
@@ -216,7 +238,17 @@ class SalesAiDraftJobRepository
                      ELSE 'PENDING'
                  END,
                  next_attempt_at = CURRENT_TIMESTAMP,
-                 last_error = 'Recovered abandoned job.',
+                 last_error = CASE
+                     WHEN EXISTS (
+                         SELECT 1
+                         FROM sales_messages draft
+                         WHERE draft.source_inbound_message_id
+                               = job.source_inbound_message_id
+                           AND draft.status = 'DISCARDED'
+                     )
+                     THEN 'draft_discarded'
+                     ELSE 'Recovered abandoned job.'
+                 END,
                  claimed_at = NULL,
                  claim_token = NULL,
                  updated_at = CURRENT_TIMESTAMP

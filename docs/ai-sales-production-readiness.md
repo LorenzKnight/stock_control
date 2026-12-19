@@ -11,15 +11,30 @@ de migraciones procede de `feature/database-migrations`
 (`232e3247d3be081b0ec2e11bf5b3cce2e971184e`), completada contra
 el esquema final de P1.
 
-## Componentes
+## Componentes: verificado vs no verificado
 
-| Componente | Proceso | Notas |
+Verificado en este repositorio (código y `docker-compose.yml`):
+
+| Componente | Proceso (repo/compose) | Notas |
 |---|---|---|
-| Web PHP | Apache (producción) / nginx+php-fpm (compose) | Lee `.env` en la raíz del repo |
-| Scheduler | `php bin/process-sales-inbox.php` cada 60 s | Sync IMAP + jobs de borrador + recuperación; flock propio, exit code 0/1 |
-| Agente Python | `uvicorn app.main:app` (FastAPI) | Solo localhost/red interna; token Bearer obligatorio |
-| WebSocket | `node public/ws-server.js` | WS 3001 + bridge HTTP 3002, ambos en 127.0.0.1 tras el proxy |
-| PostgreSQL | 14 en CI/compose | Migraciones versionadas, ver abajo |
+| Web PHP | nginx + php-fpm en compose (`nginx`, `php`) | Lee `.env` en la raíz del repo |
+| Scheduler | servicio compose `ai-sales-scheduler`: loop de 60 s con `php bin/process-sales-inbox.php` | Sync IMAP + jobs de borrador + recuperación; flock propio, exit code 0/1 |
+| Agente Python | servicio compose `ai-sales-agent` (FastAPI), publicado solo en `127.0.0.1:8010` → 8000 | Token Bearer obligatorio |
+| WebSocket | `node public/ws-server.js`; defaults del código: WS `127.0.0.1:3001`, bridge HTTP `127.0.0.1:3002` | En compose, PHP alcanza el bridge vía `host.docker.internal:3002` |
+| PostgreSQL | servicio compose `postgres-db` (`postgres:14.1-alpine`, host `5435` → 5432); CI usa PostgreSQL 14 | Migraciones versionadas, ver abajo |
+
+**No verificado** (no consta en este repositorio y no debe
+asumirse): el servidor web de producción (¿Apache, nginx u
+otro?), cómo se ejecutan en producción el scheduler, el
+agente Python y el WebSocket (¿systemd, cron, compose, otro
+supervisor?), sus rutas/usuarios/puertos reales, si hay un
+proxy inverso delante del WebSocket y con qué configuración,
+la versión y ubicación de PostgreSQL en producción, y el
+contenido de `deploy-allstock.sh` (ver su sección). Antes de
+desplegar, Lorenz debe confirmar esa topología real; los
+ejemplos de systemd/cron y las URLs de healthcheck de esta
+guía son plantillas basadas en compose/defaults del código,
+no una descripción del servidor.
 
 La aprobación humana antes de enviar correo comercial sigue
 siendo obligatoria; el scheduler nunca envía correo, solo
@@ -39,20 +54,41 @@ recupera envíos inciertos a `SEND_UNCERTAIN`.
   huérfanos/estados inválidos en un preflight que aborta con
   conteos (sin contenido de mensajes) y crea índices únicos y
   constraints con los mismos nombres que el dump.
-- `bin/migrate-database.sh`: runner. Cada migración corre en su
+- `bin/migrate-database.sh`: runner, compatible con Bash 3.2
+  (el `/bin/bash` de macOS; sin arrays asociativos ni otros
+  constructos de Bash 4+). Cada migración corre en su
   propia transacción junto a su fila en `schema_migrations`
   (versión + checksum SHA-256); un fallo revierte esa migración
   completa y detiene el proceso. Un advisory lock de sesión
   serializa runners concurrentes. Si el checksum de una
   migración ya aplicada cambió, el runner aborta. Reejecutar
   sin pendientes es un no-op. No hay down migrations.
+  `--status` es de solo lectura y distingue: fallo de
+  conexión/consulta → error visible y exit code distinto de
+  cero (nunca se reporta como pendiente); tabla
+  `schema_migrations` ausente → todas `PENDING` con nota
+  explicativa y exit 0, sin crear la tabla.
+- Validación del runner contra PostgreSQL real: el test de
+  integración `testMigrationRunnerStatusApplyChecksumAndRollback`
+  (suite `phpunit.integration.xml`, la que ejecuta CI) invoca
+  el runner de verdad — status sin tabla, status con fallo de
+  conexión, aplicación en base sin tablas AI Sales,
+  idempotencia, aborto por checksum y rollback de una
+  migración que falla — y
+  `tests/Shell/migrate-database-test.sh` repite esos escenarios
+  como script independiente para host/CI (mismas guardas:
+  `AI_SALES_PG_TESTS=1`, base exacta `allstockcontrol_test`,
+  host local; restaura el esquema del dump al terminar).
+  Invocarlo con `bash tests/Shell/migrate-database-test.sh`
+  y las variables `AI_SALES_PG_*` del encabezado del script.
 
 ```bash
 # Estado sin escribir nada
 bash bin/migrate-database.sh native --status
 bash bin/migrate-database.sh docker --status
 
-# Aplicar (producción: modo native contra la BD real)
+# Aplicar en modo native (host con psql y acceso a la BD;
+# si eso describe el servidor de producción está sin verificar)
 DB_HOST=127.0.0.1 DB_PORT=5432 DB_USER=<usuario> DB_NAME=<bd> \
   bash bin/migrate-database.sh native
 
@@ -161,10 +197,13 @@ se versiona). Puntos críticos:
 - WebSocket: `NOTIFY_TOKEN` idéntico en PHP y en
   `public/ws-server.js`; sin token, bridge e identificación WS
   fallan cerrados. `NODE_ENV=production` desactiva CORS abierto.
-  `WS_HOST`/`BRIDGE_HOST` en `127.0.0.1` tras Apache/Nginx
-  (proxy `wss://` hacia 3001); el bridge 3002 solo debe ser
-  alcanzable desde PHP (`AI_SALES_WS_BRIDGE_URL=
-  http://127.0.0.1:3002/notify`), nunca desde internet.
+  Defaults del código: `WS_HOST`/`BRIDGE_HOST` en `127.0.0.1`,
+  puertos 3001/3002. Si en producción hay un proxy inverso
+  (p. ej. `wss://` hacia 3001) está sin verificar: confirmarlo
+  antes de asumirlo. El bridge solo debe ser alcanzable desde
+  PHP (`AI_SALES_WS_BRIDGE_URL` según la topología real;
+  en compose es `http://host.docker.internal:3002/notify`),
+  nunca desde internet.
 - Buzón: `IMAP_*`, `SMTP_*`, `AI_SALES_FROM_EMAIL/NAME`.
   `IMAP_VALIDATE_CERT=1` en producción.
 
@@ -172,23 +211,29 @@ se versiona). Puntos críticos:
 
 En compose ya existe el servicio `ai-sales-scheduler` (loop de
 60 s, `restart: unless-stopped`, logs con rotación, depende de
-PostgreSQL healthy). En el host de producción (Apache), usar
-systemd o cron; el script ya se protege con flock y devuelve
-exit code distinto de cero si alguna parte del ciclo falló
-(mailbox y jobs fallan de forma independiente).
+PostgreSQL healthy). Cómo corre el scheduler en producción
+está **sin verificar**; si el host real usa systemd o cron,
+las plantillas siguientes sirven de punto de partida
+sustituyendo usuario, ruta del repo y ruta de PHP por los
+reales (comprobar con `command -v php` en el servidor). El
+script ya se protege con flock y devuelve exit code distinto
+de cero si alguna parte del ciclo falló (mailbox y jobs
+fallan de forma independiente).
 
 ```ini
 # /etc/systemd/system/ai-sales-scheduler.service
 [Unit]
 Description=AllStockControl AI Sales scheduler
-After=network-online.target postgresql.service
+# Solo si PostgreSQL corre como servicio systemd local
+# (sin verificar); si no, dejar network-online.target.
+After=network-online.target
 
 [Service]
 Type=oneshot
-User=www-data
-WorkingDirectory=/var/www/allstockcontrol
+User=<usuario-del-servicio>
+WorkingDirectory=<ruta-del-repo>
 Environment=APP_ENV=production
-ExecStart=/usr/bin/php bin/process-sales-inbox.php
+ExecStart=<ruta-de-php> bin/process-sales-inbox.php
 ```
 
 ```ini
@@ -205,9 +250,10 @@ Unit=ai-sales-scheduler.service
 WantedBy=timers.target
 ```
 
-Alternativa cron: `* * * * * cd /var/www/allstockcontrol &&
-APP_ENV=production php bin/process-sales-inbox.php >>
-var/log/ai-sales-scheduler.log 2>&1` con logrotate semanal.
+Alternativa cron (plantilla, rutas sin verificar):
+`* * * * * cd <ruta-del-repo> && APP_ENV=production php
+bin/process-sales-inbox.php >> var/log/ai-sales-scheduler.log
+2>&1` con logrotate semanal.
 
 Comportamiento ante estados límite (ya implementado y probado):
 
@@ -217,9 +263,14 @@ Comportamiento ante estados límite (ya implementado y probado):
   3 intentos. El worker antiguo no puede sobrescribir el
   resultado (claim token).
 - Borrador descartado por el usuario: el job termina
-  `FAILED` con `last_error='draft_discarded'`, nunca se
-  regenera y el reintento manual queda bloqueado. Es un estado
-  esperado, no una alarma.
+  `FAILED` con `last_error='draft_discarded'` también si ya
+  estaba `PROCESSING` (descartar limpia el claim token y el
+  worker antiguo ya no puede completarlo), nunca se regenera
+  y el reintento manual queda bloqueado. Un job `PROCESSING`
+  abandonado cuyo borrador ya estaba descartado se recupera
+  directamente a `FAILED`/`draft_discarded`, sin volver a
+  `PENDING` ni consumir intento. Es un estado esperado, no
+  una alarma.
 - `SEND_UNCERTAIN`: nunca se reintenta automáticamente;
   requiere resolución manual auditada en la UI.
 
@@ -236,25 +287,37 @@ SELECT count(*) FROM sales_ai_draft_jobs
  WHERE status = 'FAILED' AND COALESCE(last_error,'') <> 'draft_discarded';
 ```
 
-Además: `curl -fsS http://127.0.0.1:8010/health` (agente),
-`curl -fsS http://127.0.0.1:3002/health` (bridge WS; ojo: el
-health del bridge vive en el puerto bridge, no en el WS),
-`systemctl status ai-sales-scheduler.timer` o el log del
-servicio compose, y espacio en disco de logs/backups.
+Además, healthchecks según la topología real (URLs de
+ejemplo basadas en compose/defaults, sin verificar en
+producción): `curl -fsS http://127.0.0.1:8010/health`
+(agente, mapeo compose) y `curl -fsS
+http://127.0.0.1:3002/health` (bridge WS; ojo: el health del
+bridge vive en el puerto bridge, no en el WS), el estado del
+mecanismo real del scheduler (timer systemd, cron o log del
+servicio compose) y espacio en disco de logs/backups.
 
 ## Secuencia de despliegue propuesta
 
+Secuencia lógica; los comandos concretos de parada/arranque
+dependen de la topología real de producción, que está sin
+verificar (ver «Componentes» y `deploy-allstock.sh`).
+
 1. Backup verificado (arriba) + preflight en verde.
-2. Detener scheduler (timer/servicio) para que no procese jobs
-   durante la migración. La web puede seguir si la ventana es
-   corta; si no, modo mantenimiento.
-3. Actualizar código al commit aprobado, `composer install
-   --no-dev`, `npm ci --ignore-scripts` en `public/` si cambió
-   el WS, reconstruir/reiniciar el agente Python.
+2. Detener el scheduler (por su mecanismo real) para que no
+   procese jobs durante la migración. Si la web puede seguir
+   durante la ventana depende del servidor real; si no, modo
+   mantenimiento.
+3. Actualizar código al commit aprobado e instalar
+   dependencias según cómo corra cada componente en el
+   servidor (p. ej. `composer install --no-dev`,
+   `npm ci --ignore-scripts` en `public/` si cambió el WS,
+   reconstruir/reiniciar el agente Python).
 4. `bash bin/migrate-database.sh native --status` y después
-   sin `--status`. Verificar `schema_migrations`.
-5. Reiniciar WS con `NODE_ENV=production` y el mismo
-   `NOTIFY_TOKEN`; comprobar `/health` de agente y bridge.
+   sin `--status` (modo `docker` si la BD real corre en
+   compose). Verificar `schema_migrations`.
+5. Reiniciar el WS con `NODE_ENV=production` y el mismo
+   `NOTIFY_TOKEN`; comprobar `/health` de agente y bridge en
+   sus puertos reales.
 6. Smoke sin correo real: `php bin/process-sales-inbox.php
    --dry-run` (conecta IMAP en lectura, no registra mensajes
    ni genera jobs), login web, token WS (`get_ws_token.php`),
@@ -263,13 +326,15 @@ servicio compose, y espacio en disco de logs/backups.
 7. Arrancar el scheduler y vigilar el primer ciclo completo y
    las consultas de monitoreo durante al menos 15 min.
 
-## `deploy-allstock.sh`: supuestos y bloqueo
+## `deploy-allstock.sh`: sin verificar (bloqueo)
 
-El script `/home/lorenz/deploy-allstock.sh` vive en el servidor
-de Lorenz y **no es accesible desde este entorno**, así que PR G
-no lo modifica ni puede verificar su contenido. Supuestos que
-debe cumplir para ser compatible con este despliegue; Lorenz
-debe confirmarlos o pegar el script para revisarlo:
+El script `deploy-allstock.sh` del servidor de Lorenz **no es
+accesible desde este entorno** y su contenido está **sin
+verificar**: PR G no lo modifica, no afirma nada sobre lo que
+hace hoy y ninguna parte de esta guía debe leerse como si el
+script ya cumpliera lo siguiente. Son requisitos que debería
+cumplir para ser compatible con este despliegue; Lorenz debe
+confirmarlos uno a uno o compartir el script para revisarlo:
 
 - `set -euo pipefail` y aborta ante cualquier paso fallido.
 - Hace backup verificado **antes** de migrar y no reaplica

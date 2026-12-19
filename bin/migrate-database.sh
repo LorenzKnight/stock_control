@@ -11,6 +11,14 @@
 #   bash bin/migrate-database.sh docker --status
 #   bash bin/migrate-database.sh native --status
 #
+# Compatible with Bash 3.2 (macOS /bin/bash): no associative
+# arrays or other Bash 4+ constructs are used.
+#
+# --status is read-only and distinguishes a database
+# connection/query failure (error shown, nonzero exit) from
+# an absent schema_migrations table (all migrations PENDING,
+# with an explanatory note, exit 0).
+#
 # Environment (native mode; docker mode uses the compose service):
 #   DB_HOST (default 127.0.0.1), DB_PORT (default 5432),
 #   DB_USER (default admin), DB_NAME (default stock_control_db).
@@ -88,7 +96,9 @@ fi
 
 # Validate filenames and reject duplicate numeric prefixes before
 # touching the database.
-declare -A SEEN_PREFIXES=()
+# Bash 3.2 has no associative arrays: keep seen prefixes in
+# a space-delimited string (prefixes are digits only).
+SEEN_PREFIXES=" "
 for file in "${MIGRATION_FILES[@]}"; do
 	version="$(basename "$file")"
 	if [[ ! "$version" =~ ^([0-9]+)_[a-zA-Z0-9_]+\.sql$ ]]; then
@@ -96,11 +106,13 @@ for file in "${MIGRATION_FILES[@]}"; do
 		exit 1
 	fi
 	prefix="${BASH_REMATCH[1]}"
-	if [[ -n "${SEEN_PREFIXES[$prefix]:-}" ]]; then
-		echo "Duplicate migration prefix: $prefix" >&2
-		exit 1
-	fi
-	SEEN_PREFIXES[$prefix]="$version"
+	case "$SEEN_PREFIXES" in
+		*" $prefix "*)
+			echo "Duplicate migration prefix: $prefix" >&2
+			exit 1
+			;;
+	esac
+	SEEN_PREFIXES="$SEEN_PREFIXES$prefix "
 done
 
 checksum_of() {
@@ -115,10 +127,49 @@ checksum_of() {
 }
 
 if [[ "$ACTION" == "--status" ]]; then
-	# Read-only: never creates schema_migrations.
-	applied="$("${PSQL[@]}" -X -At -v ON_ERROR_STOP=1 -c "
-		SELECT version || ' ' || COALESCE(checksum, '')
-		FROM schema_migrations ORDER BY version;" 2>/dev/null || true)"
+	# Read-only: never creates schema_migrations. A
+	# connection/query failure is an error (shown, nonzero
+	# exit); only an absent schema_migrations table means
+	# "everything is pending".
+	if ! table_exists="$("${PSQL[@]}" -X -At -v ON_ERROR_STOP=1 -c "
+		SELECT to_regclass('public.schema_migrations')
+			IS NOT NULL;" 2>&1)"; then
+		echo "ERROR: could not query database for migration status:" >&2
+		echo "$table_exists" >&2
+		exit 1
+	fi
+	applied=""
+	if [[ "$table_exists" == "f" ]]; then
+		echo "Note: schema_migrations table does not exist yet; no migration has been applied."
+	elif [[ "$table_exists" == "t" ]]; then
+		# Older schema_migrations tables may lack the
+		# checksum column (the runner adds it on apply);
+		# report those rows as applied without checksum.
+		if ! has_checksum="$("${PSQL[@]}" -X -At -v ON_ERROR_STOP=1 -c "
+			SELECT EXISTS (
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema = 'public'
+				  AND table_name = 'schema_migrations'
+				  AND column_name = 'checksum'
+			);" 2>&1)"; then
+			echo "ERROR: could not query database for migration status:" >&2
+			echo "$has_checksum" >&2
+			exit 1
+		fi
+		if [[ "$has_checksum" == "t" ]]; then
+			status_sql="SELECT version || ' ' || COALESCE(checksum, '') FROM schema_migrations ORDER BY version;"
+		else
+			status_sql="SELECT version || ' ' FROM schema_migrations ORDER BY version;"
+		fi
+		if ! applied="$("${PSQL[@]}" -X -At -v ON_ERROR_STOP=1 -c "$status_sql" 2>&1)"; then
+			echo "ERROR: could not query database for migration status:" >&2
+			echo "$applied" >&2
+			exit 1
+		fi
+	else
+		echo "ERROR: unexpected response checking schema_migrations: $table_exists" >&2
+		exit 1
+	fi
 	for file in "${MIGRATION_FILES[@]}"; do
 		version="$(basename "$file")"
 		checksum="$(checksum_of "$file")"
