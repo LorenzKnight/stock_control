@@ -119,7 +119,7 @@ async def generate_reply(
     except Exception as error:
         raise HTTPException(
             status_code=500,
-            detail=str(error),
+            detail="AI Sales agent request failed.",
         ) from error
 
 
@@ -155,7 +155,7 @@ async def generate_outreach(
     except Exception as error:
         raise HTTPException(
             status_code=500,
-            detail=str(error),
+            detail="AI Sales agent request failed.",
         ) from error
 
 
@@ -185,7 +185,7 @@ async def discover_companies(
     except Exception as error:
         raise HTTPException(
             status_code=500,
-            detail=str(error),
+            detail="AI Sales agent request failed.",
         ) from error
 
 
@@ -214,7 +214,7 @@ async def research_company(
     except Exception as error:
         raise HTTPException(
             status_code=500,
-            detail=str(error),
+            detail="AI Sales agent request failed.",
         ) from error
 
 
@@ -244,7 +244,7 @@ async def qualify_company(
     except Exception as error:
         raise HTTPException(
             status_code=500,
-            detail=str(error),
+            detail="AI Sales agent request failed.",
         ) from error
 
 
@@ -274,5 +274,5 @@ async def find_company_contacts(
     except Exception as error:
         raise HTTPException(
             status_code=500,
-            detail=str(error),
+            detail="AI Sales agent request failed.",
         ) from error

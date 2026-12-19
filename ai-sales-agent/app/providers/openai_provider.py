@@ -52,6 +52,8 @@ class OpenAIProvider(AIProvider):
             text_format=SalesReply,
         )
 
+        if getattr(response, 'status', None) == 'incomplete':
+            raise RuntimeError('AI provider truncated the response (incomplete).')
         reply = response.output_parsed
 
         if reply is None:

@@ -50,9 +50,13 @@ wss.on('connection', function connection(ws, req) {
 		}
 
 		// 🔐 IDENTIFICAR USUARIO
-		if (data.type === 'identify' && data.user_id) {
-			ws.userId = Number(data.user_id);
-			ws.aiSalesAuthorized = verifyWsToken(ws.userId, data.ws_token); ws.aiSalesAuthExp = ws.aiSalesAuthorized ? Number(String(data.ws_token).split('.')[0])*1000 : 0;
+		if (data.type === 'identify') {
+			const uid = Number(data.user_id);
+			const scope = Number.isInteger(uid) && uid > 0 ? verifyWsToken(uid, data.ws_token) : null;
+			if (!scope) { ws.userId = null; ws.aiSalesAuthorized = false; ws.aiSalesAuthExp = 0; return; }
+			ws.userId = uid;
+			ws.aiSalesAuthorized = scope === 'admin';
+			ws.aiSalesAuthExp = Number(String(data.ws_token).split('.')[0]) * 1000;
 			return;
 		}
 
@@ -80,12 +84,14 @@ wss.on('connection', function connection(ws, req) {
 const AI_SALES_KINDS = ['draft_job', 'send'];
 const AI_SALES_STATUSES = ['PENDING','PROCESSING','COMPLETED','FAILED','SENDING','SEND_UNCERTAIN','POST_SEND_PENDING','SENT','APPROVED'];
 function verifyWsToken(userId, token) {
-	if (!NOTIFY_TOKEN) return false; // fail closed
-	if (!token || typeof token !== 'string') return false;
-	const [exp, sig] = token.split('.');
-	if (!exp || !sig || Number(exp) * 1000 < Date.now()) return false;
-	const expected = crypto.createHmac('sha256', NOTIFY_TOKEN).update(userId + '.' + exp).digest('hex');
-	try { return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected)); } catch (e) { return false; }
+	if (!NOTIFY_TOKEN) return null; // fail closed
+	if (!token || typeof token !== 'string') return null;
+	const parts = token.split('.');
+	if (parts.length !== 3) return null;
+	const [exp, scope, sig] = parts;
+	if (!['user','admin'].includes(scope) || !/^\d+$/.test(exp) || Number(exp) * 1000 < Date.now()) return null;
+	const expected = crypto.createHmac('sha256', NOTIFY_TOKEN).update(userId + '.' + exp + '.' + scope).digest('hex');
+	try { return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected)) ? scope : null; } catch (e) { return null; }
 }
 function validateNotifyPayload(body) {
 	if (!body || typeof body !== 'object') return null;
@@ -127,7 +133,7 @@ function broadcastNotification(payload) {
 	clients.forEach(client => {
 		if (client.readyState !== WebSocket.OPEN) return;
 		if (aiSales && (!client.aiSalesAuthorized || !client.aiSalesAuthExp || client.aiSalesAuthExp < Date.now())) { client.aiSalesAuthorized=false; return; }
-		if (!aiSales && payload.to_user_id && payload.to_user_id!=='all' && !(Array.isArray(payload.to_user_id)?payload.to_user_id.map(Number).includes(client.userId):client.userId===Number(payload.to_user_id))) return;
+		if (!aiSales && payload.to_user_id && payload.to_user_id!=='all' && (!client.userId || !client.aiSalesAuthExp || client.aiSalesAuthExp < Date.now() || !(Array.isArray(payload.to_user_id)?payload.to_user_id.map(Number).includes(client.userId):client.userId===Number(payload.to_user_id)))) return;
 		client.send(JSON.stringify(payload));
 	});
 }

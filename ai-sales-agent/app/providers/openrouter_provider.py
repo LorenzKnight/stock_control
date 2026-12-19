@@ -74,6 +74,8 @@ class OpenRouterProvider(AIProvider):
         )
 
 
+        if getattr(response.choices[0], 'finish_reason', None) == 'length':
+            raise RuntimeError('AI provider truncated the response (finish_reason=length).')
         content = (
             response.choices[0]
             .message
@@ -147,6 +149,8 @@ class OpenRouterProvider(AIProvider):
         )
 
 
+        if getattr(response.choices[0], 'finish_reason', None) == 'length':
+            raise RuntimeError('AI provider truncated the response (finish_reason=length).')
         content = (
             response.choices[0]
             .message
