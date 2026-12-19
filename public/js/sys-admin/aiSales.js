@@ -6,13 +6,13 @@ if(!document.getElementById('ai-sales-e76-styles')){const s=document.createEleme
 .ai-sales-draft-toolbar__secondary button{flex:1 1 120px}
 .ai-sales-draft-toolbar button[disabled]{opacity:.45;cursor:not-allowed;filter:grayscale(.4)}
 .ai-sales-draft-editor{font-family:inherit;text-align:left;white-space:pre-wrap;line-height:1.5;padding:12px;width:100%;box-sizing:border-box}
-.ai-sales-operational-panel{display:block;width:100%;box-sizing:border-box;border-radius:12px;padding:14px;margin-top:10px;border:1px solid var(--gray-300,#d1d5db);background:var(--gray-50,#f9fafb);color:inherit;font-size:14px;line-height:1.45;overflow-wrap:anywhere}
+.ai-sales-operational-panel{display:block;width:100%;box-sizing:border-box;border-radius:12px;padding:14px;margin-top:10px;border:1px solid var(--gray-300,#d1d5db);background:var(--gray-50,#f9fafb);color:inherit;font-size:12px;line-height:1.4;overflow-wrap:anywhere}
 .ai-sales-operational-panel--warning{background:#fffbeb;border-color:#f59e0b}
 .ai-sales-operational-panel--error{background:#fef2f2;border-color:#ef4444}
 .ai-sales-operational-panel--info{background:#eff6ff;border-color:#3b82f6}
-.ai-sales-operational-panel__title{font-weight:700;margin-bottom:6px}
-.ai-sales-operational-panel__metadata{display:grid;gap:4px;margin:8px 0}
-.ai-sales-operational-panel__error{overflow-wrap:anywhere;white-space:pre-wrap}
+.ai-sales-operational-panel__title{font-size:13px;font-weight:600;margin-bottom:4px}
+.ai-sales-operational-panel__metadata{display:grid;gap:2px;margin:6px 0;font-size:12px}
+.ai-sales-operational-panel__error{font-size:12px;overflow-wrap:anywhere;white-space:pre-wrap}
 .ai-sales-operational-panel__actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
 .ai-sales-operational-panel__actions button{flex:1 1 140px;max-width:100%}
 .ai-sales-stale-alert{display:block;width:100%;box-sizing:border-box;white-space:normal;overflow-wrap:anywhere}
@@ -4446,7 +4446,7 @@ function aiSalesModal({title, message, confirmLabel, cancelLabel, withEvidence})
 		overlay.className = 'delete-modal-overlay';
 		overlay.innerHTML = `<div class="delete-modal-box" role="dialog" aria-modal="true">
 			<h3></h3><p></p>
-			${withEvidence ? `<textarea class="form-input-style ai-sales-evidence-input" rows="4" style="width:100%"></textarea><div class="bubble bubble-warning ai-sales-evidence-error" style="display:none"></div>` : ''}
+			${withEvidence ? `<div class="ai-sales-evidence-field" style="width:100%;max-width:100%;margin:0 auto;box-sizing:border-box"><textarea class="form-input-style ai-sales-evidence-input" rows="4" style="width:100%;box-sizing:border-box;text-align:left;margin:0"></textarea><div class="bubble bubble-warning ai-sales-evidence-error" style="display:none;width:100%;box-sizing:border-box;text-align:left;margin:6px 0 0"></div></div>` : ''}
 			<div class="delete-modal-actions" style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
 				<button type="button" class="neutral-btn ai-sales-modal-cancel"></button>
 				<button type="button" class="button-style-agree ai-sales-modal-confirm"></button>
