@@ -103,10 +103,11 @@ class SalesAiDraftJobRepository
     }
 
     /**
-     * Atomically claim the next due job: PENDING and due,
-     * or PROCESSING but abandoned (claimed longer ago
-     * than the stale threshold). Two workers can never
-     * claim the same job.
+     * Atomically claim the next due PENDING job. Abandoned
+     * PROCESSING jobs are first returned to PENDING/FAILED/
+     * COMPLETED by recoverAbandoned() (the processor runs it
+     * before claiming); claimNext itself never steals a
+     * PROCESSING job. Two workers can never claim the same job.
      */
     public function claimNext(
         string $claimToken,

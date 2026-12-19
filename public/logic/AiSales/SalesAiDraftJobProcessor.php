@@ -95,6 +95,22 @@ class SalesAiDraftJobProcessor
 
                 if ($existingDraft !== null) {
                     if (
+                        ($existingDraft["status"] ?? '')
+                            === 'DISCARDED'
+                    ) {
+                        // The user discarded this draft:
+                        // never regenerate it. The job ends
+                        // FAILED/draft_discarded (same terminal
+                        // state discardDraft() writes for
+                        // PENDING jobs) and manual retry stays
+                        // blocked for discarded drafts.
+                        throw new
+                            DraftGenerationDefinitiveException(
+                                'draft_discarded'
+                            );
+                    }
+
+                    if (
                         !$this->isValidDraft($existingDraft)
                     ) {
                         throw new

@@ -17,7 +17,8 @@ const WS_PORT     = Number(process.env.WS_PORT || 3001);
 const BRIDGE_HOST = process.env.BRIDGE_HOST || '127.0.0.1';
 const BRIDGE_PORT = Number(process.env.BRIDGE_PORT || 3002);
 
-// Si lo seteas (prod), lo valida. Si está vacío, no valida.
+// Obligatorio en producción: sin NOTIFY_TOKEN el bridge y la
+// identificación WS fallan cerrados (503 / sin autorización).
 const NOTIFY_TOKEN = process.env.NOTIFY_TOKEN || '';
 
 // Detecta “producción” por NODE_ENV (recomendado)
@@ -166,7 +167,9 @@ app.use(express.json());
 app.post('/notify', (req, res) => {
 	// Seguridad: token simple (si existe NOTIFY_TOKEN)
 	if (!NOTIFY_TOKEN) return res.status(503).json({success:false,message:'Notification authentication not configured.'});
-	if (req.get('X-Notify-Token') !== NOTIFY_TOKEN) {
+	const provided = Buffer.from(req.get('X-Notify-Token') || '');
+	const expected = Buffer.from(NOTIFY_TOKEN);
+	if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
 		return res.status(401).json({ success: false, message: 'Unauthorized' });
 	}
 

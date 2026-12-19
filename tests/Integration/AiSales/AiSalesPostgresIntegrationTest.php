@@ -439,6 +439,167 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 	}
 
+	public function testMigration001UpgradesPreP1SchemaAndIsIdempotent(): void
+	{
+		$migration = file_get_contents(
+			dirname(__DIR__, 3) .
+			'/.conf/postgresql/migrations/001_ai_sales_p1.sql'
+		);
+		$this->assertNotFalse(
+			$migration,
+			'Could not read 001_ai_sales_p1.sql'
+		);
+
+		$dropAiTables = 'DROP TABLE IF EXISTS ' .
+			'sales_ai_draft_jobs, sales_message_reads, ' .
+			'sales_messages, sales_activities, ' .
+			'sales_conversations, sales_leads, ' .
+			'sales_contacts, sales_companies CASCADE';
+
+		try {
+			// Simulate a pre-P1 production schema: only an
+			// old sales_messages table, without the P1
+			// columns, jobs or reads tables.
+			$this->assertNotFalse(
+				pg_query(self::$connection, $dropAiTables)
+			);
+			$this->assertNotFalse(pg_query(
+				self::$connection,
+				'CREATE TABLE sales_messages (' .
+				'sales_message_id SERIAL PRIMARY KEY, ' .
+				'conversation_id INTEGER NOT NULL, ' .
+				'direction VARCHAR(20) NOT NULL, ' .
+				'sender_type VARCHAR(20) NOT NULL, ' .
+				'subject VARCHAR(500), ' .
+				'message TEXT NOT NULL, ' .
+				'provider_message_id VARCHAR(500), ' .
+				'status VARCHAR(30) DEFAULT \'RECEIVED\')'
+			));
+			$this->assertNotFalse(pg_query(
+				self::$connection,
+				'INSERT INTO sales_messages ' .
+				'(conversation_id, direction, sender_type, ' .
+				'message, provider_message_id) VALUES ' .
+				'(1, \'INBOUND\', \'CONTACT\', \'One\', ' .
+				'\'<dup@example>\'), ' .
+				'(1, \'INBOUND\', \'CONTACT\', \'Two\', ' .
+				'\'dup@example\')'
+			));
+
+			// Duplicate normalized provider ids abort the
+			// migration in preflight and roll everything
+			// back: no jobs table is left behind.
+			$failed = @pg_query(
+				self::$connection,
+				$migration
+			);
+			$this->assertFalse(
+				$failed,
+				'Migration must reject duplicate provider ids.'
+			);
+			$this->assertStringContainsString(
+				'duplicated provider_message_id',
+				pg_last_error(self::$connection)
+			);
+			$jobs = pg_query(
+				self::$connection,
+				"SELECT to_regclass(" .
+				"'public.sales_ai_draft_jobs') IS NULL AS absent"
+			);
+			$this->assertSame(
+				't',
+				pg_fetch_result($jobs, 0, 'absent'),
+				'Failed migration must roll back completely.'
+			);
+
+			// Resolve the duplicate manually, as production
+			// operators are instructed to do, and rerun.
+			$this->assertNotFalse(pg_query(
+				self::$connection,
+				'DELETE FROM sales_messages ' .
+				'WHERE provider_message_id = \'dup@example\''
+			));
+			$this->assertNotFalse(
+				pg_query(self::$connection, $migration),
+				pg_last_error(self::$connection)
+			);
+
+			// Existing data survives and the final schema
+			// is present.
+			$count = pg_query(
+				self::$connection,
+				'SELECT count(*) AS total FROM sales_messages'
+			);
+			$this->assertSame(
+				'1',
+				pg_fetch_result($count, 0, 'total')
+			);
+			foreach (
+				[
+					'sales_companies',
+					'sales_contacts',
+					'sales_leads',
+					'sales_conversations',
+					'sales_ai_draft_jobs',
+					'sales_activities',
+					'sales_message_reads'
+				] as $table
+			) {
+				$exists = pg_query_params(
+					self::$connection,
+					'SELECT to_regclass($1) IS NOT NULL AS present',
+					['public.' . $table]
+				);
+				$this->assertSame(
+					't',
+					pg_fetch_result($exists, 0, 'present'),
+					"Missing table {$table} after migration."
+				);
+			}
+			$columns = pg_query(
+				self::$connection,
+				'SELECT count(*) AS total ' .
+				'FROM information_schema.columns ' .
+				"WHERE table_schema = 'public' " .
+				"AND table_name = 'sales_messages' " .
+				'AND column_name IN (' .
+				"'source_inbound_message_id', " .
+				"'send_claim_token', 'send_attempt_history', " .
+				"'post_send_pending', 'smtp_accepted_at')"
+			);
+			$this->assertSame(
+				'5',
+				pg_fetch_result($columns, 0, 'total')
+			);
+
+			// Idempotent: a second run is a no-op success,
+			// as is running it over a fresh database with
+			// no AI Sales tables at all.
+			$this->assertNotFalse(
+				pg_query(self::$connection, $migration),
+				pg_last_error(self::$connection)
+			);
+			$this->assertNotFalse(
+				pg_query(self::$connection, $dropAiTables)
+			);
+			$this->assertNotFalse(
+				pg_query(self::$connection, $migration),
+				pg_last_error(self::$connection)
+			);
+		} finally {
+			// Restore the dump schema for the remaining
+			// tests, whatever happened above.
+			pg_query(self::$connection, $dropAiTables);
+			$dump = file_get_contents(
+				dirname(__DIR__, 3) .
+				'/.conf/postgresql/postgresql-dump.sql'
+			);
+			if ($dump !== false) {
+				pg_query(self::$connection, $dump);
+			}
+		}
+	}
+
 	public function testUniquePartialIndexRejectsSecondDraftForSameSource(): void
 	{
 		$conversationId = $this->insertConversation();
