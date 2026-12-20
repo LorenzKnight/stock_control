@@ -15,6 +15,7 @@ from app.schemas import (
     CompanyAnalysisItem,
     CompanyAnalysisResponse,
     CompanySearchCriteria,
+    CompanySuggestion,
 )
 from app.search.base import SearchResult
 
@@ -303,6 +304,24 @@ class CompanyAnalyzerServiceTest(
         self.assertEqual(candidates[0].city,"Guadalajara")
         self.assertIsNone(candidates[0].country)
 
+
+    async def testSuggestionFallbackRequiresIdentityDomainAndGeography(self) -> None:
+        provider=AsyncMock(); provider.generate_structured.side_effect=RuntimeError("down")
+        search=CompanySearchCriteria(search_id="suggestion-1",country="Dominican Republic",industry=None,limit=5)
+        suggestion=CompanySuggestion(name="DSV",website="https://www.dsv.com",country="Dominican Republic")
+        results=[
+            SearchResult(title="DSV Dominican Republic",url="https://example.com/dsv",snippet="DSV in Dominican Republic"),
+            SearchResult(title="DSV | Global",url="https://www.dsv.com/en",snippet="Global logistics"),
+            SearchResult(title="Dominican Republic | DSV",url="https://www.dsv.com/en/do",snippet="DSV Dominican Republic office"),
+            SearchResult(title="Dominican Republic | DSV",url="https://www.dsv.com/en/do2",snippet="DSV Dominican Republic office"),
+        ]
+        with patch("app.company_analyzer_service.create_ai_provider",return_value=provider):
+            candidates=await CompanyAnalyzerService().analyze_results(search=search,results=results,suggestion=suggestion)
+        self.assertEqual(len(candidates),1)
+        self.assertEqual(candidates[0].name,"DSV")
+        self.assertEqual(candidates[0].domain,"dsv.com")
+        self.assertEqual(candidates[0].country,"Dominican Republic")
+        self.assertIsNone(candidates[0].industry)
 
 if __name__ == "__main__":
     unittest.main()

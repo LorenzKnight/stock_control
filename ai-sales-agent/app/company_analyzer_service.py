@@ -13,6 +13,7 @@ from .schemas import (
     CompanyAnalysisResponse,
     CompanyCandidate,
     CompanySearchCriteria,
+    CompanySuggestion,
 )
 from .search.base import SearchResult
 
@@ -23,7 +24,7 @@ logger = logging.getLogger(__name__)
 class CompanyAnalyzerService:
 
 
-    def _fallback_candidates(self, search, results):
+    def _fallback_candidates(self, search, results, suggestion=None):
         # Conservative fallback: require BOTH sector and geography evidence in
         # title/snippet/domain. Prefer fewer candidates over wrong prospects.
         blocked_domains = ("facebook.com","instagram.com","linkedin.com","youtube.com","wikipedia.org","google.com","bing.com","yelp.com","tripadvisor.com","indeed.com","glassdoor.com","paginasamarillas.com","seccionamarilla.com.mx","hotfrog.com","cylex.com","infoisinfo.com","empresite.com","dnb.com","zoominfo.com","crunchbase.com")
@@ -52,15 +53,33 @@ class CompanyAnalyzerService:
             evidence = norm(f"{result.title} {result.snippet or ''} {domain}")
             if any(marker in text for marker in non_company):
                 continue
-            # Sector: at least one distinctive industry term; geography:
-            # explicit city or country. Geo-only or sector-only is rejected.
-            if not industry_terms or not any(t.rstrip("s") in evidence or t in evidence for t in industry_terms):
-                continue
             city_ok = supported(search.city, text) if search.city else False
             country_ok = supported(search.country, text) if search.country else False
-            if not city_ok and not country_ok:
-                continue
-            name = re.split(r"\s+[|\-–—:]\s+", result.title.strip())[0].strip()
+            if suggestion is not None:
+                # Suggestion fallback: identity + domain + available geography.
+                identity_terms = terms(suggestion.name)
+                identity_ok = bool(identity_terms) and all(t in norm(f"{result.title} {domain}") for t in identity_terms)
+                suggested_domain = ""
+                if suggestion.website:
+                    raw = suggestion.website if "://" in suggestion.website else f"https://{suggestion.website}"
+                    suggested_domain = urlparse(raw).netloc.lower().removeprefix("www.")
+                domain_ok = not suggested_domain or domain == suggested_domain or domain.endswith("." + suggested_domain)
+                # If a website was supplied, require its domain. If country
+                # was supplied, require explicit country evidence in text.
+                if not identity_ok or not domain_ok:
+                    continue
+                if suggestion.country and not supported(suggestion.country, text):
+                    continue
+                if candidates:
+                    break
+            else:
+                # Sector: at least one distinctive industry term; geography:
+                # explicit city or country. Geo-only/sector-only rejected.
+                if not industry_terms or not any(t.rstrip("s") in evidence or t in evidence for t in industry_terms):
+                    continue
+                if not city_ok and not country_ok:
+                    continue
+            name = suggestion.name.strip() if suggestion is not None else re.split(r"\s+[|\-–—:]\s+", result.title.strip())[0].strip()
             if not name or len(name) > 120 or norm(name) in ("inicio","home","contacto","nosotros"):
                 continue
             seen_domains.add(domain)
@@ -70,7 +89,7 @@ class CompanyAnalyzerService:
                 domain=domain,
                 country=search.country if country_ok else None,
                 city=search.city if city_ok else None,
-                industry=search.industry,
+                industry=None if suggestion is not None else search.industry,
                 source_url=result.url,
                 source_text=result.snippet,
                 source_type="DISCOVERY",
@@ -79,10 +98,14 @@ class CompanyAnalyzerService:
             ))
         return candidates
 
+    def fallback_candidates(self, search, results, suggestion=None):
+        return self._fallback_candidates(search, results, suggestion)
+
     async def analyze_results(
         self,
         search: CompanySearchCriteria,
         results: list[SearchResult],
+        suggestion: CompanySuggestion | None = None,
     ) -> list[CompanyCandidate]:
 
         if not results:
@@ -129,6 +152,13 @@ class CompanyAnalyzerService:
 
             "industry":
                 search.industry,
+
+            "suggestion":
+                None if suggestion is None else {
+                    "name": suggestion.name,
+                    "website": suggestion.website,
+                    "country": suggestion.country,
+                },
         }
 
 
@@ -234,7 +264,7 @@ Classify every supplied result.
                 "Company analyzer AI failure (%s); using deterministic fallback",
                 type(error).__name__,
             )
-            return self._fallback_candidates(search, results)
+            return self._fallback_candidates(search, results, suggestion)
 
 
         candidates = []

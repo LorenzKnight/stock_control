@@ -16,5 +16,7 @@ vm.createContext(context);vm.runInContext(fs.readFileSync(path.join(__dirname,'.
   html=await run();assert(html.includes('HTTP 502'));assert(!html.includes('secret-token'));
   fetchImpl=async()=>({ok:false,status:500,json:async()=>{throw new Error('not json secret');}});
   html=await run();assert(html.includes('HTTP 500'));assert(!html.includes('secret'));
+  fetchImpl=async()=>({ok:true,status:200,json:async()=>{const e=new Error('aborted secret');e.name='AbortError';throw e;}});
+  html=await run();assert(html.includes('timed out'));assert(!html.includes('secret'));
   console.log('AiSalesProspectSearchTest OK');
 })().catch(e=>{console.error(e);process.exit(1);});

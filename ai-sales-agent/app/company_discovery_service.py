@@ -1,3 +1,6 @@
+import asyncio
+import time
+
 from .schemas import (
     CompanyDiscoveryRequest,
     CompanyDiscoveryResponse,
@@ -12,6 +15,12 @@ from .company_analyzer_service import (
 
 
 class CompanyDiscoveryService:
+    # Global request budget: Python 70s < PHP 80s < JS 90s < Nginx 150s.
+    GLOBAL_BUDGET_SECONDS = 70.0
+
+    def __init__(self, budget_seconds=None):
+        self.budget_seconds = self.GLOBAL_BUDGET_SECONDS if budget_seconds is None else budget_seconds
+
 
     def deduplicate_companies(
         self,
@@ -98,9 +107,18 @@ class CompanyDiscoveryService:
         analyzer = CompanyAnalyzerService()
 
         companies = []
+        deadline = time.monotonic() + self.budget_seconds
 
+        async def within_budget(coro):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                coro.close()
+                raise asyncio.TimeoutError()
+            return await asyncio.wait_for(coro, timeout=remaining)
 
         for search in request.searches:
+            if time.monotonic() >= deadline:
+                break
             query_parts = []
 
 
@@ -130,20 +148,14 @@ class CompanyDiscoveryService:
             )
 
 
-            results = (
-                await search_provider.search_companies(
-                    query=query,
-                    limit=search.limit,
-                )
-            )
-
-
-            candidates = (
-                await analyzer.analyze_results(
-                    search=search,
-                    results=results,
-                )
-            )
+            try:
+                results = await within_budget(search_provider.search_companies(query=query, limit=search.limit))
+            except asyncio.TimeoutError:
+                break
+            try:
+                candidates = await within_budget(analyzer.analyze_results(search=search, results=results))
+            except asyncio.TimeoutError:
+                candidates = analyzer.fallback_candidates(search, results)
 
 
             companies.extend(
@@ -154,6 +166,8 @@ class CompanyDiscoveryService:
         for index, suggestion in enumerate(
             request.suggestions
         ):
+            if time.monotonic() >= deadline:
+                break
             query_parts = [
                 suggestion.name
             ]
@@ -175,12 +189,10 @@ class CompanyDiscoveryService:
             )
 
 
-            results = (
-                await search_provider.search_companies(
-                    query=query,
-                    limit=5,
-                )
-            )
+            try:
+                results = await within_budget(search_provider.search_companies(query=query, limit=5))
+            except asyncio.TimeoutError:
+                break
 
 
             suggestion_search = (
@@ -195,12 +207,10 @@ class CompanyDiscoveryService:
             )
 
 
-            candidates = (
-                await analyzer.analyze_results(
-                    search=suggestion_search,
-                    results=results,
-                )
-            )
+            try:
+                candidates = await within_budget(analyzer.analyze_results(search=suggestion_search, results=results, suggestion=suggestion))
+            except asyncio.TimeoutError:
+                candidates = analyzer.fallback_candidates(suggestion_search, results, suggestion)
 
 
             for candidate in candidates:

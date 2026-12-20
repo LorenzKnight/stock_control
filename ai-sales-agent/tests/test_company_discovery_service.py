@@ -1,7 +1,10 @@
+import asyncio
+import time
 import unittest
 
 from unittest.mock import (
     AsyncMock,
+    MagicMock,
     patch,
 )
 
@@ -542,6 +545,40 @@ class CompanyDiscoveryServiceTest(
             "dr-logistics"
         )
 
+
+    async def testGlobalBudgetCoversSearchesAndSuggestions(self) -> None:
+        provider=AsyncMock()
+        async def slow_search(**kwargs):
+            await asyncio.sleep(0.2)
+            return [SearchResult(title="Example",url="https://example.com",snippet="Example")]
+        provider.search_companies.side_effect=slow_search
+        analyzer=AsyncMock()
+        request=CompanyDiscoveryRequest(
+            searches=[CompanySearchCriteria(search_id="one",country="Mexico",industry="Hardware",limit=5)],
+            suggestions=[CompanySuggestion(name="DSV",website="https://www.dsv.com",country="Dominican Republic")],
+        )
+        with patch("app.company_discovery_service.create_company_search_provider",return_value=provider), patch("app.company_discovery_service.CompanyAnalyzerService",return_value=analyzer):
+            started=time.monotonic()
+            response=await CompanyDiscoveryService(budget_seconds=0.05).find_companies(request)
+            elapsed=time.monotonic()-started
+        self.assertLess(elapsed,0.15)
+        self.assertEqual(response.companies,[])
+        self.assertEqual(provider.search_companies.await_count,1)
+        analyzer.analyze_results.assert_not_called()
+
+    async def testAnalyzerTimeoutUsesFallbackWithinGlobalBudget(self) -> None:
+        provider=AsyncMock(); provider.search_companies.return_value=[SearchResult(title="Ferretería Uno Guadalajara",url="https://uno.mx",snippet="Ferretería en Guadalajara")]
+        analyzer=AsyncMock()
+        async def slow_analyze(**kwargs):
+            await asyncio.sleep(0.2); return []
+        analyzer.analyze_results.side_effect=slow_analyze
+        analyzer.fallback_candidates=MagicMock(return_value=[CompanyCandidate(name="Ferretería Uno",website="https://uno.mx",domain="uno.mx",country=None,city="Guadalajara",industry="Ferreterías",source_url="https://uno.mx",source_text=None,source_type="DISCOVERY",search_id="one",suggested_by_user=False)])
+        request=CompanyDiscoveryRequest(searches=[CompanySearchCriteria(search_id="one",country="Mexico",city="Guadalajara",industry="Ferreterías",limit=5)])
+        with patch("app.company_discovery_service.create_company_search_provider",return_value=provider), patch("app.company_discovery_service.CompanyAnalyzerService",return_value=analyzer):
+            started=time.monotonic(); response=await CompanyDiscoveryService(budget_seconds=0.05).find_companies(request); elapsed=time.monotonic()-started
+        self.assertLess(elapsed,0.15)
+        self.assertEqual([c.domain for c in response.companies],["uno.mx"])
+        analyzer.fallback_candidates.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()
