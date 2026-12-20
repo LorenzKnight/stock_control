@@ -44,8 +44,12 @@ try {
 		!$hasRootAccess &&
 		!$hasSystemAdminAccess
 	) {
+		http_response_code(403);
 		throw new Exception(
-			"Permission denied."
+			"Permission denied: AI Sales prospecting " .
+			"requires root_access or system_admin " .
+			"(Creator or Owner role). Administrator " .
+			"alone is not sufficient."
 		);
 	}
 

@@ -5905,6 +5905,26 @@ WORKER
 		}
 	}
 
+	public function testAiSalesOperatorRolePermissionMatrix(): void
+	{
+		// AI Sales endpoints require root_access (1) or
+		// system_admin (2). The seeded Administrator role
+		// (rank 4) starts at ops_controller (4), so an
+		// "Administrator" label alone is denied; the
+		// dedicated operator must be Owner (rank 2).
+		$this->assertNotFalse(pg_query(self::$connection, "INSERT INTO permissions (permission_id, permission_name) VALUES (1, 'root_access'), (2, 'system_admin'), (4, 'ops_controller') ON CONFLICT (permission_id) DO UPDATE SET permission_name = EXCLUDED.permission_name"), pg_last_error(self::$connection));
+		$this->assertNotFalse(pg_query(self::$connection, "INSERT INTO roles (role_id, role_name) VALUES (2, 'Owner'), (4, 'Administrator') ON CONFLICT (role_id) DO UPDATE SET role_name = EXCLUDED.role_name"), pg_last_error(self::$connection));
+		$this->assertNotFalse(pg_query(self::$connection, 'INSERT INTO role_permissions (role_id, permission_id) SELECT 2, 2 WHERE NOT EXISTS (SELECT 1 FROM role_permissions WHERE role_id = 2 AND permission_id = 2)'), pg_last_error(self::$connection));
+		$this->assertNotFalse(pg_query(self::$connection, 'INSERT INTO role_permissions (role_id, permission_id) SELECT 4, 4 WHERE NOT EXISTS (SELECT 1 FROM role_permissions WHERE role_id = 4 AND permission_id = 4)'), pg_last_error(self::$connection));
+		$ownerId = $this->insertReturningId("INSERT INTO users (name, rank) VALUES ('AI Sales Operator', 2) RETURNING user_id");
+		$administratorId = $this->insertReturningId("INSERT INTO users (name, rank) VALUES ('Administrator Only', 4) RETURNING user_id");
+
+		$this->assertTrue(check_user_permission($ownerId, 'system_admin'));
+		$this->assertFalse(check_user_permission($ownerId, 'root_access'));
+		$this->assertFalse(check_user_permission($administratorId, 'system_admin'));
+		$this->assertFalse(check_user_permission($administratorId, 'root_access'));
+	}
+
 	private function runGetSalesMessagesEndpoint(
 		int $userId,
 		int $conversationId
