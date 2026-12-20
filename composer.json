@@ -1,8 +1,8 @@
 {
     "require": {
         "stripe/stripe-php": "^17.4",
-        "phpmailer/phpmailer": "^7.0",
-        "firebase/php-jwt": "^6.11",
+        "phpmailer/phpmailer": "^7.4",
+        "firebase/php-jwt": "^7.0",
         "minishlink/web-push": "^9.0",
         "webklex/php-imap": "^6.2"
     },
