@@ -112,8 +112,7 @@ try {
 
 	} catch (Throwable $e) {
 		error_log(
-			"Could not log AI Sales company discovery: " .
-			$e->getMessage()
+			"Could not log AI Sales company discovery [" . get_class($e) . "]"
 		);
 	}
 
@@ -135,8 +134,8 @@ try {
 	elseif ($message === "Method not allowed.") $status = 405;
 	elseif (str_contains($message, "AI Sales Agent")) $status = 502;
 	http_response_code($status);
-	error_log("AI Sales company discovery failed [" . get_class($e) . "]: " . $message);
-	$response["message"] = $status >= 500 && !str_contains($message, "AI Sales Agent") ? "Could not discover companies." : $message;
+	error_log("AI Sales company discovery failed [" . get_class($e) . "] status=" . $status);
+	$response["message"] = $status >= 500 ? "Could not discover companies. Please try again." : $message;
 }
 
 

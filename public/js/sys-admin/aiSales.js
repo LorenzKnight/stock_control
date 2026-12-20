@@ -646,18 +646,20 @@ window.loadAiSales = async function () {
 
 
 		try {
+			// One attempt only: retries live server-side. Repeating this POST
+			// could duplicate discovery work. 90s < PHP agent budget (120s).
+			const controller = new AbortController();
+			const timeoutId = setTimeout(() => controller.abort(), 90000);
 			let response;
-			for (let attempt = 0; attempt < 2; attempt++) {
-				try {
-					response = await fetch('api/discover_sales_companies.php', {method:'POST', credentials:'same-origin', headers:{'Accept':'application/json','Content-Type':'application/json'}, body:JSON.stringify({searches:[search], suggestions})});
-					break;
-				} catch (networkError) {
-					if (attempt === 1) throw new Error('Connection failed while searching prospects. Please try again.');
-					await new Promise(resolve => setTimeout(resolve, 1000));
-				}
+			try {
+				response = await fetch('api/discover_sales_companies.php', {method:'POST', credentials:'same-origin', signal:controller.signal, headers:{'Accept':'application/json','Content-Type':'application/json'}, body:JSON.stringify({searches:[search], suggestions})});
+			} catch (networkError) {
+				throw new Error(networkError?.name === 'AbortError' ? 'Prospect search timed out. Please try again.' : 'Connection failed while searching prospects. Please try again.');
+			} finally {
+				clearTimeout(timeoutId);
 			}
 			const data = await response.json().catch(() => null);
-			if (!data || !data.success) throw new Error(data?.message || `Could not discover companies (HTTP ${response.status}).`);
+			if (!response.ok || !data || !data.success) throw new Error(data?.success === false && response.status < 500 ? (data.message || 'Could not discover companies.') : `Could not discover companies (HTTP ${response.status}).`);
 
 			const companies =
 				data.data?.companies;

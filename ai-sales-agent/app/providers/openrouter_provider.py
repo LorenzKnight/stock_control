@@ -39,22 +39,22 @@ class OpenRouterProvider(AIProvider):
         self.client = AsyncOpenAI(
             api_key=api_key,
             base_url="https://openrouter.ai/api/v1",
-            timeout=35.0,
+            timeout=25.0,
             max_retries=0,
         )
 
 
-    async def _create_completion(self, **kwargs):
-        for attempt in range(3):
+    async def _create_completion(self, *, max_attempts=1, **kwargs):
+        for attempt in range(max_attempts):
             try:
                 return await self.client.chat.completions.create(**kwargs)
             except (APIConnectionError, APITimeoutError) as error:
-                if attempt == 2:
-                    raise RuntimeError("OpenRouter request failed.") from error
+                if attempt == max_attempts - 1:
+                    raise RuntimeError("OpenRouter request failed.") from None
                 logger.warning("OpenRouter transport failure; retrying (%s)", type(error).__name__)
             except APIStatusError as error:
-                if error.status_code not in (408, 409, 429, 500, 502, 503, 504) or attempt == 2:
-                    raise RuntimeError(f"OpenRouter returned HTTP {error.status_code}.") from error
+                if error.status_code not in (408, 409, 429, 500, 502, 503, 504) or attempt == max_attempts - 1:
+                    raise RuntimeError(f"OpenRouter returned HTTP {error.status_code}.") from None
                 logger.warning("OpenRouter HTTP %s; retrying", error.status_code)
             await asyncio.sleep(0.5 * (attempt + 1))
 
@@ -135,6 +135,7 @@ class OpenRouterProvider(AIProvider):
 
         response = (
             await self._create_completion(
+                max_attempts=2,
                 model=self.model,
                 messages=[
                     {

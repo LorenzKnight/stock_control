@@ -82,17 +82,17 @@ class BraveSearchProvider(
 
 
         response = None
-        for attempt in range(3):
+        for attempt in range(2):
             try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
+                async with httpx.AsyncClient(timeout=8.0) as client:
                     response = await client.get(self.base_url, headers=headers, params=params)
             except httpx.TransportError as error:
-                if attempt == 2:
-                    raise RuntimeError("Brave Search API request failed.") from error
+                if attempt == 1:
+                    raise RuntimeError("Brave Search API request failed.") from None
                 logger.warning("Brave Search transport failure; retrying (%s)", type(error).__name__)
                 await asyncio.sleep(0.5 * (attempt + 1))
                 continue
-            if response.status_code not in (408, 429, 500, 502, 503, 504) or attempt == 2:
+            if response.status_code not in (408, 429, 500, 502, 503, 504) or attempt == 1:
                 break
             logger.warning("Brave Search HTTP %s; retrying", response.status_code)
             await asyncio.sleep(0.5 * (attempt + 1))
