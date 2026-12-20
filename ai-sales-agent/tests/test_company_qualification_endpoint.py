@@ -288,7 +288,7 @@ class CompanyQualificationEndpointTest(
 
         self.assertEqual(
             response.json()["detail"],
-            "Company qualification failed."
+            "AI Sales agent request failed."
         )
 
 

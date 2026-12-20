@@ -332,7 +332,12 @@ function insert_into(string $tableName, array $queryData = [], array $options = 
 	], $options);
 }
 
-function update_table(string $tableName, array $queryData = [], array $whereClause = [], array $options = []) : array|string
+function update_table(
+	string $tableName,
+	array $queryData = [],
+	array $whereClause = [],
+	array $options = []
+): array|string
 {
 	global $sql;
 
@@ -367,7 +372,17 @@ function update_table(string $tableName, array $queryData = [], array $whereClau
 	$setParts = [];
 
 	foreach ($queryData as $column => $value) {
-		if ($value === "NULL" || is_null($value)) {
+		if (is_array($value)) {
+			if ($value !== ["expression" => "CURRENT_TIMESTAMP"]) {
+				return format_db_response([
+					"success" => false,
+					"message" => "Unsupported SQL expression",
+					"count" => 0
+				], $options);
+			}
+
+			$setParts[] = "$column = CURRENT_TIMESTAMP";
+		} elseif ($value === "NULL" || is_null($value)) {
 			$setParts[] = "$column = NULL";
 		} elseif (is_bool($value)) {
 			$setParts[] = "$column = " . ($value ? "TRUE" : "FALSE");
@@ -384,15 +399,40 @@ function update_table(string $tableName, array $queryData = [], array $whereClau
 	$setClause = implode(', ', $setParts);
 
 	$whereParts = [];
+
+	if (array_key_exists("RAW", $whereClause)) {
+		$rawCondition = $whereClause["RAW"];
+		unset($whereClause["RAW"]);
+
+		if (
+			!is_string($rawCondition) ||
+			trim($rawCondition) === "" ||
+			empty($whereClause)
+		) {
+			return format_db_response([
+				"success" => false,
+				"message" => "Invalid RAW update condition",
+				"count" => 0
+			], $options);
+		}
+
+		$whereParts[] = "(" . $rawCondition . ")";
+	}
+
 	foreach ($whereClause as $column => $value) {
-		$escapedValue = is_numeric($value) ? $value : "'" . pg_escape_string($sql, (string)$value) . "'";
+		$escapedValue = is_numeric($value)
+			? $value
+			: "'" . pg_escape_string($sql, (string)$value) . "'";
+
 		$whereParts[] = "$column = $escapedValue";
 	}
+
 	$whereClauseStr = ' WHERE ' . implode(' AND ', $whereParts);
 
 	$query = "UPDATE $tableName SET $setClause$whereClauseStr;";
 
 	$returnQuery = null;
+
 	if (isset($options['echo_query']) && $options['echo_query']) {
 		$returnQuery = $query;
 	}
@@ -412,7 +452,9 @@ function update_table(string $tableName, array $queryData = [], array $whereClau
 
 	return format_db_response([
 		"success" => $affectedRows > 0,
-		"message" => $affectedRows > 0 ? "Row(s) updated successfully" : "No rows were updated",
+		"message" => $affectedRows > 0
+			? "Row(s) updated successfully"
+			: "No rows were updated",
 		"count" => $affectedRows,
 		"query" => $returnQuery
 	], $options);

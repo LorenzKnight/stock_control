@@ -22,8 +22,6 @@ $response = [
 	"message" => "Invalid request."
 ];
 
-$transactionStarted = false;
-
 try {
 	if ($_SERVER["REQUEST_METHOD"] !== "POST") {
 		throw new Exception(
@@ -97,26 +95,21 @@ try {
 			$emailSender
 		);
 
-    if (!pg_query($sql, "BEGIN")) {
-		throw new RuntimeException(
-			"Could not start AI Sales message transaction."
+	// No outer transaction: the send claim must be
+	// committed before SMTP, and no rollback may ever
+	// return a possibly-sent message to APPROVED.
+	$expectedUpdatedAt =
+		$_POST["expected_updated_at"] ?? "";
+	if ($expectedUpdatedAt === "") {
+		throw new InvalidArgumentException(
+			"expected_updated_at is required."
 		);
 	}
-
-	$transactionStarted = true;
-
 	$result =
 		$service->sendMessage(
-			$salesMessageId
+			$salesMessageId,
+			$expectedUpdatedAt
 		);
-
-	if (!pg_query($sql, "COMMIT")) {
-		throw new RuntimeException(
-			"Could not complete AI Sales message transaction."
-		);
-	}
-
-	$transactionStarted = false;
 
 	try {
 		log_activity(
@@ -128,8 +121,7 @@ try {
 		);
 	} catch (Throwable $e) {
 		error_log(
-			"Could not log AI Sales message send: " .
-			$e->getMessage()
+			"Could not log AI Sales message send."
 		);
 	}
 
@@ -140,11 +132,29 @@ try {
 	];
 
 } catch (Throwable $e) {
-	if ($transactionStarted) {
-		pg_query($sql, "ROLLBACK");
-	}
+	// Controlled messages only; never expose internal
+	// exception details.
+	$response["message"] = match (true) {
+		$e instanceof InvalidArgumentException =>
+			"Invalid request.",
+		$e instanceof
+			\App\AiSales\EmailSendUncertainException =>
+			"Email delivery outcome is uncertain. " .
+			"Manual resolution is required before " .
+			"any new attempt.",
+		$e instanceof
+			\App\AiSales\EmailSendConfirmedFailureException =>
+			"Email delivery failed before provider " .
+			"acceptance. The message can be retried.",
+		default =>
+			"Could not send sales message."
+	};
 
-	$response["message"] = $e->getMessage();
+	error_log(
+		"[AI Sales] Send endpoint failed (" .
+		(new ReflectionClass($e))->getShortName() .
+		")."
+	);
 }
 
 echo json_encode($response);

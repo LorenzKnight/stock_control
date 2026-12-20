@@ -8,6 +8,9 @@ use App\AiSales\SalesConversationRepository;
 use App\AiSales\SalesLeadRepository;
 use App\AiSales\SalesContactRepository;
 use App\AiSales\SalesMessageService;
+use App\AiSales\SalesAiDraftJobRepository;
+use App\AiSales\SalesAiDraftJobProcessor;
+use App\AiSales\SalesSchedulerRunner;
 
 chdir(__DIR__ . '/../public/api');
 
@@ -61,25 +64,44 @@ try {
         true
     );
 
-    $result = $processor->process(
-        50,
+    $jobProcessor = new SalesAiDraftJobProcessor(
+        new SalesAiDraftJobRepository(),
+        $messages,
+        $service
+    );
+
+    // Mailbox sync and job processing fail independently:
+    // an IMAP failure never blocks pending jobs, and a
+    // job failure never invalidates registered messages.
+    $outcome = (new SalesSchedulerRunner())->run(
+        fn (bool $dry) => $processor->process(50, $dry),
+        function () use ($jobProcessor, $messages, $service) {
+            // Recover interrupted sends to
+            // SEND_UNCERTAIN; never initiates a send.
+            $recovered = $messages->recoverStaleSending();
+
+            $stats = $jobProcessor->process(50);
+            $stats['post_send_reconciled'] =
+                $service->reconcilePostSendPending();
+            $stats['recovered_uncertain_sends'] =
+                $recovered;
+
+            return $stats;
+        },
         $dryRun
     );
 
     echo json_encode(
-        $result,
+        $outcome['result'],
         JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES
     ) . PHP_EOL;
 
-    if (!empty($result['errors'])) {
-        exit(1);
-    }
-
-    exit(0);
+    exit($outcome['exit_code']);
 
 } catch (Throwable $e) {
     error_log(
-        '[AI Sales Inbox] ' . $e->getMessage()
+        '[AI Sales Inbox] scheduler failed (' .
+        (new ReflectionClass($e))->getShortName() . ').'
     );
 
     exit(1);

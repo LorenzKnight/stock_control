@@ -1,17 +1,21 @@
 {
   "name": "public",
   "version": "1.0.0",
-  "description": "",
+  "description": "AllStockControl WebSocket bridge",
   "main": "ws-server.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+  "private": true,
+  "engines": {
+    "node": "24.3.0",
+    "npm": "11.7.0"
   },
-  "keywords": [],
-  "author": "",
+  "scripts": {
+    "test": "node ../tests/Js/WsBridgeValidationTest.js && node ../tests/Js/WsRealIntegrationTest.js && node ../tests/Js/AiSalesRegenLifecycleTest.js"
+  },
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
-    "express": "^5.1.0",
-    "ws": "^8.18.3"
+    "cors": "2.8.5",
+    "express": "5.1.0",
+    "ws": "8.23.0"
   }
 }

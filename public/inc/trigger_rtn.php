@@ -12,23 +12,17 @@ function isProductionEnv(): bool
 
 function getWsBridgeUrl(): string
 {
-	if (isLocalEnv()) {
-		return 'http://127.0.0.1:3002/notify';
-	}
-
-	// Producción (backend → ws bridge local)
-	return 'http://127.0.0.1:3002/notify';
+	$url = getenv('AI_SALES_WS_BRIDGE_URL') ?: getenv('WS_BRIDGE_URL');
+	return $url ? $url : 'http://127.0.0.1:3002/notify';
 }
 
 function getNotifyHeaders(): array
 {
 	$headers = ['Content-Type: application/json'];
 
-	if (isProductionEnv()) {
-		$token = getenv('NOTIFY_TOKEN');
-		if ($token) {
+	$token = getenv('NOTIFY_TOKEN');
+	if ($token) {
 			$headers[] = 'X-Notify-Token: ' . $token;
-		}
 	}
 
 	return $headers;
@@ -101,10 +95,7 @@ function triggerRealtimeNotification(int $userId): void
 
 	if ($result === false || $httpCode >= 400) {
         if (isProductionEnv()) {
-            error_log(
-                "❌ WS notification error $httpCode: $error | payload=" .
-                json_encode($payload)
-            );
+            error_log("WS notification error $httpCode");
         }
     }
 }
@@ -141,10 +132,7 @@ function triggerRealtimeDirectMessage(
 
 	if ($result === false || $httpCode >= 400) {
         if (isProductionEnv()) {
-            error_log(
-                "❌ WS direct_message error $httpCode: $error | payload=" .
-                json_encode($payload)
-            );
+            error_log("WS direct_message error $httpCode");
         }
     }
 }
@@ -180,9 +168,6 @@ function sendForceLogout(int $userId): void
 	curl_close($ch);
 
 	if (($result === false || $httpCode >= 400) && isProductionEnv()) {
-		error_log(
-			"❌ WS force_logout error $httpCode: $error | payload=" .
-			json_encode($payload)
-		);
+		error_log("WS force_logout error $httpCode");
 	}
 }

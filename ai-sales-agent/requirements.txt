@@ -1,5 +1,8 @@
-fastapi
-uvicorn[standard]
-openai
-pydantic
-httpx
+# Direct dependencies pinned to Lorenz's verified local inventory (2026-12-19).
+# Full transitive baseline: constraints.txt (pip freeze supplied by Lorenz; not a hash lockfile).
+-c constraints.txt
+fastapi==0.163.2
+uvicorn[standard]==0.54.0
+openai==3.37.0
+pydantic==2.14.1
+httpx==0.28.1

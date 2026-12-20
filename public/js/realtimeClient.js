@@ -181,6 +181,8 @@ document.addEventListener("DOMContentLoaded", async function () {
 			});
 
 			let data = await response.json();
+			let wsToken = '';
+			let wsRenewTimer = null;
 			if (data.success && data.data) {
 				let user = data.data;
 				currentUserId = parseInt(user.user_id, 10) || 0;
@@ -191,39 +193,15 @@ document.addEventListener("DOMContentLoaded", async function () {
 				location.hostname === 'localhost' ||
 				location.hostname === '127.0.0.1';
 
-			if (!isLocal) {
-				// 🟢 PRODUCCIÓN (Nginx → WebSocket proxy)
-				const wsProtocol = location.protocol === 'https:' ? 'wss' : 'ws';
-				const wsUrl = `${wsProtocol}://${location.host}/ws`; // sin puertos; Nginx proxya a 3001
-				window.socket = new WebSocket(wsUrl);
-			}
-			else {
-				// 🟡 LOCAL (Node WS directo)
-				window.socket = new WebSocket(`ws://${location.hostname}:3001`);
-			}
-
-			const socket = window.socket;
-
-			socket.addEventListener('open', () => {
-				console.log('📡 WS connected ✅');
-
-				if (currentUserId && Number(currentUserId) > 0) {
-					const payload = {
-						type: 'identify',
-						user_id: currentUserId
-					};
-
-					socket.send(JSON.stringify(payload));
-				}
-			});
-
-			socket.addEventListener('close', () => {
-				console.warn('📡 WS disconnected ⚠️');
-			});
-
-			socket.addEventListener('error', error => {
-				console.error('❌ Error in WebSocket:', error);
-			});
+			// Reconnect with capped exponential
+			// backoff. Events missed while
+			// disconnected are not replayed by the
+			// bridge, so on reopening we resync the
+			// AI Sales conversation on screen and
+			// the unread indicators from the API.
+			let hasConnected = false;
+			let reconnectDelay = 1000;
+			let reconnectTimer = null;
 
 			const refetchMessages = (() => {
 				let t;
@@ -233,7 +211,76 @@ document.addEventListener("DOMContentLoaded", async function () {
 				};
 			})();
 
-			socket.addEventListener('message', async event => {
+			function connectSocket() {
+				if (
+					window.socket &&
+					(window.socket.readyState === WebSocket.OPEN ||
+						window.socket.readyState === WebSocket.CONNECTING)
+				) {
+					return;
+				}
+
+				if (!isLocal) {
+					// 🟢 PRODUCCIÓN (Nginx → WebSocket proxy)
+					const wsProtocol = location.protocol === 'https:' ? 'wss' : 'ws';
+					const wsUrl = `${wsProtocol}://${location.host}/ws`; // sin puertos; Nginx proxya a 3001
+					window.socket = new WebSocket(wsUrl);
+				}
+				else {
+					// 🟡 LOCAL (Node WS directo)
+					window.socket = new WebSocket(`ws://${location.hostname}:3001`);
+				}
+
+				const socket = window.socket;
+
+				socket.addEventListener('open', async () => {
+					const identify = async () => {
+						try {
+							const tr = await fetch('api/get_ws_token.php', { headers: { Accept: 'application/json' } });
+							const td = await tr.json();
+							wsToken = td.success ? (td.ws_token || '') : '';
+						} catch (e) { wsToken = ''; }
+						if (window.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
+						if (currentUserId > 0) socket.send(JSON.stringify({ type: 'identify', user_id: currentUserId, ws_token: wsToken }));
+					};
+					await identify();
+					if (window.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
+					clearInterval(wsRenewTimer);
+					wsRenewTimer = setInterval(identify, 240000);
+					console.log('📡 WS connected ✅');
+
+
+					if (hasConnected) {
+						refreshAiSalesUnread();
+						window.dispatchEvent(
+							new CustomEvent('ai-sales:resync')
+						);
+					}
+					hasConnected = true;
+					reconnectDelay = 1000;
+				});
+
+				socket.addEventListener('close', () => { if (window.socket === socket) { clearInterval(wsRenewTimer); wsRenewTimer = null; wsToken = ''; }
+					console.warn('📡 WS disconnected ⚠️');
+					clearTimeout(reconnectTimer);
+					reconnectTimer = setTimeout(
+						connectSocket,
+						reconnectDelay
+					);
+					reconnectDelay = Math.min(
+						reconnectDelay * 2,
+						30000
+					);
+				});
+
+				socket.addEventListener('error', error => {
+					console.error('❌ Error in WebSocket:', error);
+				});
+
+				socket.addEventListener('message', handleSocketMessage);
+			}
+
+			async function handleSocketMessage(event) {
 				let data;
 				try {
 					data = JSON.parse(event.data);
@@ -248,6 +295,28 @@ document.addEventListener("DOMContentLoaded", async function () {
 				if (data.type === 'ai_sales.new_inbound_message') {
 					window.dispatchEvent(
 						new CustomEvent('ai-sales:inbound')
+					);
+
+					return;
+				}
+
+				/* =====================================================
+				🤖 AI SALES — OPERATIONAL STATUS (E.6)
+				Minimal post-commit hint: conversation,
+				kind and status only. aiSales.js decides
+				whether that conversation is on screen
+				and coalesces bursts before refreshing.
+				===================================================== */
+				if (data.type === 'ai_sales.operational_status') {
+					window.dispatchEvent(
+						new CustomEvent('ai-sales:operational', {
+							detail: {
+								conversation_id: Number(data.conversation_id) || 0,
+								kind: String(data.kind || ''),
+								status: String(data.status || ''),
+								message_id: Number(data.message_id) || null
+							}
+						})
 					);
 
 					return;
@@ -330,7 +399,9 @@ document.addEventListener("DOMContentLoaded", async function () {
 
 					return;
 				}
-			});
+			}
+
+			connectSocket();
 		}
 
 		async function checkNotifications() {

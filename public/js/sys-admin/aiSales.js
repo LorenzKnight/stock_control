@@ -1,4 +1,93 @@
+
+if(!document.getElementById('ai-sales-e76-styles')){const s=document.createElement('style');s.id='ai-sales-e76-styles';s.textContent=`
+.ai-sales-draft-toolbar{display:flex;flex-direction:column;gap:8px;align-items:stretch}
+.ai-sales-draft-toolbar__primary{display:flex}.ai-sales-draft-toolbar__primary button{flex:1}
+.ai-sales-draft-toolbar__secondary{display:flex;flex-wrap:wrap;gap:8px}
+.ai-sales-draft-toolbar__secondary button{flex:1 1 120px}
+.ai-sales-draft-toolbar button[disabled]{opacity:.45;cursor:not-allowed;filter:grayscale(.4)}
+.ai-sales-draft-editor{font-family:inherit;text-align:left;white-space:pre-wrap;line-height:1.5;padding:12px;width:100%;box-sizing:border-box}
+.ai-sales-operational-panel{display:block;width:100%;box-sizing:border-box;border-radius:12px;padding:14px;margin-top:10px;border:1px solid var(--gray-300,#d1d5db);background:var(--gray-50,#f9fafb);color:inherit;font-size:11px;line-height:1.4;overflow-wrap:anywhere}
+.ai-sales-operational-panel--warning{background:#fffbeb;border-color:#f59e0b}
+.ai-sales-operational-panel--error{background:#fef2f2;border-color:#ef4444}
+.ai-sales-operational-panel--info{background:#eff6ff;border-color:#3b82f6}
+.ai-sales-operational-panel__title{font-size:12px;font-weight:600;margin-bottom:4px}
+.ai-sales-operational-panel__metadata{display:grid;gap:2px;margin:6px 0;font-size:11px}
+.ai-sales-operational-panel__error{font-size:11px;overflow-wrap:anywhere;white-space:pre-wrap}
+.ai-sales-operational-panel__actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.ai-sales-operational-panel__actions button{flex:1 1 140px;max-width:100%}
+.ai-sales-stale-alert{display:block;width:100%;box-sizing:border-box;white-space:normal;overflow-wrap:anywhere}
+.ai-sales-generating{display:flex;flex-direction:column;align-items:center;gap:6px;padding:16px;text-align:center}
+.ai-sales-generating__dots{display:flex;gap:6px}
+.ai-sales-generating__dots span{width:10px;height:10px;border-radius:50%;background:#2563eb;animation:aiSalesDot 1.2s infinite ease-in-out}
+.ai-sales-generating__dots span:nth-child(2){animation-delay:.15s}.ai-sales-generating__dots span:nth-child(3){animation-delay:.3s}
+@keyframes aiSalesDot{0%,80%,100%{transform:scale(.7);opacity:.5}40%{transform:scale(1.15);opacity:1}}
+@media (prefers-reduced-motion: reduce){.ai-sales-generating__dots span{animation:none}}
+`;document.head.appendChild(s);}
+window.__aiSalesGeneratingHtml=(tr)=>`<div class="ai-sales-generating" role="status" aria-live="polite"><div class="ai-sales-generating__dots"><span></span><span></span><span></span></div><strong>${String(tr.generating_title||'Generating a new draft...').replace(/</g,'&lt;')}</strong><span>${String(tr.generating_text||'AI is working on your message').replace(/</g,'&lt;')}</span></div>`;
+window.__aiSalesFmtDate = (v) => v ? String(v).replace(/\.\d+/, '').replace('T',' ').slice(0,19) : '';
+window.__aiSalesConvIdOf = (el) => { const c = el?.closest?.('[id^="ai-sales-messages-"]'); return c ? Number(c.id.replace('ai-sales-messages-','')) : 0; };
+window.__aiSalesRefresh = (conversationId) => { if (conversationId) document.dispatchEvent(new CustomEvent('ai-sales-refresh-conversation', { detail: { conversation_id: Number(conversationId) } })); };
 window.loadAiSales = async function () {
+	if (!window.__aiSalesRefreshBound) {
+		window.__aiSalesRefreshBound = true;
+		document.addEventListener(
+			'ai-sales-refresh-conversation', (event) => {
+				const conversationId = Number(event.detail?.conversation_id);
+				if (!conversationId) return;
+				const ctx = window.__aiSalesContexts?.[conversationId];
+				if (ctx) loadSalesMessages(ctx.conversationId, ctx.salesCompanyId, ctx.salesContactId);
+			});
+
+		// Operational status (E.6): one listener for
+		// the whole page, bursts coalesced into a
+		// single refresh per affected conversation,
+		// and only conversations already rendered on
+		// screen are refreshed. Draft editing is
+		// protected inside loadSalesMessages().
+		const pendingOperational = new Set();
+		let operationalTimer = null;
+		window.addEventListener(
+			'ai-sales:operational', (event) => {
+				const conversationId = Number(
+					event.detail?.conversation_id
+				);
+				if (!conversationId) return;
+				if (!window.__aiSalesContexts?.[
+					conversationId
+				]) return;
+				if (!document.getElementById(
+					`ai-sales-messages-${conversationId}`
+				)) return;
+
+				pendingOperational.add(conversationId);
+				clearTimeout(operationalTimer);
+				operationalTimer = setTimeout(() => {
+					const ids = [...pendingOperational];
+					pendingOperational.clear();
+					ids.forEach(id => {
+						const ctx =
+							window.__aiSalesContexts?.[id];
+						if (ctx) {
+							loadSalesMessages(
+								ctx.conversationId,
+								ctx.salesCompanyId,
+								ctx.salesContactId
+							);
+						}
+					});
+				}, 250);
+			});
+
+		// After a WebSocket reconnect, resync the
+		// conversation currently on screen: events
+		// missed while disconnected are recovered
+		// from the endpoint, not replayed.
+		window.addEventListener(
+			'ai-sales:resync', () => {
+				Object.values(window.__aiSalesContexts || {}).forEach(ctx =>
+					loadSalesMessages(ctx.conversationId, ctx.salesCompanyId, ctx.salesContactId));
+			});
+	}
 	const companyContainer = document.getElementById('ai-sales-company-list');
 	const searchCompanyField = document.getElementById('searchSalesCompanyField');
 
@@ -100,6 +189,7 @@ window.loadAiSales = async function () {
 			// Success
 			case 'SENT':
 			case 'DELIVERED':
+			case 'COMPLETED':
 			case 'RECEIVED':
 			case 'INTERESTED':
 			case 'WON':
@@ -109,6 +199,9 @@ window.loadAiSales = async function () {
 
 			// Warning / waiting
 			case 'WAITING_REPLY':
+			case 'PENDING':
+			case 'PROCESSING':
+			case 'SENDING':
 			case 'PENDING_APPROVAL':
 			case 'RESEARCHING':
 			case 'NEGOTIATION':
@@ -117,6 +210,7 @@ window.loadAiSales = async function () {
 
 			// Error / negative
 			case 'FAILED':
+			case 'SEND_UNCERTAIN':
 			case 'LOST':
 				return 'bubble bubble-danger';
 
@@ -2858,15 +2952,42 @@ window.loadAiSales = async function () {
 		salesCompanyId,
 		salesContactId = null
 	) {
+		window.__aiSalesContexts =
+			window.__aiSalesContexts || {};
+		window.__aiSalesContexts[conversationId] = {
+			conversationId, salesCompanyId, salesContactId
+		};
 		const messagesContainer = document.getElementById(`ai-sales-messages-${conversationId}`);
 
 		if (!messagesContainer) {
 			return;
 		}
 
-		messagesContainer.innerHTML = `
-			<p>Loading messages...</p>
-		`;
+		// Never overwrite a draft being edited in
+		// this conversation: postpone the refresh
+		// until the editor is saved or cancelled.
+		// Other conversations keep refreshing.
+		if (messagesContainer.querySelector(
+			'.ai-sales-draft-editor'
+		) || window.__aiSalesActiveRegen?.has(Number(conversationId))) {
+			window.__aiSalesPendingRefresh =
+				window.__aiSalesPendingRefresh || new Set();
+			window.__aiSalesPendingRefresh.add(
+				Number(conversationId)
+			);
+			return;
+		}
+
+		// Latest load wins: a slower older response
+		// must not overwrite a newer refresh.
+		window.__aiSalesLoadSeq =
+			window.__aiSalesLoadSeq || {};
+		const loadSeq = (
+			window.__aiSalesLoadSeq[conversationId] || 0
+		) + 1;
+		window.__aiSalesLoadSeq[conversationId] = loadSeq;
+
+		if (!messagesContainer.children.length) messagesContainer.innerHTML = '<p>Loading messages...</p>';
 
 		try {
 			const response = await fetch(
@@ -2881,12 +3002,33 @@ window.loadAiSales = async function () {
 
 			const data =
 				await response.json();
+			const trd = data.translations || {};
+			window.__aiSalesTranslations = trd;
+
+			if (
+				window.__aiSalesLoadSeq?.[conversationId]
+					!== loadSeq
+			) {
+				return;
+			}
+
+			if (messagesContainer.querySelector(
+				'.ai-sales-draft-editor'
+			) || window.__aiSalesActiveRegen?.has(Number(conversationId))) {
+				window.__aiSalesPendingRefresh =
+					window.__aiSalesPendingRefresh || new Set();
+				window.__aiSalesPendingRefresh.add(
+					Number(conversationId)
+				);
+				return;
+			}
 
 			if (
 				!data.success ||
 				!Array.isArray(data.data) ||
 				data.data.length === 0
 			) {
+				if (!messagesContainer.isConnected || document.getElementById(`ai-sales-messages-${conversationId}`) !== messagesContainer) return;
 				messagesContainer.innerHTML = `
 					<h4>Messages</h4>
 
@@ -2898,6 +3040,7 @@ window.loadAiSales = async function () {
 				return;
 			}
 
+			if (window.__aiSalesLoadSeq?.[conversationId] !== loadSeq || !messagesContainer.isConnected) return;
 			const latestMessage =
 				data.data[
 					data.data.length - 1
@@ -2933,7 +3076,8 @@ window.loadAiSales = async function () {
 				}
 			}
 
-			
+			if (window.__aiSalesLoadSeq?.[conversationId] !== loadSeq || !messagesContainer.isConnected) return;
+			if (messagesContainer.querySelector('.ai-sales-draft-editor') || window.__aiSalesActiveRegen?.has(Number(conversationId))) { window.__aiSalesPendingRefresh = window.__aiSalesPendingRefresh || new Set(); window.__aiSalesPendingRefresh.add(Number(conversationId)); return; }
 			messagesContainer.innerHTML = `
 				<h4>Messages</h4>
 
@@ -3115,18 +3259,15 @@ window.loadAiSales = async function () {
 
 							${
 								message.status === 'PENDING_APPROVAL'
-									? `
-										<div class="ai-sales-message-actions">
-											<button
-												type="button"
-												class="button-style-agree approve-sales-message-btn"
-												data-message-id="${message.sales_message_id}"
-											>
-												Approve
-											</button>
-										</div>
-									`
-									: ''
+								? `
+									<div class="ai-sales-message-actions ai-sales-draft-toolbar"><div class="ai-sales-draft-toolbar__primary">
+										<button type="button" class="button-style-agree approve-sales-message-btn" ${message.possibly_stale ? 'disabled' : ''} data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.approve||'Approve')}</button></div><div class="ai-sales-draft-toolbar__secondary">
+										<button type="button" class="neutral-btn edit-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.edit||'Edit')}</button>
+										${message.can_regenerate ? `<button type="button" class="neutral-btn regenerate-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.regenerate||'Regenerate')}</button>` : `<span class="bubble bubble-warning">${escapeHtml(trd.legacy_no_source||'')}</span>`}
+										<button type="button" class="neutral-btn discard-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.discard||'Discard')}</button>
+										</div>${message.possibly_stale ? `<div class="ai-sales-operational-panel ai-sales-operational-panel--warning ai-sales-stale-alert" role="alert">${escapeHtml(trd.stale_warning||'')}</div>` : ''}</div>
+								`
+								: ''
 							}
 
 							${
@@ -3134,15 +3275,15 @@ window.loadAiSales = async function () {
 									? `
 										<div class="ai-sales-message-actions">
 											<p>
-												<small>Message approved</small>
+												<small>${escapeHtml(trd.approved_label||'')}</small>${message.possibly_stale ? `<div class="ai-sales-operational-panel ai-sales-operational-panel--warning ai-sales-stale-alert" role="alert">${escapeHtml(trd.stale_warning||'')}</div>` : ''}
 											</p>
 
 											<button
 												type="button"
-												class="button-style-agree send-sales-message-btn"
-												data-message-id="${message.sales_message_id}"
+												class="button-style-agree send-sales-message-btn" ${message.possibly_stale ? 'hidden disabled' : ''}
+												data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}"
 											>
-												Send
+												${escapeHtml(trd.send||'Send')}
 											</button>
 										</div>
 									`
@@ -3172,6 +3313,72 @@ window.loadAiSales = async function () {
 			`;
 
 
+			window.__aiSalesTranslations = data.translations || {};
+			const uncertain = data.data.filter(m => m.status === 'SEND_UNCERTAIN');
+			uncertain.forEach(m => {
+				const tr = data.translations || {};
+				const card = messagesContainer.querySelector(`.ai-sales-message[data-message-id="${m.sales_message_id}"] .ai-sales-message-main`) || messagesContainer;
+				const panel = document.createElement('div');
+				panel.className = 'ai-sales-uncertain ai-sales-operational-panel ai-sales-operational-panel--warning';
+				panel.innerHTML = `
+					<div class="ai-sales-operational-panel__title">${escapeHtml(tr.uncertain || 'SEND_UNCERTAIN')}</div><div class="ai-sales-operational-panel__metadata">
+					<div>${escapeHtml(tr.message_id_label||'Message-ID')}: ${escapeHtml(m.provider_message_id || '')}</div>
+					<div>${escapeHtml(tr.attempted_at||'')}: ${escapeHtml(window.__aiSalesFmtDate(m.send_attempt_started_at || m.updated_at || ''))}</div>
+					<div class="ai-sales-operational-panel__error">${escapeHtml(tr.error_label||'Error')}: ${escapeHtml(m.send_error || '')}</div></div>
+					<div class="ai-sales-operational-panel__actions">
+					<button type="button" class="button-style-agree resolve-uncertain-btn" data-message-id="${escapeHtml(m.sales_message_id)}" data-was-sent="1">${escapeHtml(tr.confirm_sent || '')}</button>
+					<button type="button" class="neutral-btn resolve-uncertain-btn" data-message-id="${escapeHtml(m.sales_message_id)}" data-was-sent="0">${escapeHtml(tr.confirm_not_sent || '')}</button>
+					<button type="button" class="neutral-btn cancel-uncertain-btn">${escapeHtml(tr.cancel || '')}</button>
+					</div>`;
+				const reopen = document.createElement('button');
+				reopen.type='button'; reopen.className='neutral-btn reopen-uncertain-btn'; reopen.textContent = tr.resolve || tr.uncertain || '';
+				reopen.style.display='none';
+				reopen.addEventListener('click', () => { panel.style.display='block'; reopen.style.display='none'; });
+				panel.querySelector('.cancel-uncertain-btn').addEventListener('click', () => { panel.style.display='none'; reopen.style.display=''; });
+				card.appendChild(panel); card.appendChild(reopen);
+			});
+			// Operational generation state. FAILED jobs
+			// keep their dedicated E.4 panel with the
+			// retry button below, and COMPLETED jobs
+			// are represented by the generated draft
+			// itself, so neither is duplicated here.
+			const opTr = data.translations || {};
+			const activeJobs = (Array.isArray(data.operational_jobs) ? data.operational_jobs : [])
+				.filter(j => j.status === 'PENDING' || j.status === 'PROCESSING');
+			if (activeJobs.length) {
+				messagesContainer.insertAdjacentHTML('beforeend', activeJobs.map(j => `
+					<div class="ai-sales-operational ai-sales-operational-panel ai-sales-operational-panel--info" data-source-id="${escapeHtml(j.source_inbound_message_id)}">
+						<span class="${getBubbleClass(j.status)}">${escapeHtml(j.status === 'PROCESSING' ? (opTr.job_processing || '') : (opTr.job_pending || ''))}</span>
+						<span>${escapeHtml(opTr.attempts || '')}: ${escapeHtml(j.attempts)}</span>
+						<span>${escapeHtml(opTr.message || '')}: ${escapeHtml(j.source_inbound_message_id)}</span>
+						${j.status === 'PENDING' && j.next_attempt_at ? `<span>${escapeHtml(opTr.next_retry || '')}: ${escapeHtml(window.__aiSalesFmtDate(j.next_attempt_at))}</span>` : ''}
+						${j.status === 'PROCESSING' && j.claimed_at ? `<span>${escapeHtml(opTr.started_at || '')}: ${escapeHtml(window.__aiSalesFmtDate(j.claimed_at))}</span>` : ''}
+						${j.status==='PROCESSING' ? window.__aiSalesGeneratingHtml(opTr) : ''}${j.last_error ? `<div class="ai-sales-operational-panel__error">${escapeHtml(opTr.previous_error||opTr.error_label||'Error')}: ${escapeHtml(j.last_error)}</div>` : ''}
+					</div>`).join(''));
+			}
+			// Send state: SENDING and post-send
+			// finalization are distinct from
+			// SEND_UNCERTAIN, which keeps its E.5
+			// resolution panel above.
+			const sending = data.data.filter(m => m.status === 'SENDING' || m.post_send_pending === true || m.post_send_pending === 't' || m.post_send_pending === 1);
+			if (sending.length) {
+				messagesContainer.insertAdjacentHTML('beforeend', sending.map(m => `
+					<div class="ai-sales-operational ai-sales-operational-panel ai-sales-operational-panel--info" data-message-id="${escapeHtml(m.sales_message_id)}">
+						<span class="${getBubbleClass(m.status === 'SENDING' ? 'SENDING' : 'PENDING')}">${escapeHtml(m.status === 'SENDING' ? (opTr.sending || '') : (opTr.post_send_pending || ''))}</span>
+						<span>${escapeHtml(opTr.message || '')}: ${escapeHtml(m.sales_message_id)}</span>
+						${m.send_attempt_started_at ? `<span>${escapeHtml(opTr.started_at || '')}: ${escapeHtml(window.__aiSalesFmtDate(m.send_attempt_started_at))}</span>` : ''}
+					</div>`).join(''));
+			}
+			if (Array.isArray(data.failed_jobs) && data.failed_jobs.length) {
+				messagesContainer.insertAdjacentHTML('beforeend', data.failed_jobs.map(job => `
+					<div class="ai-sales-failed-job ai-sales-operational-panel ai-sales-operational-panel--error">
+						<strong>${escapeHtml((data.translations||{}).failed||'')}</strong>
+						<span>${escapeHtml((data.translations||{}).attempts||'')}: ${escapeHtml(job.attempts)}</span>
+						<div>${escapeHtml((data.translations||{}).error_label||'Error')}: ${escapeHtml(job.last_error || '')}</div>
+						<span>${escapeHtml((data.translations||{}).message||'')}: ${escapeHtml(job.source_inbound_message_id)}</span>
+						${job.retry_eligible === false ? `<div class="bubble bubble-warning">${escapeHtml((data.translations||{}).retry_invalid_discarded||'')}</div>` : `<button type="button" class="button-style-agree retry-failed-job-btn" data-source-id="${escapeHtml(job.source_inbound_message_id)}">${escapeHtml((data.translations||{}).retry||'')}</button>`}
+					</div>`).join(''));
+			}
 			const generateReplyButtons =
 				messagesContainer.querySelectorAll(
 					'.generate-ai-sales-reply-btn'
@@ -3241,6 +3448,7 @@ window.loadAiSales = async function () {
 				error
 			);
 
+			if (window.__aiSalesLoadSeq?.[conversationId] !== loadSeq || !messagesContainer.isConnected || document.getElementById(`ai-sales-messages-${conversationId}`) !== messagesContainer || messagesContainer.querySelector('.ai-sales-draft-editor')) return;
 			messagesContainer.innerHTML = `
 				<h4>Messages</h4>
 
@@ -3344,6 +3552,10 @@ window.loadAiSales = async function () {
 				'sales_message_id',
 				salesMessageId
 			);
+			formData.append(
+				'expected_updated_at',
+				button.dataset.updatedAt || ''
+			);
 
 			const response = await fetch(
 				'api/approve_sales_message.php',
@@ -3407,6 +3619,10 @@ window.loadAiSales = async function () {
 			formData.append(
 				'sales_message_id',
 				salesMessageId
+			);
+			formData.append(
+				'expected_updated_at',
+				button.dataset.updatedAt || ''
 			);
 
 			const response = await fetch(
@@ -4219,3 +4435,299 @@ window.loadAiSales = async function () {
 
 	await fetchAndRenderCompanies();
 };
+// PR E draft operations
+
+// E.7: ASC-styled modal (existing delete-modal classes),
+// replacing native confirm/prompt/alert in this module.
+function aiSalesModal({title, message, confirmLabel, cancelLabel, withEvidence}) {
+	return new Promise(resolve => {
+		const tr = window.__aiSalesTranslations || {};
+		const overlay = document.createElement('div');
+		overlay.className = 'delete-modal-overlay';
+		overlay.innerHTML = `<div class="delete-modal-box" role="dialog" aria-modal="true">
+			<h3></h3><p></p>
+			${withEvidence ? `<div class="ai-sales-evidence-field" style="width:100%;max-width:100%;margin:0 auto;box-sizing:border-box"><textarea class="form-input-style ai-sales-evidence-input" rows="4" style="width:100%;box-sizing:border-box;text-align:left;margin:0"></textarea><div class="bubble bubble-warning ai-sales-evidence-error" style="display:none;width:100%;box-sizing:border-box;text-align:left;margin:6px 0 0"></div></div>` : ''}
+			<div class="delete-modal-actions" style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
+				<button type="button" class="neutral-btn ai-sales-modal-cancel"></button>
+				<button type="button" class="button-style-agree ai-sales-modal-confirm"></button>
+			</div></div>`;
+		overlay.querySelector('h3').textContent = title || tr.confirm_title || '';
+		overlay.querySelector('p').textContent = message || '';
+		overlay.querySelector('.ai-sales-modal-cancel').textContent = cancelLabel || tr.cancel || 'Cancel';
+		overlay.querySelector('.ai-sales-modal-confirm').textContent = confirmLabel || tr.confirm || 'Confirm';
+		document.body.appendChild(overlay);
+		const done = v => { overlay.remove(); resolve(v); };
+		overlay.querySelector('.ai-sales-modal-cancel').addEventListener('click', () => done(null));
+		overlay.querySelector('.ai-sales-modal-confirm').addEventListener('click', () => {
+			if (withEvidence) {
+				const val = overlay.querySelector('.ai-sales-evidence-input').value;
+				if (!val.trim()) {
+					const err = overlay.querySelector('.ai-sales-evidence-error');
+					err.textContent = tr.evidence_required || 'Evidence required';
+					err.style.display = 'block';
+					return;
+				}
+				done(val.trim());
+			} else done(true);
+		});
+		overlay.querySelector('textarea, .ai-sales-modal-confirm')?.focus();
+	});
+}
+async function aiSalesConfirm(message) {
+	const tr = window.__aiSalesTranslations || {};
+	return !!(await aiSalesModal({title: tr.confirm_title, message}));
+}
+function aiSalesAlert(message) {
+	const tr = window.__aiSalesTranslations || {};
+	return aiSalesModal({title: tr.confirm_title, message, confirmLabel: 'OK', cancelLabel: tr.cancel});
+}
+function aiSalesDisableCard(button, disabled) {
+	const card = button.closest('.ai-sales-message') || button.closest('.ai-sales-failed-job') || button.closest('.ai-sales-uncertain');
+	card?.querySelectorAll('button').forEach(b => { if(disabled){b.dataset.wasDisabled=b.disabled?'1':'0';b.disabled=true;} else b.disabled=b.dataset.wasDisabled==='1'; });
+	if (disabled) button.dataset.originalText = button.textContent;
+}
+
+// PR E: discard with confirmation, wired to endpoint.
+document.addEventListener('click', async (event) => {
+	const button = event.target.closest(
+		'.discard-sales-message-btn'
+	);
+	if (!button || button.disabled) return; const _discardConvId = window.__aiSalesConvIdOf(button); aiSalesDisableCard(button,true);
+	try {
+	if (!(await aiSalesConfirm((window.__aiSalesTranslations||{}).discard_confirm || 'Discard?'))) return;
+	const body = new FormData();
+	body.append('action', 'discard');
+	body.append(
+		'sales_message_id',
+		button.dataset.messageId
+	);
+	body.append(
+		'expected_updated_at',
+		button.dataset.updatedAt || ''
+	);
+	const response = await fetch(
+		'api/manage_sales_draft.php',
+		{ method: 'POST', body }
+	);
+	const data = await response.json();
+	if (!data.success) {
+		await aiSalesAlert(data.message || (window.__aiSalesTranslations||{}).action_failed || '');
+		return;
+	}
+	window.__aiSalesRefresh(_discardConvId);
+	} catch(e) { await aiSalesAlert((window.__aiSalesTranslations||{}).connection_error || ''); } finally { aiSalesDisableCard(button,false); }
+});
+
+// PR E complete UI: edit, regenerate, FAILED jobs,
+// SEND_UNCERTAIN resolution, status indicators.
+// Editing content is protected: realtime refreshes do
+// not overwrite a focused editor.
+let aiSalesEditingMessageId = null;
+document.addEventListener('focusin', (e) => {
+	if (e.target.matches('.ai-sales-draft-editor')) {
+		aiSalesEditingMessageId =
+			e.target.dataset.messageId;
+	}
+});
+
+async function aiSalesManageDraft(fields) {
+	const body = new FormData();
+	Object.entries(fields).forEach(([k, v]) =>
+		body.append(k, v));
+	let r;
+	try {
+		r = await fetch('api/manage_sales_draft.php', {
+			method: 'POST',
+			headers: { 'Accept': 'application/json' },
+			body
+		});
+	} catch (e) {
+		await aiSalesAlert((window.__aiSalesTranslations||{}).connection_error || '');
+		return { success: false };
+	}
+	let data;
+	try { data = await r.json(); } catch (e) {
+		await aiSalesAlert((window.__aiSalesTranslations||{}).invalid_response || '');
+		return { success: false };
+	}
+	if (!r.ok || !data.success) {
+		await aiSalesAlert(data.message || (window.__aiSalesTranslations||{}).action_failed || '');
+		return { success: false };
+	}
+	return data;
+}
+
+document.addEventListener('click', async (e) => {
+	const editBtn = e.target.closest(
+		'.edit-sales-message-btn');
+	if (editBtn) {
+		const container = editBtn.closest(
+			'.ai-sales-message');
+		if (!container || container.querySelector(
+			'.ai-sales-draft-editor')) return;
+		const tr = window.__aiSalesTranslations || {};
+		const textEl = container.querySelector('.ai-sales-message-text');
+		const editor = document.createElement('div');
+		editor.className = 'ai-sales-draft-editor-wrap';
+		editor.innerHTML =
+			'<textarea class="form-input-style ai-sales-draft-editor" rows="8" style="width:100%;box-sizing:border-box" ' +
+			'data-message-id="' + editBtn.dataset.messageId + '"></textarea>' +
+			'<div style="display:flex;gap:8px;margin-top:8px">' +
+			'<button type="button" class="button-style-agree save-draft-edit-btn">' + (tr.save||'Save') + '</button>' +
+			'<button type="button" class="neutral-btn cancel-draft-edit-btn">' + (tr.cancel||'Cancel') + '</button></div>';
+		if (textEl) { textEl.style.display = 'none'; textEl.after(editor); } else container.appendChild(editor);
+		const _tb=container.querySelector('.ai-sales-draft-toolbar'); if(_tb)_tb.style.display='none'; container.querySelectorAll('.ai-sales-draft-toolbar button').forEach(b => { b.dataset.wasDisabled=b.disabled?'1':'0'; b.disabled=true; });
+		aiSalesEditingMessageId =
+			editBtn.dataset.messageId;
+		const ta=editor.querySelector('textarea'); ta.value = textEl ? textEl.textContent : ''; ta.focus();
+		return;
+	}
+	const saveBtn = e.target.closest(
+		'.save-draft-edit-btn');
+	if (saveBtn) {
+		const editor = saveBtn.closest('.ai-sales-draft-editor-wrap'); if(!editor||saveBtn.disabled) return; const _convEl = editor.closest('[id^="ai-sales-messages-"]'); const _convId = _convEl ? Number(_convEl.id.replace('ai-sales-messages-','')) : 0; editor.querySelectorAll('button').forEach(b=>b.disabled=true);
+		const textarea = editor.querySelector(
+			'.ai-sales-draft-editor');
+		const editButton = document.querySelector(
+			'.edit-sales-message-btn[data-message-id="' +
+			textarea.dataset.messageId + '"]');
+		const data = await aiSalesManageDraft({
+			action: 'edit',
+			sales_message_id: textarea.dataset.messageId,
+			message: textarea.value,
+			expected_updated_at:
+				editButton?.dataset.updatedAt || ''
+		});
+		if (data.success) {
+			aiSalesEditingMessageId = null;
+			editor.remove();
+			if(_convId) window.__aiSalesPendingRefresh?.delete(_convId);
+			window.__aiSalesRefresh(_convId);
+		} else {
+			editor.querySelectorAll('button').forEach(b=>b.disabled=false);
+		}
+		return;
+	}
+	const cancelBtn = e.target.closest(
+		'.cancel-draft-edit-btn');
+	if (cancelBtn) {
+		aiSalesEditingMessageId = null;
+		const container = cancelBtn.closest(
+			'[id^="ai-sales-messages-"]');
+		const conversationId = container
+			? Number(container.id.replace(
+				'ai-sales-messages-', ''))
+			: 0;
+		const wrap = cancelBtn.closest('.ai-sales-draft-editor-wrap');
+		const card = cancelBtn.closest('.ai-sales-message');
+		card?.querySelector('.ai-sales-message-text')?.style.removeProperty('display');
+		const _tb2=card?.querySelector('.ai-sales-draft-toolbar'); if(_tb2)_tb2.style.removeProperty('display'); card?.querySelectorAll('.ai-sales-draft-toolbar button').forEach(b => b.disabled = b.dataset.wasDisabled==='1');
+		wrap?.remove();
+		// Apply any operational refresh that was
+		// postponed while this draft was edited.
+		if (
+			conversationId &&
+			window.__aiSalesPendingRefresh?.has(
+				conversationId
+			)
+		) {
+			window.__aiSalesPendingRefresh.delete(
+				conversationId
+			);
+			const ctx =
+				window.__aiSalesContexts?.[conversationId];
+			if (ctx) window.__aiSalesRefresh(conversationId);
+		}
+		return;
+	}
+	const regenBtn = e.target.closest(
+		'.regenerate-sales-message-btn');
+	if (regenBtn) {
+		const _regenConvId = Number(window.__aiSalesConvIdOf(regenBtn));
+		window.__aiSalesActiveRegen = window.__aiSalesActiveRegen || new Set();
+		// One regeneration per conversation, including while
+		// its confirmation modal is open.
+		if (regenBtn.disabled || window.__aiSalesActiveRegen.has(_regenConvId)) return;
+		window.__aiSalesActiveRegen.add(_regenConvId);
+		aiSalesDisableCard(regenBtn, true);
+		const _consumePendingRefresh = () => {
+			if (window.__aiSalesPendingRefresh?.has(_regenConvId)) {
+				window.__aiSalesPendingRefresh.delete(_regenConvId);
+				window.__aiSalesRefresh(_regenConvId);
+			}
+		};
+		if (!(await aiSalesConfirm((window.__aiSalesTranslations||{}).regenerate_confirm || 'Regenerate?'))) {
+			window.__aiSalesActiveRegen.delete(_regenConvId);
+			aiSalesDisableCard(regenBtn, false);
+			_consumePendingRefresh();
+			return;
+		}
+		const _card = regenBtn.closest('.ai-sales-message');
+		const _text = _card?.querySelector('.ai-sales-message-text');
+		const _gen = document.createElement('div');
+		_gen.innerHTML = window.__aiSalesGeneratingHtml(window.__aiSalesTranslations || {});
+		if (_text) { _text.style.display = 'none'; _text.after(_gen); }
+		let _r;
+		try {
+			_r = await aiSalesManageDraft({
+				action: 'regenerate',
+				sales_message_id: regenBtn.dataset.messageId,
+				expected_updated_at: regenBtn.dataset.updatedAt || ''
+			});
+		} finally {
+			_gen.remove();
+			if (_text) _text.style.removeProperty('display');
+			window.__aiSalesActiveRegen.delete(_regenConvId);
+		}
+		if (_r && _r.success) {
+			// The rendered card now carries a stale version:
+			// keep its actions disabled until the refresh
+			// replaces it. If that refresh fails, stale
+			// buttons must not become actionable again.
+			window.__aiSalesPendingRefresh?.delete(_regenConvId);
+			window.__aiSalesRefresh(_regenConvId);
+		} else {
+			aiSalesDisableCard(regenBtn, false);
+			_consumePendingRefresh();
+		}
+		return;
+	}
+	const retryBtn = e.target.closest(
+		'.retry-failed-job-btn');
+	if (retryBtn) {
+		if (retryBtn.disabled) return; const _retryConvId = window.__aiSalesConvIdOf(retryBtn); aiSalesDisableCard(retryBtn,true);
+		if (!(await aiSalesConfirm((window.__aiSalesTranslations||{}).retry_confirm || 'Retry?'))) { aiSalesDisableCard(retryBtn,false); return; }
+		try {
+			const result = await aiSalesManageDraft({
+				action: 'retry_job',
+				source_inbound_message_id:
+					retryBtn.dataset.sourceId
+			});
+			if (result && result.success) {
+				window.__aiSalesRefresh(_retryConvId);
+			}
+		} finally { aiSalesDisableCard(retryBtn,false); }
+		return;
+	}
+	const cancelUncertain = e.target.closest('.cancel-uncertain-btn');
+	if (cancelUncertain) { return; }
+	const resolveBtn = e.target.closest('.resolve-uncertain-btn');
+	if (resolveBtn) {
+		const tr = window.__aiSalesTranslations || {};
+		if (resolveBtn.disabled) return; const _resolveConvId = window.__aiSalesConvIdOf(resolveBtn); const _panel0 = resolveBtn.closest('.ai-sales-uncertain'); _panel0?.querySelectorAll('button').forEach(b=>{b.dataset.wasDisabled=b.disabled?'1':'0';b.disabled=true;});
+		const evidence = await aiSalesModal({title: tr.resolve || tr.uncertain, message: (resolveBtn.dataset.wasSent === '1' ? tr.confirm_sent : tr.confirm_not_sent) + ' — ' + (tr.evidence || ''), confirmLabel: tr.confirm, withEvidence: true});
+		if (!evidence) { _panel0?.querySelectorAll('button').forEach(b=>b.disabled=b.dataset.wasDisabled==='1'); return; }
+		const panel = _panel0;
+		try {
+			const result = await aiSalesManageDraft({
+				action: 'resolve_uncertain',
+				sales_message_id: resolveBtn.dataset.messageId,
+				was_sent: resolveBtn.dataset.wasSent,
+				evidence
+			});
+			if (result && result.success) {
+				window.__aiSalesRefresh(_resolveConvId);
+			}
+		} finally { panel?.querySelectorAll('button').forEach(b => b.disabled = b.dataset.wasDisabled==='1'); }
+	}
+});
