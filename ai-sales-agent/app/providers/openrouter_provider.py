@@ -1,6 +1,8 @@
+import asyncio
+import logging
 import os
 
-from openai import AsyncOpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
 
 from .base import (
     AIProvider,
@@ -11,6 +13,9 @@ from .base import (
 from ..schemas import SalesReply
 
 from pydantic import BaseModel
+
+
+logger = logging.getLogger(__name__)
 
 
 class OpenRouterProvider(AIProvider):
@@ -34,8 +39,24 @@ class OpenRouterProvider(AIProvider):
         self.client = AsyncOpenAI(
             api_key=api_key,
             base_url="https://openrouter.ai/api/v1",
+            timeout=25.0,
+            max_retries=0,
         )
 
+
+    async def _create_completion(self, *, max_attempts=1, **kwargs):
+        for attempt in range(max_attempts):
+            try:
+                return await self.client.chat.completions.create(**kwargs)
+            except (APIConnectionError, APITimeoutError) as error:
+                if attempt == max_attempts - 1:
+                    raise RuntimeError("OpenRouter request failed.") from None
+                logger.warning("OpenRouter transport failure; retrying (%s)", type(error).__name__)
+            except APIStatusError as error:
+                if error.status_code not in (408, 409, 429, 500, 502, 503, 504) or attempt == max_attempts - 1:
+                    raise RuntimeError(f"OpenRouter returned HTTP {error.status_code}.") from None
+                logger.warning("OpenRouter HTTP %s; retrying", error.status_code)
+            await asyncio.sleep(0.5 * (attempt + 1))
 
     async def generate_reply(
         self,
@@ -43,7 +64,7 @@ class OpenRouterProvider(AIProvider):
         user_input: str,
     ) -> AIProviderResult:
 
-        response = await self.client.chat.completions.create(
+        response = await self._create_completion(
             model=self.model,
 
             messages=[
@@ -113,7 +134,8 @@ class OpenRouterProvider(AIProvider):
     ) -> AIStructuredResult[T]:
 
         response = (
-            await self.client.chat.completions.create(
+            await self._create_completion(
+                max_attempts=2,
                 model=self.model,
                 messages=[
                     {

@@ -1,3 +1,4 @@
+import logging
 import os
 import secrets
 
@@ -34,6 +35,14 @@ from .company_qualification_service import (
 from .company_contact_service import (
     CompanyContactService,
 )
+
+
+logger = logging.getLogger(__name__)
+
+
+def agent_failure(operation: str, error: Exception, status_code: int = 500) -> HTTPException:
+    logger.error("AI Sales %s failed: %s", operation, type(error).__name__)
+    return HTTPException(status_code=status_code, detail="AI Sales agent request failed.")
 
 
 app = FastAPI(
@@ -117,10 +126,7 @@ async def generate_reply(
         )
 
     except Exception as error:
-        raise HTTPException(
-            status_code=500,
-            detail="AI Sales agent request failed.",
-        ) from error
+        raise agent_failure("generate-reply", error) from None
 
 
 
@@ -153,10 +159,7 @@ async def generate_outreach(
         )
 
     except Exception as error:
-        raise HTTPException(
-            status_code=500,
-            detail="AI Sales agent request failed.",
-        ) from error
+        raise agent_failure("generate-outreach", error) from None
 
 
     
@@ -183,10 +186,7 @@ async def discover_companies(
         )
 
     except Exception as error:
-        raise HTTPException(
-            status_code=500,
-            detail="AI Sales agent request failed.",
-        ) from error
+        raise agent_failure("discover-companies", error, 502) from None
 
 
 @app.post(
@@ -212,10 +212,7 @@ async def research_company(
         )
 
     except Exception as error:
-        raise HTTPException(
-            status_code=500,
-            detail="AI Sales agent request failed.",
-        ) from error
+        raise agent_failure("research-company", error) from None
 
 
 
@@ -242,10 +239,7 @@ async def qualify_company(
         )
 
     except Exception as error:
-        raise HTTPException(
-            status_code=500,
-            detail="AI Sales agent request failed.",
-        ) from error
+        raise agent_failure("qualify-company", error) from None
 
 
 
@@ -272,7 +266,4 @@ async def find_company_contacts(
         )
 
     except Exception as error:
-        raise HTTPException(
-            status_code=500,
-            detail="AI Sales agent request failed.",
-        ) from error
+        raise agent_failure("find-company-contacts", error) from None

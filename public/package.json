@@ -9,7 +9,7 @@
     "npm": "11.7.0"
   },
   "scripts": {
-    "test": "node ../tests/Js/WsBridgeValidationTest.js && node ../tests/Js/WsRealIntegrationTest.js && node ../tests/Js/AiSalesRegenLifecycleTest.js"
+    "test": "node ../tests/Js/WsBridgeValidationTest.js && node ../tests/Js/WsRealIntegrationTest.js && node ../tests/Js/AiSalesRegenLifecycleTest.js && node ../tests/Js/AiSalesProspectSearchTest.js"
   },
   "license": "ISC",
   "type": "commonjs",
