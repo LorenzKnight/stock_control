@@ -19,6 +19,7 @@
 # =========================
 .env
 .env.*
+!.env.example
 
 # =========================
 # Dependencias (no versionar)

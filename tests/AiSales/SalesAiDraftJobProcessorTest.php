@@ -87,4 +87,67 @@ final class SalesAiDraftJobProcessorTest extends TestCase
 		$this->assertSame(1, $stats['released']);
 		$this->assertSame(0, $stats['failed']);
 	}
+
+	public function testDiscardedDraftIsNeverRegenerated(): void
+	{
+		$jobs = $this->createMock(
+			SalesAiDraftJobRepository::class
+		);
+		$jobs->method('recoverAbandoned')
+			->willReturn(0);
+		$jobs->method('claimNext')
+			->willReturnOnConsecutiveCalls(
+				['source_inbound_message_id' => 7],
+				null
+			);
+		// Definitive failure: FAILED/draft_discarded, no
+		// automatic retry and no completion.
+		$jobs->expects($this->once())
+			->method('recordFailure')
+			->with(
+				7,
+				$this->isType('string'),
+				'draft_discarded',
+				true
+			)
+			->willReturn(['status' => 'FAILED']);
+		$jobs->expects($this->never())
+			->method('markCompleted');
+
+		$messages = $this->createMock(
+			SalesMessageRepository::class
+		);
+		$messages->method('findById')
+			->willReturn([
+				'sales_message_id' => 7,
+				'conversation_id' => 3,
+				'direction' => 'INBOUND',
+				'status' => 'RECEIVED'
+			]);
+		$messages->method('findBySourceInboundMessageId')
+			->willReturn([
+				'sales_message_id' => 8,
+				'direction' => 'OUTBOUND',
+				'status' => 'DISCARDED',
+				'source_inbound_message_id' => 7
+			]);
+
+		$service = $this->createMock(
+			SalesMessageService::class
+		);
+		$service->expects($this->never())
+			->method('generateAiDraft');
+
+		$processor = new SalesAiDraftJobProcessor(
+			$jobs,
+			$messages,
+			$service
+		);
+
+		$stats = $processor->process(10);
+
+		$this->assertSame(1, $stats['failed']);
+		$this->assertSame(0, $stats['completed']);
+		$this->assertSame([], $stats['errors']);
+	}
 }

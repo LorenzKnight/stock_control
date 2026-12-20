@@ -1351,7 +1351,12 @@ class SalesMessageRepository
                 pg_num_rows($result) === 1;
             if ($discarded && $sourceId) {
                 // A retry that won the race left a PENDING
-                // job; discarding must not leave it runnable.
+                // job, and a worker may already have claimed
+                // it (PROCESSING); discarding must not leave
+                // either runnable. Clearing the claim token
+                // makes the old worker's completion/failure
+                // updates no-ops (they are guarded by
+                // status = 'PROCESSING' AND claim_token).
                 $job = pg_query_params(
                     $conn,
                     "UPDATE sales_ai_draft_jobs
@@ -1361,7 +1366,9 @@ class SalesMessageRepository
                          claim_token = NULL,
                          updated_at = CURRENT_TIMESTAMP
                      WHERE source_inbound_message_id = $1
-                       AND status IN ('PENDING', 'FAILED')",
+                       AND status IN (
+                           'PENDING', 'FAILED', 'PROCESSING'
+                       )",
                     [(int)$sourceId]
                 );
                 if ($job === false) {
