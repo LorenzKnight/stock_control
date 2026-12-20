@@ -54,7 +54,8 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 	{
 		$result = pg_query(
 			self::$connection,
-			'TRUNCATE sales_ai_draft_jobs, ' .
+			'TRUNCATE activity_history, sales_discovery_jobs, ' .
+			'sales_ai_draft_jobs, ' .
 			'sales_message_reads, sales_messages, ' .
 			'sales_activities, sales_conversations, ' .
 			'sales_leads, sales_contacts, ' .
@@ -451,7 +452,8 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 
 		$dropAiTables = 'DROP TABLE IF EXISTS ' .
-			'sales_ai_draft_jobs, sales_message_reads, ' .
+			'sales_discovery_jobs, sales_ai_draft_jobs, ' .
+			'sales_message_reads, ' .
 			'sales_messages, sales_activities, ' .
 			'sales_conversations, sales_leads, ' .
 			'sales_contacts, sales_companies CASCADE';
@@ -656,7 +658,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$tempTrees = [];
 		$makeTree = function (
 			bool $tamperMigration,
-			bool $failingSecond
+			bool $failingThird
 		) use ($root, $runner, &$tempTrees): string {
 			$tree = sys_get_temp_dir() .
 				'/ai-sales-runner-test-' .
@@ -682,11 +684,19 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				'001_ai_sales_p1.sql',
 				$migration
 			);
-			if ($failingSecond) {
+			copy(
+				$root .
+				'/.conf/postgresql/migrations/' .
+				'002_ai_sales_discovery_jobs.sql',
+				$tree .
+				'/.conf/postgresql/migrations/' .
+				'002_ai_sales_discovery_jobs.sql'
+			);
+			if ($failingThird) {
 				file_put_contents(
 					$tree .
 					'/.conf/postgresql/migrations/' .
-					'002_runner_rollback_probe.sql',
+					'003_runner_rollback_probe.sql',
 					"CREATE TABLE runner_rollback_probe " .
 					"(id INTEGER);\nSELECT 1 / 0;\n"
 				);
@@ -697,7 +707,8 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		};
 
 		$dropAiTables = 'DROP TABLE IF EXISTS ' .
-			'sales_ai_draft_jobs, sales_message_reads, ' .
+			'sales_discovery_jobs, sales_ai_draft_jobs, ' .
+			'sales_message_reads, ' .
 			'sales_messages, sales_activities, ' .
 			'sales_conversations, sales_leads, ' .
 			'sales_contacts, sales_companies CASCADE';
@@ -718,6 +729,10 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$this->assertSame(0, $exit, $output);
 			$this->assertStringContainsString(
 				'PENDING  001_ai_sales_p1.sql',
+				$output
+			);
+			$this->assertStringContainsString(
+				'PENDING  002_ai_sales_discovery_jobs.sql',
 				$output
 			);
 			$this->assertStringContainsString(
@@ -759,16 +774,38 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				'Applying migration: 001_ai_sales_p1.sql',
 				$output
 			);
-			$row = pg_fetch_assoc(pg_query(
+			$this->assertStringContainsString(
+				'Applying migration: ' .
+				'002_ai_sales_discovery_jobs.sql',
+				$output
+			);
+			$rows = pg_fetch_all(pg_query(
 				self::$connection,
 				'SELECT version, checksum ' .
-				'FROM schema_migrations'
+				'FROM schema_migrations ORDER BY version'
 			));
 			$this->assertSame(
-				'001_ai_sales_p1.sql',
-				$row['version']
+				[
+					'001_ai_sales_p1.sql',
+					'002_ai_sales_discovery_jobs.sql',
+				],
+				array_column($rows, 'version')
 			);
-			$this->assertSame(64, strlen($row['checksum']));
+			foreach ($rows as $row) {
+				$this->assertSame(
+					64,
+					strlen($row['checksum'])
+				);
+			}
+			$discovery = pg_query(
+				self::$connection,
+				'SELECT to_regclass(' .
+				"'public.sales_discovery_jobs') IS NOT NULL"
+			);
+			$this->assertSame(
+				't',
+				pg_fetch_result($discovery, 0, 0)
+			);
 			$jobs = pg_query(
 				self::$connection,
 				"SELECT to_regclass(" .
@@ -786,18 +823,27 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				'Already applied: 001_ai_sales_p1.sql',
 				$output
 			);
+			$this->assertStringContainsString(
+				'Already applied: ' .
+				'002_ai_sales_discovery_jobs.sql',
+				$output
+			);
 			$count = pg_query(
 				self::$connection,
 				'SELECT count(*) FROM schema_migrations'
 			);
 			$this->assertSame(
-				'1',
+				'2',
 				pg_fetch_result($count, 0, 0)
 			);
 			[$exit, $output] = $run($runner, true);
 			$this->assertSame(0, $exit, $output);
 			$this->assertStringContainsString(
 				'APPLIED  001_ai_sales_p1.sql',
+				$output
+			);
+			$this->assertStringContainsString(
+				'APPLIED  002_ai_sales_discovery_jobs.sql',
 				$output
 			);
 
@@ -828,7 +874,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$count = pg_query(
 				self::$connection,
 				'SELECT count(*) FROM schema_migrations ' .
-				"WHERE version LIKE '002_%'"
+				"WHERE version LIKE '003_%'"
 			);
 			$this->assertSame(
 				'0',
@@ -841,7 +887,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 					'/.conf/postgresql/migrations/' .
 						'001_ai_sales_p1.sql',
 					'/.conf/postgresql/migrations/' .
-						'002_runner_rollback_probe.sql',
+						'003_runner_rollback_probe.sql',
 				] as $file) {
 					if (file_exists($tree . $file)) {
 						unlink($tree . $file);
@@ -1347,104 +1393,6 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 		$this->assertSame(
 			'COMPLETED',
-			$this->jobRow($sourceId)['status']
-		);
-	}
-
-	public function testDiscardedDraftStopsProcessingAndAbandonedRecovery(): void
-	{
-		$messages = new \App\AiSales\SalesMessageRepository();
-		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
-
-		// Claim first, then discard: the PROCESSING job
-		// must end FAILED/draft_discarded and the old
-		// worker must not complete or fail it afterwards.
-		$conversationId = $this->insertConversation();
-		$sourceId = $this->insertInbound($conversationId);
-		$draftId = $this->insertApprovedDraft(
-			$conversationId,
-			$sourceId
-		);
-		$jobs->enqueue($sourceId);
-		$claimed = $jobs->claimNext('worker-a');
-		$this->assertSame('PROCESSING', $claimed['status']);
-
-		$this->assertTrue($messages->discardDraft(
-			$draftId,
-			$this->versionOf($draftId)
-		));
-		$row = $this->jobRow($sourceId);
-		$this->assertSame('FAILED', $row['status']);
-		$this->assertSame(
-			'draft_discarded',
-			$row['last_error']
-		);
-		$this->assertNull($row['claim_token']);
-		$this->assertFalse(
-			$jobs->markCompleted($sourceId, 'worker-a')
-		);
-		$this->assertNull($jobs->recordFailure(
-			$sourceId,
-			'worker-a',
-			'late failure'
-		));
-		$this->assertNull($jobs->claimNext('worker-b'));
-
-		// Abandoned PROCESSING with an already discarded
-		// draft (e.g. discarded before this guard
-		// existed): recovery must not resurrect it to
-		// PENDING, consume an attempt, allow manual
-		// retry, or let the processor generate.
-		$sourceId = $this->insertInbound($conversationId);
-		$draftId = $this->insertApprovedDraft(
-			$conversationId,
-			$sourceId
-		);
-		$jobs->enqueue($sourceId);
-		$jobs->claimNext('abandoned-worker');
-		pg_query_params(
-			self::$connection,
-			"UPDATE sales_messages SET status = 'DISCARDED' " .
-			'WHERE sales_message_id = $1',
-			[$draftId]
-		);
-		pg_query_params(
-			self::$connection,
-			'UPDATE sales_ai_draft_jobs SET ' .
-			'claimed_at = CURRENT_TIMESTAMP - ' .
-			"INTERVAL '2 hours' WHERE " .
-			'source_inbound_message_id = $1',
-			[$sourceId]
-		);
-
-		$this->assertSame(1, $jobs->recoverAbandoned());
-		$row = $this->jobRow($sourceId);
-		$this->assertSame(
-			'FAILED',
-			$row['status'],
-			'Recovery must not resurrect a discarded draft.'
-		);
-		$this->assertSame(
-			'draft_discarded',
-			$row['last_error']
-		);
-		$this->assertSame('0', $row['attempts']);
-		$this->assertFalse($jobs->retryFailed($sourceId));
-
-		$service = $this->createMock(
-			\App\AiSales\SalesMessageService::class
-		);
-		$service->expects($this->never())
-			->method('generateAiDraft');
-		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
-			$jobs,
-			$messages,
-			$service
-		);
-		$stats = $processor->process(10);
-		$this->assertSame(0, $stats['processed']);
-		$this->assertSame(
-			'FAILED',
 			$this->jobRow($sourceId)['status']
 		);
 	}
@@ -6707,6 +6655,394 @@ WORKER
 		}
 		$this->assertTrue($acquired, 'Closed-connection lock reference must be pruned.');
 		$repository->releaseSendLock($draftId);
+	}
+
+
+	public function testDiscardedDraftStopsProcessingAndAbandonedRecovery(): void
+	{
+		$messages = new \App\AiSales\SalesMessageRepository();
+		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
+
+		// Claim first, then discard: the PROCESSING job
+		// must end FAILED/draft_discarded and the old
+		// worker must not complete or fail it afterwards.
+		$conversationId = $this->insertConversation();
+		$sourceId = $this->insertInbound($conversationId);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId,
+			$sourceId
+		);
+		$jobs->enqueue($sourceId);
+		$claimed = $jobs->claimNext('worker-a');
+		$this->assertSame('PROCESSING', $claimed['status']);
+
+		$this->assertTrue($messages->discardDraft(
+			$draftId,
+			$this->versionOf($draftId)
+		));
+		$row = $this->jobRow($sourceId);
+		$this->assertSame('FAILED', $row['status']);
+		$this->assertSame(
+			'draft_discarded',
+			$row['last_error']
+		);
+		$this->assertNull($row['claim_token']);
+		$this->assertFalse(
+			$jobs->markCompleted($sourceId, 'worker-a')
+		);
+		$this->assertNull($jobs->recordFailure(
+			$sourceId,
+			'worker-a',
+			'late failure'
+		));
+		$this->assertNull($jobs->claimNext('worker-b'));
+
+		// Abandoned PROCESSING with an already discarded
+		// draft (e.g. discarded before this guard
+		// existed): recovery must not resurrect it to
+		// PENDING, consume an attempt, allow manual
+		// retry, or let the processor generate.
+		$sourceId = $this->insertInbound($conversationId);
+		$draftId = $this->insertApprovedDraft(
+			$conversationId,
+			$sourceId
+		);
+		$jobs->enqueue($sourceId);
+		$jobs->claimNext('abandoned-worker');
+		pg_query_params(
+			self::$connection,
+			"UPDATE sales_messages SET status = 'DISCARDED' " .
+			'WHERE sales_message_id = $1',
+			[$draftId]
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_ai_draft_jobs SET ' .
+			'claimed_at = CURRENT_TIMESTAMP - ' .
+			"INTERVAL '2 hours' WHERE " .
+			'source_inbound_message_id = $1',
+			[$sourceId]
+		);
+
+		$this->assertSame(1, $jobs->recoverAbandoned());
+		$row = $this->jobRow($sourceId);
+		$this->assertSame(
+			'FAILED',
+			$row['status'],
+			'Recovery must not resurrect a discarded draft.'
+		);
+		$this->assertSame(
+			'draft_discarded',
+			$row['last_error']
+		);
+		$this->assertSame('0', $row['attempts']);
+		$this->assertFalse($jobs->retryFailed($sourceId));
+
+		$service = $this->createMock(
+			\App\AiSales\SalesMessageService::class
+		);
+		$service->expects($this->never())
+			->method('generateAiDraft');
+		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
+			$jobs,
+			$messages,
+			$service
+		);
+		$stats = $processor->process(10);
+		$this->assertSame(0, $stats['processed']);
+		$this->assertSame(
+			'FAILED',
+			$this->jobRow($sourceId)['status']
+		);
+	}
+
+	public function testDiscoveryJobLifecycleIdempotencyIsolationAndClaimOwnership(): void
+	{
+		$userId = $this->insertReturningId(
+			"INSERT INTO users (name) " .
+			"VALUES ('Discovery Owner') RETURNING user_id"
+		);
+		$otherId = $this->insertReturningId(
+			"INSERT INTO users (name) " .
+			"VALUES ('Discovery Other') RETURNING user_id"
+		);
+		$repo = new \App\AiSales\SalesDiscoveryJobRepository();
+		$payload = [
+			'searches' => [[
+				'country' => 'Mexico',
+				'city' => 'Guadalajara',
+				'industry' => 'Logistics',
+				'limit' => 5,
+			]],
+			'suggestions' => [],
+		];
+		$job = $repo->enqueue($userId, 'request-key-1', $payload);
+		$again = $repo->enqueue($userId, 'request-key-1', $payload);
+		$this->assertTrue($job['created']);
+		$this->assertFalse($again['created']);
+		$this->assertSame(
+			$job['sales_discovery_job_id'],
+			$again['sales_discovery_job_id']
+		);
+		$this->assertNull(
+			$repo->findForUser(
+				$job['sales_discovery_job_id'],
+				$otherId
+			)
+		);
+		$claimed = $repo->claimNext('claim-token-a');
+		$this->assertSame(
+			$job['sales_discovery_job_id'],
+			$claimed['sales_discovery_job_id']
+		);
+		$this->assertNull(
+			$repo->claimNext('claim-token-b'),
+			'Second worker must not claim same job.'
+		);
+		$this->assertFalse(
+			$repo->markCompleted(
+				$job['sales_discovery_job_id'],
+				'wrong-token',
+				[]
+			)
+		);
+		$this->assertTrue(
+			$repo->markCompleted(
+				$job['sales_discovery_job_id'],
+				'claim-token-a',
+				[['name' => 'Acme']]
+			)
+		);
+		$done = $repo->findForUser(
+			$job['sales_discovery_job_id'],
+			$userId
+		);
+		$this->assertSame('COMPLETED', $done['status']);
+		$this->assertSame(
+			'Acme',
+			$done['result_payload']['companies'][0]['name']
+		);
+		$view =
+			\App\AiSales\SalesDiscoveryJobRepository::publicView(
+				$done
+			);
+		$this->assertArrayNotHasKey('claim_token', $view);
+		$this->assertArrayNotHasKey('request_payload', $view);
+	}
+
+	public function testDiscoveryIdempotencyKeyRejectsDifferentPayload(): void
+	{
+		$userId = $this->insertReturningId(
+			"INSERT INTO users (name) " .
+			"VALUES ('Discovery Mismatch') RETURNING user_id"
+		);
+		$repo = new \App\AiSales\SalesDiscoveryJobRepository();
+		$repo->enqueue(
+			$userId,
+			'request-key-mismatch',
+			['searches' => [['country' => 'Mexico']]]
+		);
+		try {
+			$repo->enqueue(
+				$userId,
+				'request-key-mismatch',
+				['searches' => [['country' => 'Colombia']]]
+			);
+			$this->fail('Different payload must be rejected.');
+		} catch (DomainException $error) {
+			$this->assertSame(409, $error->getCode());
+		}
+		$count = pg_fetch_result(
+			pg_query(
+				self::$connection,
+				'SELECT count(*) FROM sales_discovery_jobs'
+			),
+			0,
+			0
+		);
+		$this->assertSame('1', $count);
+	}
+
+	public function testDiscoveryJobRetriesTerminalFailureAndAbandonedRecovery(): void
+	{
+		$userId = $this->insertReturningId(
+			"INSERT INTO users (name) " .
+			"VALUES ('Discovery Retry') RETURNING user_id"
+		);
+		$repo = new \App\AiSales\SalesDiscoveryJobRepository();
+		$job = $repo->enqueue(
+			$userId,
+			'request-key-2',
+			[
+				'searches' => [['country' => 'Mexico']],
+				'suggestions' => [],
+			]
+		);
+		$repo->claimNext('token-1');
+		$retry = $repo->recordFailure(
+			$job['sales_discovery_job_id'],
+			'token-1',
+			'Bearer secret-token failed'
+		);
+		$this->assertSame('PENDING', $retry['status']);
+		$this->assertSame(1, $retry['attempts']);
+		$this->assertStringNotContainsString(
+			'secret-token',
+			(string)$retry['last_error']
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_discovery_jobs ' .
+			'SET next_attempt_at = CURRENT_TIMESTAMP ' .
+			'WHERE sales_discovery_job_id = $1',
+			[$job['sales_discovery_job_id']]
+		);
+		$repo->claimNext('token-2');
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_discovery_jobs SET claimed_at = ' .
+			"CURRENT_TIMESTAMP - INTERVAL '2 hours' " .
+			'WHERE sales_discovery_job_id = $1',
+			[$job['sales_discovery_job_id']]
+		);
+		$this->assertSame(1, $repo->recoverAbandoned(900));
+		$recovered = $repo->findForUser(
+			$job['sales_discovery_job_id'],
+			$userId
+		);
+		$this->assertSame('PENDING', $recovered['status']);
+		$this->assertSame(2, $recovered['attempts']);
+		$repo->claimNext('token-3');
+		$failed = $repo->recordFailure(
+			$job['sales_discovery_job_id'],
+			'token-3',
+			'provider failed'
+		);
+		$this->assertSame('FAILED', $failed['status']);
+		$this->assertSame(3, $failed['attempts']);
+	}
+
+	public function testDiscoveryConcurrentClaimWithIndependentConnections(): void
+	{
+		$userId = $this->insertReturningId(
+			"INSERT INTO users (name) " .
+			"VALUES ('Discovery Concurrent') RETURNING user_id"
+		);
+		$repo = new \App\AiSales\SalesDiscoveryJobRepository();
+		$job = $repo->enqueue(
+			$userId,
+			'request-key-concurrent',
+			['searches' => [['country' => 'Mexico']]]
+		);
+		$first = self::connect();
+		$second = self::connect();
+		try {
+			$firstPid = pg_fetch_result(
+				pg_query($first, 'SELECT pg_backend_pid()'),
+				0,
+				0
+			);
+			$secondPid = pg_fetch_result(
+				pg_query($second, 'SELECT pg_backend_pid()'),
+				0,
+				0
+			);
+			$this->assertNotSame($firstPid, $secondPid);
+			// Hold the row lock in a real transaction on the
+			// first connection; SKIP LOCKED on the second
+			// independent connection must not claim it.
+			pg_query($first, 'BEGIN');
+			pg_query_params(
+				$first,
+				'SELECT sales_discovery_job_id ' .
+				'FROM sales_discovery_jobs ' .
+				'WHERE sales_discovery_job_id = $1 FOR UPDATE',
+				[$job['sales_discovery_job_id']]
+			);
+			$secondRepo =
+				new \App\AiSales\SalesDiscoveryJobRepository(
+					$second
+				);
+			$this->assertNull(
+				$secondRepo->claimNext('token-second'),
+				'Locked job must be skipped, not claimed twice.'
+			);
+			pg_query($first, 'ROLLBACK');
+			$claimed = $secondRepo->claimNext('token-second');
+			$this->assertSame(
+				$job['sales_discovery_job_id'],
+				$claimed['sales_discovery_job_id']
+			);
+			$firstRepo =
+				new \App\AiSales\SalesDiscoveryJobRepository(
+					$first
+				);
+			$this->assertNull(
+				$firstRepo->claimNext('token-first')
+			);
+		} finally {
+			@pg_query($first, 'ROLLBACK');
+			pg_close($first);
+			pg_close($second);
+		}
+	}
+
+	public function testDiscoveryProcessorPersistsResultsAndAuditsOnce(): void
+	{
+		$userId = $this->insertReturningId(
+			"INSERT INTO users (name) " .
+			"VALUES ('Discovery Processor') RETURNING user_id"
+		);
+		$repo = new \App\AiSales\SalesDiscoveryJobRepository();
+		$repo->enqueue(
+			$userId,
+			'request-key-3',
+			[
+				'searches' => [['country' => 'Mexico']],
+				'suggestions' => [],
+			]
+		);
+		$client = new class extends AiSalesAgentClient {
+			public function discoverCompanies(
+				array $request
+			): array {
+				return [['name' => 'Slow Co']];
+			}
+		};
+		$audit = [];
+		$processor =
+			new \App\AiSales\SalesDiscoveryJobProcessor(
+				$repo,
+				$client,
+				function (...$args) use (&$audit) {
+					$audit[] = $args;
+				}
+			);
+		$stats = $processor->process(5);
+		$this->assertSame(1, $stats['completed']);
+		// A second worker run finds no job and must not
+		// write a second audit entry.
+		$processor->process(5);
+		$this->assertCount(1, $audit);
+		$this->assertSame($userId, $audit[0][0]);
+		$this->assertSame(
+			'discover_sales_companies',
+			$audit[0][1]
+		);
+		$this->assertStringContainsString(
+			'Discovered 1',
+			$audit[0][2]
+		);
+		$row = pg_fetch_assoc(pg_query(
+			self::$connection,
+			'SELECT status, result_payload ' .
+			'FROM sales_discovery_jobs'
+		));
+		$this->assertSame('COMPLETED', $row['status']);
+		$this->assertStringContainsString(
+			'Slow Co',
+			$row['result_payload']
+		);
 	}
 
 }

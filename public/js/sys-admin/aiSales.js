@@ -122,6 +122,9 @@ window.loadAiSales = async function () {
 
 	const salesContactsCache = new Map();
 
+	let activeDiscoveryJobId = null;
+	let discoveryPollingPromise = null;
+	let discoverySubmitting = false;
 	let prospectSearchContext = {
 		market: null,
 		language: null
@@ -475,8 +478,316 @@ window.loadAiSales = async function () {
 			'submit',
 			searchProspects
 		);
+		recoverDiscoveryJob();
 	}
 
+
+	function discoveryStorage() {
+		try {
+			return window.sessionStorage;
+		} catch {
+			return null;
+		}
+	}
+
+	function readDiscoveryState() {
+		try {
+			return JSON.parse(
+				discoveryStorage()
+					?.getItem('aiSalesDiscoveryJob') || 'null'
+			);
+		} catch {
+			return null;
+		}
+	}
+
+	function saveDiscoveryState(state) {
+		activeDiscoveryJobId = state?.jobId || null;
+		if (state) {
+			discoveryStorage()?.setItem(
+				'aiSalesDiscoveryJob',
+				JSON.stringify(state)
+			);
+		} else {
+			discoveryStorage()
+				?.removeItem('aiSalesDiscoveryJob');
+		}
+	}
+
+	function clearDiscoveryJob() {
+		saveDiscoveryState(null);
+	}
+
+	function discoveryDelay(milliseconds) {
+		return new Promise(
+			resolve => setTimeout(resolve, milliseconds)
+		);
+	}
+
+	async function fetchDiscoveryJson(url, options, timeoutMs) {
+		const controller = new AbortController();
+		const timer = setTimeout(
+			() => controller.abort(),
+			timeoutMs
+		);
+		try {
+			const response = await fetch(url, {
+				...options,
+				credentials: 'same-origin',
+				signal: controller.signal
+			});
+			const data = await response.json().catch(() => null);
+			return { response, data };
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	function discoveryElements() {
+		return {
+			resultsContainer: document.getElementById(
+				'ai-sales-prospect-results'
+			),
+			button: document.getElementById(
+				'searchProspectsBtn'
+			)
+		};
+	}
+
+	function showDiscoveryError(message) {
+		const { resultsContainer, button } =
+			discoveryElements();
+		if (resultsContainer) {
+			resultsContainer.innerHTML = `
+				<div class="ai-sales-prospect-error">
+					<strong>Could not search prospects.</strong>
+					<p>${escapeHtml(message)}</p>
+				</div>
+			`;
+		}
+		if (button) {
+			button.disabled = false;
+			button.textContent = 'Search prospects';
+		}
+	}
+
+	async function pollDiscoveryJob(jobId) {
+		if (
+			discoveryPollingPromise &&
+			activeDiscoveryJobId === jobId
+		) {
+			return discoveryPollingPromise;
+		}
+		activeDiscoveryJobId = jobId;
+		discoveryPollingPromise = (async () => {
+			let temporaryErrors = 0;
+			while (true) {
+				const { resultsContainer, button } =
+					discoveryElements();
+				if (button) {
+					button.disabled = true;
+					button.textContent = 'Searching...';
+				}
+				let result;
+				try {
+					result = await fetchDiscoveryJson(
+						'api/get_sales_discovery_status.php' +
+							`?job_id=${encodeURIComponent(jobId)}`,
+						{
+							headers: {
+								'Accept': 'application/json'
+							}
+						},
+						window.__AI_SALES_FETCH_TIMEOUT_MS ||
+							10000
+					);
+				} catch (networkError) {
+					temporaryErrors++;
+					if (resultsContainer) {
+						resultsContainer.innerHTML = `
+							<div class="ai-sales-prospect-loading">
+								<div>
+									<p>Connection interrupted.
+									Retrying prospect search status...</p>
+								</div>
+							</div>
+						`;
+					}
+					await discoveryDelay(
+						window.__AI_SALES_POLL_MS || 3000
+					);
+					continue;
+				}
+				const { response, data } = result;
+				if (!response.ok || !data?.success) {
+					if (response.status >= 500) {
+						temporaryErrors++;
+						await discoveryDelay(
+							window.__AI_SALES_POLL_MS || 3000
+						);
+						continue;
+					}
+					if (response.status === 404) {
+						clearDiscoveryJob();
+					}
+					// 401/403 keep the saved job so polling can
+					// resume after signing in again / reopening.
+					throw new Error(
+						response.status === 401
+							? 'Your session has expired. ' +
+								'Sign in again to resume ' +
+								'the prospect search.'
+							: data?.message ||
+								'Could not check prospect search.'
+					);
+				}
+				temporaryErrors = 0;
+				const job = data.data || {};
+				if (job.status === 'COMPLETED') {
+					if (!Array.isArray(job.companies)) {
+						throw new Error(
+							'Invalid company discovery response.'
+						);
+					}
+					const saved = readDiscoveryState() || {};
+					prospectSearchContext =
+						saved.context || prospectSearchContext;
+					// Persist completed results so closing and
+					// reopening the interface can render them
+					// again without a new search.
+					saveDiscoveryState({
+						...saved,
+						jobId,
+						context: prospectSearchContext,
+						completedCompanies: job.companies
+					});
+					renderProspectResults(job.companies);
+					return;
+				}
+				if (job.status === 'FAILED') {
+					clearDiscoveryJob();
+					throw new Error(
+						job.error ||
+						'Prospect discovery failed. ' +
+						'Please try a new search.'
+					);
+				}
+				if (resultsContainer) {
+					const message =
+						job.status === 'PROCESSING'
+							? 'AI is searching and analyzing ' +
+								'companies...'
+							: 'Prospect search queued...';
+					resultsContainer.innerHTML = `
+						<div class="ai-sales-prospect-loading">
+							<div><p>${message}</p></div>
+						</div>
+					`;
+				}
+				await discoveryDelay(
+					window.__AI_SALES_POLL_MS || 3000
+				);
+			}
+		})();
+		try {
+			await discoveryPollingPromise;
+		} catch (error) {
+			showDiscoveryError(
+				error.message || 'Unknown error.'
+			);
+		} finally {
+			discoveryPollingPromise = null;
+			const { button } = discoveryElements();
+			if (button && !discoverySubmitting) {
+				button.disabled = false;
+				button.textContent = 'Search prospects';
+			}
+		}
+	}
+
+	async function submitDiscoveryRequest(state) {
+		// Persist key + payload before POST: if the 202 is
+		// lost, a retry reuses exactly the same request.
+		saveDiscoveryState(state);
+		let result;
+		try {
+			result = await fetchDiscoveryJson(
+				'api/discover_sales_companies.php',
+				{
+					method: 'POST',
+					headers: {
+						'Accept': 'application/json',
+						'Content-Type': 'application/json'
+					},
+					body: JSON.stringify({
+						...state.payload,
+						idempotency_key: state.requestKey
+					})
+				},
+				window.__AI_SALES_FETCH_TIMEOUT_MS || 15000
+			);
+		} catch (networkError) {
+			throw new Error(
+				'Connection failed while queueing prospect ' +
+				'search. Submit again to safely resume ' +
+				'the same request.'
+			);
+		}
+		const { response, data } = result;
+		if (
+			!response.ok ||
+			!data?.success ||
+			!data.data?.job_id
+		) {
+			if (response.status === 400 ||
+				response.status === 409) {
+				clearDiscoveryJob();
+			}
+			throw new Error(
+				data?.success === false &&
+				response.status < 500
+					? data.message ||
+						'Could not queue prospect search.'
+					: 'Could not queue prospect search ' +
+						`(HTTP ${response.status}). ` +
+						'Submit again to safely resume ' +
+						'the same request.'
+			);
+		}
+		state.jobId = data.data.job_id;
+		saveDiscoveryState(state);
+		await pollDiscoveryJob(state.jobId);
+	}
+
+	function recoverDiscoveryJob() {
+		const saved = readDiscoveryState();
+		if (!saved) {
+			return;
+		}
+		prospectSearchContext =
+			saved.context || prospectSearchContext;
+		if (Array.isArray(saved.completedCompanies)) {
+			renderProspectResults(
+				saved.completedCompanies
+			);
+		} else if (saved.jobId) {
+			pollDiscoveryJob(saved.jobId);
+		} else if (saved.requestKey && saved.payload) {
+			if (discoverySubmitting) {
+				return;
+			}
+			discoverySubmitting = true;
+			submitDiscoveryRequest(saved)
+				.catch(error => {
+					showDiscoveryError(
+						error.message || 'Unknown error.'
+					);
+				})
+				.finally(() => {
+					discoverySubmitting = false;
+				});
+		}
+	}
 
 	async function searchProspects(
 		event
@@ -501,6 +812,21 @@ window.loadAiSales = async function () {
 			return;
 		}
 
+
+		if (discoverySubmitting || discoveryPollingPromise) {
+			return;
+		}
+		const savedDiscovery = readDiscoveryState();
+		if (savedDiscovery?.jobId &&
+			!Array.isArray(
+				savedDiscovery.completedCompanies
+			)) {
+			prospectSearchContext =
+				savedDiscovery.context ||
+				prospectSearchContext;
+			pollDiscoveryJob(savedDiscovery.jobId);
+			return;
+		}
 
 		const market =
 			document.getElementById(
@@ -636,46 +962,48 @@ window.loadAiSales = async function () {
 		// Keep loading state visible while redesigning.
 		// return;
 
-		prospectSearchContext = {
-			market:
-				market || null,
+		// Retrying a lost 202 must keep the original
+		// search context, not whatever the form shows now.
+		if (savedDiscovery?.requestKey &&
+			savedDiscovery?.payload &&
+			!Array.isArray(
+				savedDiscovery.completedCompanies
+			)) {
+			prospectSearchContext =
+				savedDiscovery.context ||
+				prospectSearchContext;
+		} else {
+			prospectSearchContext = {
+				market:
+					market || null,
 
-			language:
-				language || null
-		};
+				language:
+					language || null
+			};
+		}
 
 
+		discoverySubmitting = true;
 		try {
-			// One attempt only: retries live server-side. Repeating this POST
-			// could duplicate discovery work. global budget: Python 70s < PHP 80s < JS 90s (incl. response read) < Nginx 150s.
-			const controller = new AbortController();
-			const timeoutId = setTimeout(() => controller.abort(), 90000);
-			let response; let data;
-			try {
-				response = await fetch('api/discover_sales_companies.php', {method:'POST', credentials:'same-origin', signal:controller.signal, headers:{'Accept':'application/json','Content-Type':'application/json'}, body:JSON.stringify({searches:[search], suggestions})});
-				data = await response.json().catch((error) => { if (error?.name === 'AbortError') throw error; return null; });
-			} catch (networkError) {
-				throw new Error(networkError?.name === 'AbortError' ? 'Prospect search timed out. Please try again.' : 'Connection failed while searching prospects. Please try again.');
-			} finally {
-				clearTimeout(timeoutId);
+			let state = savedDiscovery;
+			if (!state?.requestKey || !state?.payload ||
+				Array.isArray(state.completedCompanies)) {
+				const requestKey = (
+					window.crypto?.randomUUID?.() ||
+					`ui-${Date.now()}-` +
+					Math.random().toString(16).slice(2)
+				).replaceAll('-', '').slice(0, 64);
+				state = {
+					requestKey,
+					payload: {
+						searches: [search],
+						suggestions
+					},
+					context: prospectSearchContext,
+					jobId: null
+				};
 			}
-			if (!response.ok || !data || !data.success) throw new Error(data?.success === false && response.status < 500 ? (data.message || 'Could not discover companies.') : `Could not discover companies (HTTP ${response.status}).`);
-
-			const companies =
-				data.data?.companies;
-
-
-			if (!Array.isArray(companies)) {
-				throw new Error(
-					'Invalid company discovery response.'
-				);
-			}
-
-
-			renderProspectResults(
-				companies
-			);
-
+			await submitDiscoveryRequest(state);
 		} catch (error) {
 			console.error(
 				'Error discovering companies:',
@@ -698,9 +1026,9 @@ window.loadAiSales = async function () {
 			`;
 
 		} finally {
+			discoverySubmitting = false;
 			button.disabled = false;
-			button.textContent =
-				originalText;
+			button.textContent = originalText;
 		}
 	}
 

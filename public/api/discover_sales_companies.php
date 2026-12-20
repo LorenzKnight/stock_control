@@ -1,148 +1,64 @@
 <?php
 
-use App\AiSales\AiSalesAgentClient;
+use App\AiSales\SalesDiscoveryEndpoint;
+use App\AiSales\SalesDiscoveryJobRepository;
 
 require_once('../inc/cors.php');
 require_once('../logic/stock_be.php');
 
-header("Content-Type: application/json");
-
-$response = [
-	"success" => false,
-	"message" => "Invalid request."
-];
+header('Content-Type: application/json');
 
 try {
-	if ($_SERVER["REQUEST_METHOD"] !== "POST") {
-		throw new Exception(
-			"Method not allowed."
-		);
+	if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+		throw new Exception('Method not allowed.');
 	}
-
-
-	$authUser = requireAuth();
-	$userId = (int)($authUser["user_id"] ?? 0);
-
-	if ($userId <= 0) {
-		throw new Exception(
-			"Unauthorized access."
-		);
-	}
-
-
-	$hasRootAccess = check_user_permission(
-		$userId,
-		"root_access"
+	$userId = SalesDiscoveryEndpoint::authorize(
+		'requireAuth',
+		'check_user_permission'
 	);
-
-	$hasSystemAdminAccess = check_user_permission(
-		$userId,
-		"system_admin"
+	$input = json_decode(
+		file_get_contents('php://input'),
+		true
 	);
-
-	if (
-		!$hasRootAccess &&
-		!$hasSystemAdminAccess
-	) {
-		throw new Exception(
-			"Permission denied."
-		);
-	}
-
-
-	$input =
-		json_decode(
-			file_get_contents(
-				'php://input'
-			),
-			true
-		);
-
 	if (!is_array($input)) {
 		throw new InvalidArgumentException(
-			"Invalid JSON input."
+			'Invalid JSON input.'
 		);
 	}
-
-
-	$searches = $input["searches"] ?? null;
-
-	if (
-		!is_array($searches) ||
-		empty($searches)
-	) {
+	$searches = $input['searches'] ?? null;
+	$suggestions = $input['suggestions'] ?? [];
+	if (!is_array($searches) || empty($searches)) {
 		throw new InvalidArgumentException(
-			"At least one company search is required."
+			'At least one company search is required.'
 		);
 	}
-
-
-	$suggestions = $input["suggestions"] ?? [];
-
 	if (!is_array($suggestions)) {
 		throw new InvalidArgumentException(
-			"Company suggestions must be an array."
+			'Company suggestions must be an array.'
 		);
 	}
-
-	$aiSalesAgentClient = new AiSalesAgentClient();
-
-	$companies =
-		$aiSalesAgentClient->discoverCompanies(
-			[
-				"searches" =>
-					$searches,
-
-				"suggestions" =>
-					$suggestions
-			]
-		);
-
-
-	try {
-		$companyCount = count($companies);
-
-		log_activity(
-			$userId,
-			"discover_sales_companies",
-			"Discovered {$companyCount} AI Sales company candidates.",
-			"sales_companies",
-			0
-		);
-
-	} catch (Throwable $e) {
-		error_log(
-			"Could not log AI Sales company discovery [" . get_class($e) . "]"
-		);
+	$key = trim((string)($input['idempotency_key'] ?? ''));
+	if ($key === '') {
+		$key = bin2hex(random_bytes(16));
 	}
-
-
-	$response = [
-		"success" => true,
-		"message" => "Companies discovered successfully.",
-		"data" => [
-			"companies" => $companies
+	$job = (new SalesDiscoveryJobRepository())->enqueue(
+		$userId,
+		$key,
+		[
+			'searches' => array_values($searches),
+			'suggestions' => array_values($suggestions),
 		]
-	];
-
-} catch (Throwable $e) {
-	$message = $e->getMessage();
-	$status = 500;
-	if ($e instanceof InvalidArgumentException) $status = 400;
-	elseif ($message === "Permission denied.") $status = 403;
-	elseif ($message === "Unauthorized access.") $status = 401;
-	elseif ($message === "Method not allowed.") $status = 405;
-	elseif (str_contains($message, "AI Sales Agent")) $status = 502;
-	http_response_code($status);
-	error_log("AI Sales company discovery failed [" . get_class($e) . "] status=" . $status);
-	$response["message"] = $status >= 500 ? "Could not discover companies. Please try again." : $message;
+	);
+	http_response_code(202);
+	echo json_encode(
+		[
+			'success' => true,
+			'message' => 'Prospect discovery queued.',
+			'data' => SalesDiscoveryJobRepository::publicView($job),
+		],
+		JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+	);
+} catch (Throwable $error) {
+	SalesDiscoveryEndpoint::sendError($error);
 }
-
-
-echo json_encode(
-	$response,
-	JSON_UNESCAPED_UNICODE |
-	JSON_UNESCAPED_SLASHES
-);
-
 exit;
