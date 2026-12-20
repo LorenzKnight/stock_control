@@ -596,3 +596,98 @@ implementación, no durante su ejecución.
 
 Las fuentes secundarias se usan solo para el mínimo parcheado; la
 confirmación autoritativa es el audit de cada ecosistema al ejecutar §6.
+
+## 11. Implementación ejecutada (2026-12-20, aprobación de Lorenz)
+
+Lorenz aprobó la propuesta consolidada de §6. La implementación se aplicó
+sobre esta misma rama/PR #13 (draft) en cinco commits, en el orden de §6.0,
+con `firebase/php-jwt` aislado en el último. Sin merge ni despliegue.
+
+### Audits de línea base (§6.1) y posteriores
+
+- **Composer:** línea base re-ejecutada: **95 advisories / 8 paquetes**
+  (idéntica a la aportada por Lorenz). Tras el commit 1: solo el advisory de
+  `firebase/php-jwt`. Tras el commit 5: **`composer audit --locked` limpio**
+  (`advisories: []`, `abandoned: []`).
+- **npm (raíz y `public/`):** `npm audit` sigue bloqueado desde este entorno
+  (403 `policy_denied` del registro); **sin resultado**, no se buscó evasión.
+  Pendiente de ejecutar en el host de Lorenz o en CI antes de mergear.
+  `npm audit signatures` en `public/`: firmas del registro verificadas.
+- **Python:** `pip-audit` línea base: **1 vulnerabilidad**,
+  `opentelemetry-api 1.45.1` (CVE-2026-126360, fix 1.45.2). No marcó
+  fastapi/starlette. Tras el commit 3: **sin vulnerabilidades conocidas**.
+
+### Versiones resueltas exactas
+
+- **Commit 1 (Composer compatible):** `phpmailer/phpmailer` v7.0.1 → v7.4.1
+  (restricción `^7.0` → `^7.4`), `spomky-labs/pki-framework` 1.4.0 → 1.6.4,
+  `web-token/jwt-library` 4.1.2 → 4.2.10, `guzzlehttp/guzzle` 7.10.0 →
+  7.19.1, `guzzlehttp/psr7` 2.8.0 → 2.13.8 (guzzle 7.19.1 exige `^2.13.8`;
+  dentro de la línea 2.13.x aceptada en §6.0), `symfony/http-foundation`
+  v7.4.23 → v7.4.27, `nesbot/carbon` 3.15.1 → 3.15.2. Transitivas exigidas
+  por el resolver, enumeradas: `brick/math` 0.14.1 → 1.0.0,
+  `guzzlehttp/promises` 2.3.0 → 2.6.2, `symfony/deprecation-contracts`
+  v3.6.0 → v3.8.1, `symfony/polyfill-mbstring` v1.43.3 → v1.44.1,
+  `symfony/polyfill-php80` (nueva) v1.43.0, `symfony/polyfill-php83`
+  v1.43.0 → v1.44.1, `symfony/translation` v7.4.23 → v7.4.27. Un primer
+  `composer update` sin fijar versiones resolvió fuera de las líneas
+  aprobadas (phpmailer 7.5.0, web-token 4.3.1, carbon 3.16.0); se descartó
+  y se re-resolvió con versiones exactas. Ningún otro paquete se movió.
+- **Commit 2 (Node bridge):** `ws` 8.18.3 → 8.23.0 (pin exacto),
+  `proxy-addr` 2.0.7 → 2.0.8, `body-parser` 2.2.0 → 2.4.0, `qs` 6.14.0 →
+  6.16.3 (exacto aprobado; `npm update` resolvía 6.17.2 y se corrigió el
+  lock a 6.16.3 con su integridad oficial, verificado con `npm ci` limpio).
+  Transitivas exigidas por `body-parser` 2.4.0/`qs` 6.16.3, enumeradas:
+  `content-type` 2.1.0 (anidada en body-parser y type-is), `debug`
+  4.4.1 → 4.4.3, `es-object-atoms` 1.1.1 → 1.1.2, `hasown` 2.0.2 → 2.0.4,
+  `http-errors` 2.0.0 → 2.0.1, `iconv-lite` 0.6.3 → 0.7.3,
+  `object-inspect` 1.13.4 → 1.14.0, `raw-body` 3.0.0 → 3.0.2,
+  `side-channel` 1.1.0 → 1.1.1, `side-channel-list` 1.0.0 → 1.0.1,
+  `type-is` 2.0.1 → 2.1.0; desaparece `http-errors/node_modules/statuses`
+  anidada (deduplicada). `public/node_modules` versionado actualizado en el
+  mismo commit, limitado a los paquetes anteriores. Manifiesto raíz sin
+  cambios. `express 5.1.0` y `cors 2.8.5` intactos.
+- **Commit 3 (Python):** `fastapi` 0.162.0 → 0.163.2, `starlette` 1.9.0 →
+  1.11.0 y, como cambio extra exigido por el audit de línea base,
+  `opentelemetry-api` 1.45.1 → 1.45.2 (fix mínimo de CVE-2026-126360;
+  paquete fuera de la lista de §6.4, se declara aquí para revisión).
+  `constraints.txt` verificado desde un venv limpio instalando solo
+  `requirements.txt`: resuelve con solo esos tres cambios, sin altas ni
+  bajas de paquetes; los duplicados señalados en §4 (`httpx2`, `httpcore2`,
+  `truststore`, …) sí los instala el entorno limpio y se quedan.
+- **Commit 4 (tests auth):** `tests/Auth/JwtAuthRegressionTest.php` (7 tests),
+  verde sobre php-jwt v6.11.1 antes del salto. Incluye fixture de token
+  emitido con v6.11.1. Refresh y verificación de email son tokens opacos en
+  BD, no JWT.
+- **Commit 5 (jwt aislado):** `firebase/php-jwt` v6.11.1 → v7.3.1
+  (restricción `^6.11` → `^7.0`), único paquete movido en el lock. Sin
+  cambios de código: la API usada (`JWT::encode`, `JWT::decode` con `Key`
+  HS256) es compatible. El changelog 7.0.0 añade validación de longitud de
+  clave: HS256 exige ≥32 bytes; la clave actual del proyecto (35 bytes)
+  cumple. El fixture v6 verifica sobre v7: **las sesiones/tokens existentes
+  no se invalidan**.
+
+### Validación ejecutada
+
+- Quality gate completo local (PHP 8.3.6, PostgreSQL 16 aislado
+  `allstockcontrol_test`): sintaxis PHP OK, **PHPUnit 376 tests / 2080
+  assertions** (369 previos + 7 de auth), **integración PostgreSQL 100
+  tests / 1366 assertions**, PHPStan sin errores. `composer validate
+  --strict` sigue fallando por causa preexistente ajena (sin `name`/
+  `description` en composer.json); no se tocó.
+- Instalaciones limpias: `composer install` desde lock OK; `npm ci` en
+  `public/` OK; venv Python limpio desde `requirements.txt` OK con
+  `pip check` limpio.
+- JS: suite completa OK (`WsBridgeValidationTest`, `WsRealIntegrationTest`
+  real HTTP/WebSocket, `AiSalesRegenLifecycleTest`).
+- Python: **63 tests OK** con el set actualizado.
+- No ejecutado: `npm audit` (bloqueado, arriba), PHP 8.4 local (lo cubre CI),
+  build Docker real, envío SMTP real (prohibido), firma VAPID contra
+  endpoint real. Dependabot sigue sin verificarse por API (403).
+
+### Cambios PostgreSQL
+
+Ninguno. Sin SQL incremental.
+
+Pendiente antes de merge: revisión de Friday, `npm audit` en host/CI,
+autorización explícita de Lorenz para merge y despliegue por separado.
