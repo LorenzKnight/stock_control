@@ -15,3 +15,18 @@ Production: run the same command from a dedicated PM2/cron worker every minute, 
 ## Rollback
 
 Stop the discovery worker and roll back application code. The additive table can remain; do not drop it during rollback because queued/completed results and audit state would be lost. Jobs left PENDING/PROCESSING become inert until the worker returns; abandoned PROCESSING jobs are recovered by the worker after the stale threshold.
+
+## End-to-end check (>60 s, client disconnects)
+
+Against the guarded isolated test database, with the schema dump applied:
+
+```bash
+AI_SALES_PG_TESTS=1 AI_SALES_PG_HOST=127.0.0.1 \
+AI_SALES_PG_PORT=55432 AI_SALES_PG_DB=allstockcontrol_test \
+AI_SALES_PG_USER=postgres AI_SALES_PG_PASSWORD=test \
+php tests/E2e/discovery-over-60s.php
+```
+
+The enqueue returns immediately, a separate worker process runs a 65-second
+fake provider call, and the initiating process only polls the durable job
+afterwards. Set `DISCOVERY_E2E_DELAY_SECONDS` to shorten it locally.
