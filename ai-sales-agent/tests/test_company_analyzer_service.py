@@ -278,6 +278,15 @@ class CompanyAnalyzerServiceTest(
             []
         )
 
+    async def testFallsBackWhenAiFailsTwice(self) -> None:
+        provider=AsyncMock(); provider.generate_structured.side_effect=RuntimeError("provider unavailable")
+        search=CompanySearchCriteria(search_id="gdl",country="Mexico",city="Guadalajara",industry="Ferreterías y materiales",limit=5)
+        results=[SearchResult(title="Ferretería Central | Guadalajara",url="https://ferreteriacentral.mx/sucursales",snippet="Ferretería y materiales en Guadalajara"),SearchResult(title="Directory",url="https://facebook.com/example",snippet="Guadalajara ferreteria")]
+        with patch("app.company_analyzer_service.create_ai_provider",return_value=provider), patch("app.company_analyzer_service.asyncio.sleep",new=AsyncMock()):
+            candidates=await CompanyAnalyzerService().analyze_results(search=search,results=results)
+        self.assertEqual(provider.generate_structured.await_count,2)
+        self.assertEqual([c.domain for c in candidates],["ferreteriacentral.mx"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,8 @@
+import asyncio
 import json
+import logging
+import re
+import unicodedata
 
 from textwrap import dedent
 from urllib.parse import urlparse
@@ -14,7 +18,31 @@ from .schemas import (
 from .search.base import SearchResult
 
 
+logger = logging.getLogger(__name__)
+
+
 class CompanyAnalyzerService:
+
+
+    def _fallback_candidates(self, search, results):
+        blocked = ("facebook.com","instagram.com","linkedin.com","youtube.com","wikipedia.org","google.com","bing.com","yelp.com","tripadvisor.com","indeed.com","glassdoor.com")
+        stop = {"company","companies","empresa","empresas","varias","sucursales","distribuidoras","distribuidora","materiales","con","the","and","para","de","la","el","en","y"}
+        def norm(value):
+            return "".join(c for c in unicodedata.normalize("NFKD", (value or "").lower()) if not unicodedata.combining(c))
+        terms = [t for t in re.findall(r"[a-z0-9]+", norm(" ".join(filter(None,[search.industry,search.city,search.country])))) if len(t)>2 and t not in stop]
+        candidates=[]
+        for result in results:
+            parsed=urlparse(result.url); domain=parsed.netloc.lower().removeprefix("www.")
+            if not parsed.scheme or not domain or any(domain==b or domain.endswith("."+b) for b in blocked):
+                continue
+            evidence=norm(f"{result.title} {result.snippet or ''} {result.url}")
+            if terms and not any(term in evidence for term in terms):
+                continue
+            name=re.split(r"\s+[|\-–—:]\s+", result.title.strip())[0].strip()
+            if not name or len(name)>120:
+                continue
+            candidates.append(CompanyCandidate(name=name, website=f"{parsed.scheme}://{parsed.netloc}", domain=domain, country=search.country, city=search.city, industry=search.industry, source_url=result.url, source_text=result.snippet, source_type="DISCOVERY", search_id=search.search_id, suggested_by_user=False))
+        return candidates
 
     async def analyze_results(
         self,
@@ -158,14 +186,18 @@ Classify every supplied result.
 """).strip()
 
 
-        analysis = (
-            await provider.generate_structured(
-                instructions=instructions,
-                user_input=user_input,
-                response_model=
-                    CompanyAnalysisResponse,
-            )
-        )
+        analysis = None
+        for attempt in range(2):
+            try:
+                analysis = await provider.generate_structured(instructions=instructions, user_input=user_input, response_model=CompanyAnalysisResponse)
+                break
+            except Exception as error:
+                logger.warning("Company analyzer AI failure attempt %s (%s)", attempt + 1, type(error).__name__)
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+        if analysis is None:
+            logger.warning("Company analyzer using deterministic fallback")
+            return self._fallback_candidates(search, results)
 
 
         candidates = []

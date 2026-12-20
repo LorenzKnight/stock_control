@@ -646,46 +646,18 @@ window.loadAiSales = async function () {
 
 
 		try {
-			const response =
-				await fetch(
-					'api/discover_sales_companies.php',
-					{
-						method: 'POST',
-
-						headers: {
-							'Accept':
-								'application/json',
-
-							'Content-Type':
-								'application/json'
-						},
-
-						body:
-							JSON.stringify(
-								{
-									searches: [
-										search
-									],
-
-									suggestions:
-										suggestions
-								}
-							)
-					}
-				);
-
-
-			const data =
-				await response.json();
-
-
-			if (!data.success) {
-				throw new Error(
-					data.message ||
-					'Could not discover companies.'
-				);
+			let response;
+			for (let attempt = 0; attempt < 2; attempt++) {
+				try {
+					response = await fetch('api/discover_sales_companies.php', {method:'POST', credentials:'same-origin', headers:{'Accept':'application/json','Content-Type':'application/json'}, body:JSON.stringify({searches:[search], suggestions})});
+					break;
+				} catch (networkError) {
+					if (attempt === 1) throw new Error('Connection failed while searching prospects. Please try again.');
+					await new Promise(resolve => setTimeout(resolve, 1000));
+				}
 			}
-
+			const data = await response.json().catch(() => null);
+			if (!data || !data.success) throw new Error(data?.message || `Could not discover companies (HTTP ${response.status}).`);
 
 			const companies =
 				data.data?.companies;

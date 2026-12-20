@@ -127,7 +127,16 @@ try {
 	];
 
 } catch (Throwable $e) {
-	$response["message"] = $e->getMessage();
+	$message = $e->getMessage();
+	$status = 500;
+	if ($e instanceof InvalidArgumentException) $status = 400;
+	elseif ($message === "Permission denied.") $status = 403;
+	elseif ($message === "Unauthorized access.") $status = 401;
+	elseif ($message === "Method not allowed.") $status = 405;
+	elseif (str_contains($message, "AI Sales Agent")) $status = 502;
+	http_response_code($status);
+	error_log("AI Sales company discovery failed [" . get_class($e) . "]: " . $message);
+	$response["message"] = $status >= 500 && !str_contains($message, "AI Sales Agent") ? "Could not discover companies." : $message;
 }
 
 

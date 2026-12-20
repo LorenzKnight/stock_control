@@ -296,7 +296,7 @@ class CompanyDiscoveryEndpointTest(
 
         self.assertEqual(
             response.status_code,
-            500
+            502
         )
 
         self.assertEqual(
