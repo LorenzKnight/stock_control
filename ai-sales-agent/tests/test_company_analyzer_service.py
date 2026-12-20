@@ -15,6 +15,7 @@ from app.schemas import (
     CompanyAnalysisItem,
     CompanyAnalysisResponse,
     CompanySearchCriteria,
+    CompanySuggestion,
 )
 from app.search.base import SearchResult
 
@@ -278,6 +279,49 @@ class CompanyAnalyzerServiceTest(
             []
         )
 
+    async def testFallsBackWhenAiFails(self) -> None:
+        provider=AsyncMock(); provider.generate_structured.side_effect=RuntimeError("provider unavailable")
+        search=CompanySearchCriteria(search_id="gdl",country="Mexico",city="Guadalajara",industry="Ferreterías y materiales",limit=5)
+        results=[SearchResult(title="Ferretería Central | Guadalajara",url="https://ferreteriacentral.mx/sucursales",snippet="Ferretería y materiales en Guadalajara"),SearchResult(title="Directory",url="https://facebook.com/example",snippet="Guadalajara ferreteria")]
+        with patch("app.company_analyzer_service.create_ai_provider",return_value=provider), patch("app.company_analyzer_service.logger"):
+            candidates=await CompanyAnalyzerService().analyze_results(search=search,results=results)
+        self.assertEqual(provider.generate_structured.await_count,1)
+        self.assertEqual([c.domain for c in candidates],["ferreteriacentral.mx"])
+
+    async def testFallbackRejectsGeoOnlyDirectoryArticleAndRespectsLimit(self) -> None:
+        provider=AsyncMock(); provider.generate_structured.side_effect=RuntimeError("secret-token-should-not-log")
+        search=CompanySearchCriteria(search_id="gdl",country="Mexico",city="Guadalajara",industry="Ferreterías",limit=1)
+        results=[
+            SearchResult(title="Restaurante Central | Guadalajara",url="https://restaurante.mx",snippet="Comida en Guadalajara, Mexico"),
+            SearchResult(title="Directorio de ferreterías en Guadalajara",url="https://directorio.example.mx",snippet="Listado de ferreterías en Guadalajara"),
+            SearchResult(title="Las mejores ferreterías de Guadalajara",url="https://noticias.example.mx",snippet="Blog: ferreterías en Guadalajara"),
+            SearchResult(title="Ferretería Uno | Guadalajara",url="https://ferreteriauno.mx",snippet="Ferretería en Guadalajara"),
+            SearchResult(title="Ferretería Dos | Guadalajara",url="https://ferreteriados.mx",snippet="Ferretería en Guadalajara"),
+        ]
+        with patch("app.company_analyzer_service.create_ai_provider",return_value=provider):
+            candidates=await CompanyAnalyzerService().analyze_results(search=search,results=results)
+        self.assertEqual([c.domain for c in candidates],["ferreteriauno.mx"])
+        self.assertEqual(candidates[0].city,"Guadalajara")
+        self.assertIsNone(candidates[0].country)
+
+
+    async def testSuggestionFallbackRequiresIdentityDomainAndGeography(self) -> None:
+        provider=AsyncMock(); provider.generate_structured.side_effect=RuntimeError("down")
+        search=CompanySearchCriteria(search_id="suggestion-1",country="Dominican Republic",industry=None,limit=5)
+        suggestion=CompanySuggestion(name="DSV",website="https://www.dsv.com",country="Dominican Republic")
+        results=[
+            SearchResult(title="DSV Dominican Republic",url="https://example.com/dsv",snippet="DSV in Dominican Republic"),
+            SearchResult(title="DSV | Global",url="https://www.dsv.com/en",snippet="Global logistics"),
+            SearchResult(title="Dominican Republic | DSV",url="https://www.dsv.com/en/do",snippet="DSV Dominican Republic office"),
+            SearchResult(title="Dominican Republic | DSV",url="https://www.dsv.com/en/do2",snippet="DSV Dominican Republic office"),
+        ]
+        with patch("app.company_analyzer_service.create_ai_provider",return_value=provider):
+            candidates=await CompanyAnalyzerService().analyze_results(search=search,results=results,suggestion=suggestion)
+        self.assertEqual(len(candidates),1)
+        self.assertEqual(candidates[0].name,"DSV")
+        self.assertEqual(candidates[0].domain,"dsv.com")
+        self.assertEqual(candidates[0].country,"Dominican Republic")
+        self.assertIsNone(candidates[0].industry)
 
 if __name__ == "__main__":
     unittest.main()

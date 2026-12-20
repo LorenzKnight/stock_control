@@ -409,7 +409,7 @@ class AiSalesAgentClient
                     "discover-companies"
                 ),
                 $payload,
-                120
+                80
             );
 
 

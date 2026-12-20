@@ -249,7 +249,7 @@ class CompanyDiscoveryEndpointTest(
 
         service.find_companies.side_effect = (
             RuntimeError(
-                "Company discovery failed."
+                "Bearer secret-token provider-body"
             )
         )
 
@@ -296,13 +296,21 @@ class CompanyDiscoveryEndpointTest(
 
         self.assertEqual(
             response.status_code,
-            500
+            502
         )
 
         self.assertEqual(
             response.json()["detail"],
             "AI Sales agent request failed."
         )
+
+    def testAgentFailureLoggingIsSanitized(self) -> None:
+        from app.main import agent_failure
+        with self.assertLogs("app.main",level="ERROR") as logs:
+            error=agent_failure("discover-companies",RuntimeError("Bearer secret-token provider-body"),502)
+        self.assertEqual(error.detail,"AI Sales agent request failed.")
+        self.assertNotIn("secret-token"," ".join(logs.output))
+        self.assertNotIn("provider-body"," ".join(logs.output))
 
 
 if __name__ == "__main__":
