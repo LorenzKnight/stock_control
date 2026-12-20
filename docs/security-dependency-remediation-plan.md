@@ -610,8 +610,15 @@ con `firebase/php-jwt` aislado en el último. Sin merge ni despliegue.
   `firebase/php-jwt`. Tras el commit 5: **`composer audit --locked` limpio**
   (`advisories: []`, `abandoned: []`).
 - **npm (raíz y `public/`):** `npm audit` sigue bloqueado desde este entorno
-  (403 `policy_denied` del registro); **sin resultado**, no se buscó evasión.
-  Pendiente de ejecutar en el host de Lorenz o en CI antes de mergear.
+  (403 `policy_denied` del registro), sin evasión. Lorenz lo ejecutó en su
+  host: raíz **0 vulnerabilidades**; `public/` **1 alta** en
+  `path-to-regexp 8.2.0` (GHSA-j3q9-mxjg-w52f, GHSA-27v5-c462-wpq7).
+  Corrección final: `path-to-regexp` 8.2.0 → **8.4.2** (primera parcheada
+  8.4.0; 8.4.2 es la última 8.x), compatible con `router 2.2.0`
+  (`path-to-regexp: ^8.0.0`); solo se movió esa transitiva en
+  `public/package-lock.json` y en el `public/node_modules` versionado,
+  verificado con `npm ci` limpio y suite JS completa. Re-ejecutar
+  `npm audit` en el host de Lorenz para confirmar 0 en `public/`.
   `npm audit signatures` en `public/`: firmas del registro verificadas.
 - **Python:** `pip-audit` línea base: **1 vulnerabilidad**,
   `opentelemetry-api 1.45.1` (CVE-2026-126360, fix 1.45.2). No marcó
@@ -689,5 +696,6 @@ con `firebase/php-jwt` aislado en el último. Sin merge ni despliegue.
 
 Ninguno. Sin SQL incremental.
 
-Pendiente antes de merge: revisión de Friday, `npm audit` en host/CI,
+Pendiente antes de merge: revisión de Friday, re-confirmación de
+`npm audit` en `public/` en el host de Lorenz tras 8.4.2,
 autorización explícita de Lorenz para merge y despliegue por separado.
