@@ -6,6 +6,12 @@ declare(strict_types=1);
  * than 60 seconds completes even though the initiating
  * client disconnects immediately after enqueueing.
  *
+ * Scope: this uses a simulated (fake) provider that sleeps
+ * in a separate worker process. It exercises the durable
+ * PostgreSQL job, worker claiming and result persistence,
+ * but it does NOT exercise actual browser HTTP requests,
+ * the enqueue/status endpoints, or external providers.
+ *
  * Requires the guarded isolated test database:
  *   AI_SALES_PG_TESTS=1 AI_SALES_PG_HOST=127.0.0.1 \
  *   AI_SALES_PG_PORT=55432 AI_SALES_PG_DB=allstockcontrol_test \
@@ -20,9 +26,37 @@ use App\AiSales\AiSalesAgentClient;
 use App\AiSales\SalesDiscoveryJobProcessor;
 use App\AiSales\SalesDiscoveryJobRepository;
 
+$allowedHosts = [
+	'127.0.0.1',
+	'localhost',
+	'::1',
+	'postgres',
+	'postgres-db',
+];
+$requiredEnv = [
+	'AI_SALES_PG_HOST',
+	'AI_SALES_PG_PORT',
+	'AI_SALES_PG_DB',
+	'AI_SALES_PG_USER',
+	'AI_SALES_PG_PASSWORD',
+];
+$missingEnv = array_filter(
+	$requiredEnv,
+	fn($name) => !getenv($name)
+);
 if (getenv('AI_SALES_PG_TESTS') !== '1' ||
-	getenv('AI_SALES_PG_DB') !== 'allstockcontrol_test') {
-	fwrite(STDERR, "Refusing: guarded test DB required.\n");
+	getenv('AI_SALES_PG_DB') !== 'allstockcontrol_test' ||
+	$missingEnv ||
+	!in_array(
+		getenv('AI_SALES_PG_HOST'),
+		$allowedHosts,
+		true
+	)) {
+	fwrite(
+		STDERR,
+		"Refusing: isolated/local guarded test DB " .
+		"required.\n"
+	);
 	exit(2);
 }
 

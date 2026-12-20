@@ -28,5 +28,8 @@ php tests/E2e/discovery-over-60s.php
 ```
 
 The enqueue returns immediately, a separate worker process runs a 65-second
-fake provider call, and the initiating process only polls the durable job
-afterwards. Set `DISCOVERY_E2E_DELAY_SECONDS` to shorten it locally.
+simulated (fake) provider call, and the initiating process only polls the
+durable job afterwards. This verifies the PostgreSQL job/worker/result
+path only: it does not exercise actual browser HTTP requests, the
+enqueue/status endpoints, or external search/AI providers. Set
+`DISCOVERY_E2E_DELAY_SECONDS` to shorten it locally.

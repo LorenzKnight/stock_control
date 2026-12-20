@@ -649,7 +649,18 @@ window.loadAiSales = async function () {
 							'Invalid company discovery response.'
 						);
 					}
-					clearDiscoveryJob();
+					const saved = readDiscoveryState() || {};
+					prospectSearchContext =
+						saved.context || prospectSearchContext;
+					// Persist completed results so closing and
+					// reopening the interface can render them
+					// again without a new search.
+					saveDiscoveryState({
+						...saved,
+						jobId,
+						context: prospectSearchContext,
+						completedCompanies: job.companies
+					});
 					renderProspectResults(job.companies);
 					return;
 				}
@@ -728,7 +739,8 @@ window.loadAiSales = async function () {
 			!data?.success ||
 			!data.data?.job_id
 		) {
-			if (response.status === 409) {
+			if (response.status === 400 ||
+				response.status === 409) {
 				clearDiscoveryJob();
 			}
 			throw new Error(
@@ -754,7 +766,11 @@ window.loadAiSales = async function () {
 		}
 		prospectSearchContext =
 			saved.context || prospectSearchContext;
-		if (saved.jobId) {
+		if (Array.isArray(saved.completedCompanies)) {
+			renderProspectResults(
+				saved.completedCompanies
+			);
+		} else if (saved.jobId) {
 			pollDiscoveryJob(saved.jobId);
 		} else if (saved.requestKey && saved.payload) {
 			if (discoverySubmitting) {
@@ -801,7 +817,13 @@ window.loadAiSales = async function () {
 			return;
 		}
 		const savedDiscovery = readDiscoveryState();
-		if (savedDiscovery?.jobId) {
+		if (savedDiscovery?.jobId &&
+			!Array.isArray(
+				savedDiscovery.completedCompanies
+			)) {
+			prospectSearchContext =
+				savedDiscovery.context ||
+				prospectSearchContext;
 			pollDiscoveryJob(savedDiscovery.jobId);
 			return;
 		}
@@ -940,19 +962,32 @@ window.loadAiSales = async function () {
 		// Keep loading state visible while redesigning.
 		// return;
 
-		prospectSearchContext = {
-			market:
-				market || null,
+		// Retrying a lost 202 must keep the original
+		// search context, not whatever the form shows now.
+		if (savedDiscovery?.requestKey &&
+			savedDiscovery?.payload &&
+			!Array.isArray(
+				savedDiscovery.completedCompanies
+			)) {
+			prospectSearchContext =
+				savedDiscovery.context ||
+				prospectSearchContext;
+		} else {
+			prospectSearchContext = {
+				market:
+					market || null,
 
-			language:
-				language || null
-		};
+				language:
+					language || null
+			};
+		}
 
 
 		discoverySubmitting = true;
 		try {
 			let state = savedDiscovery;
-			if (!state?.requestKey || !state?.payload) {
+			if (!state?.requestKey || !state?.payload ||
+				Array.isArray(state.completedCompanies)) {
 				const requestKey = (
 					window.crypto?.randomUUID?.() ||
 					`ui-${Date.now()}-` +

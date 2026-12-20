@@ -21,6 +21,7 @@ function el(id) {
 			textContent: 'Search prospects',
 			innerHTML: '',
 			isConnected: true,
+			querySelectorAll: () => [],
 			addEventListener(type, fn) {
 				if (id === 'ai-sales-prospect-form' &&
 					type === 'submit') {
@@ -104,6 +105,8 @@ const tick = () =>
 	el('prospectCity').value = 'Guadalajara';
 	el('prospectIndustry').value = 'Logistics';
 	el('prospectLimit').value = '5';
+	el('prospectMarket').value = 'LATAM';
+	el('prospectLanguage').value = 'es';
 	const submit = () =>
 		submitHandler({ preventDefault() {} });
 	const html = () =>
@@ -147,7 +150,17 @@ const tick = () =>
 	await submit();
 	assert(html().includes('safely resume'));
 	const firstBody = JSON.parse(fetchCalls[0][1].body);
+	// Form changes before retry must not replace the
+	// original persisted search context.
+	el('prospectMarket').value = 'EUROPE';
+	el('prospectLanguage').value = 'en';
 	await submit();
+	assert.deepStrictEqual(
+		JSON.parse(storage.get('aiSalesDiscoveryJob')).context,
+		{ market: 'LATAM', language: 'es' }
+	);
+	el('prospectMarket').value = 'LATAM';
+	el('prospectLanguage').value = 'es';
 	assert(html().includes('No prospects found'));
 	const secondBody = JSON.parse(fetchCalls[1][1].body);
 	assert.strictEqual(
@@ -158,7 +171,13 @@ const tick = () =>
 		firstBody.searches,
 		secondBody.searches
 	);
-	assert(!storage.has('aiSalesDiscoveryJob'));
+	// Completed results stay recoverable after closing
+	// and reopening the interface.
+	assert(storage.has('aiSalesDiscoveryJob'));
+	el('ai-sales-prospect-results').innerHTML = '';
+	openHandler();
+	assert(html().includes('No prospects found'));
+	storage.delete('aiSalesDiscoveryJob');
 
 	// Duplicate concurrent submissions before the 202:
 	// only one POST may be sent.
@@ -222,7 +241,8 @@ const tick = () =>
 	await tick();
 	await tick();
 	assert.strictEqual(polls, 1);
-	assert(!storage.has('aiSalesDiscoveryJob'));
+	assert(storage.has('aiSalesDiscoveryJob'));
+	storage.delete('aiSalesDiscoveryJob');
 
 	// Reload recovery with a lost 202 (no job id yet):
 	// reopening resubmits the persisted key/payload.
@@ -340,6 +360,34 @@ const tick = () =>
 	await submit();
 	assert(html().includes('HTTP 500'));
 	assert(!html().includes('secret'));
+	storage.delete('aiSalesDiscoveryJob');
+
+	// Definitive 400 clears the persisted submission so
+	// criteria can be corrected and submitted as new.
+	fetchImpl = async () => resp(400, {
+		success: false,
+		message: 'Country is required.'
+	});
+	await submit();
+	assert(html().includes('Country is required.'));
+	assert(!storage.has('aiSalesDiscoveryJob'));
+
+	// Completed companies render again on reopen without
+	// polling the server again.
+	storage.set('aiSalesDiscoveryJob', JSON.stringify({
+		requestKey: 'done-key',
+		payload: { searches: [], suggestions: [] },
+		context: { market: 'LATAM', language: 'es' },
+		jobId: 99,
+		completedCompanies: [{ name: 'Recovered Co' }]
+	}));
+	fetchCalls = [];
+	fetchImpl = async () => {
+		throw new Error('must not poll completed results');
+	};
+	openHandler();
+	assert(html().includes('Recovered Co'));
+	assert.strictEqual(fetchCalls.length, 0);
 	storage.delete('aiSalesDiscoveryJob');
 
 	console.log('AiSalesProspectSearchTest OK');
