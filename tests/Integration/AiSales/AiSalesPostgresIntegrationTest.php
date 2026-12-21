@@ -440,6 +440,191 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 	}
 
+
+	public function testMigration003UpgradesExistingCompaniesAndConvergesWithDump(): void
+	{
+		$migration = file_get_contents(
+			dirname(__DIR__, 3) .
+			'/.conf/postgresql/migrations/003_ai_sales_verified_research.sql'
+		);
+		$this->assertNotFalse(
+			$migration,
+			'Could not read 003_ai_sales_verified_research.sql'
+		);
+
+		$dropAiTables = 'DROP TABLE IF EXISTS ' .
+			'sales_discovery_jobs, sales_ai_draft_jobs, ' .
+			'sales_message_reads, ' .
+			'sales_messages, sales_activities, ' .
+			'sales_conversations, sales_leads, ' .
+			'sales_contacts, sales_companies CASCADE';
+
+		try {
+			// Simulate an existing pre-003 database: a
+			// sales_companies table without the verified
+			// research columns and research_status still
+			// VARCHAR(20), holding a live row.
+			$this->assertNotFalse(
+				pg_query(self::$connection, $dropAiTables)
+			);
+			$this->assertNotFalse(pg_query(
+				self::$connection,
+				'CREATE TABLE sales_companies (' .
+				'sales_company_id SERIAL PRIMARY KEY, ' .
+				'company_name VARCHAR(255) NOT NULL, ' .
+				'research_status VARCHAR(20) ' .
+				'DEFAULT \'PENDING\')'
+			));
+			$this->assertNotFalse(pg_query(
+				self::$connection,
+				'INSERT INTO sales_companies ' .
+				'(company_name, research_status) VALUES ' .
+				'(\'Rodasi\', \'COMPLETED\')'
+			));
+
+			$this->assertNotFalse(
+				pg_query(self::$connection, $migration),
+				pg_last_error(self::$connection)
+			);
+
+			// Idempotent: a second run is a no-op success,
+			// as is running it over the fresh dump schema
+			// (restored in finally below).
+			$this->assertNotFalse(
+				pg_query(self::$connection, $migration),
+				pg_last_error(self::$connection)
+			);
+
+			// Columns converge with postgresql-dump.sql:
+			// same names, types and defaults.
+			$columns = pg_fetch_all(pg_query(
+				self::$connection,
+				'SELECT column_name, data_type, ' .
+				'character_maximum_length, is_nullable, ' .
+				'column_default ' .
+				'FROM information_schema.columns ' .
+				'WHERE table_schema = \'public\' ' .
+				'AND table_name = \'sales_companies\' ' .
+				'AND column_name IN (' .
+				'\'verified_name\', \'business_activity\', ' .
+				'\'research_evidence\', \'research_model\', ' .
+				'\'identity_source\', ' .
+				'\'manually_verified_fields\', ' .
+				'\'research_status\')'
+			));
+			$byName = [];
+			foreach ($columns as $column) {
+				$byName[$column['column_name']] = $column;
+			}
+			$this->assertSame(
+				'character varying',
+				$byName['verified_name']['data_type']
+			);
+			$this->assertSame(
+				'255',
+				$byName['verified_name']
+					['character_maximum_length']
+			);
+			$this->assertSame(
+				'text',
+				$byName['business_activity']['data_type']
+			);
+			$this->assertSame(
+				'jsonb',
+				$byName['research_evidence']['data_type']
+			);
+			$this->assertSame(
+				'jsonb',
+				$byName['manually_verified_fields']
+					['data_type']
+			);
+			$this->assertSame(
+				'NO',
+				$byName['manually_verified_fields']
+					['is_nullable']
+			);
+			$this->assertStringContainsString(
+				'[]',
+				(string)$byName['manually_verified_fields']
+					['column_default']
+			);
+			// Widened so INSUFFICIENT_EVIDENCE (21) fits.
+			$this->assertSame(
+				'30',
+				$byName['research_status']
+					['character_maximum_length']
+			);
+
+			$constraints = pg_query(
+				self::$connection,
+				'SELECT count(*) AS total FROM pg_constraint ' .
+				'WHERE conname IN (' .
+				'\'chk_sales_companies_identity_source\', ' .
+				'\'chk_sales_companies_manually_verified_fields\')'
+			);
+			$this->assertSame(
+				'2',
+				pg_fetch_result($constraints, 0, 'total')
+			);
+
+			// The existing row survives untouched, with the
+			// new manual-fields default.
+			$row = pg_fetch_assoc(pg_query(
+				self::$connection,
+				'SELECT company_name, research_status, ' .
+				'manually_verified_fields::text AS manual ' .
+				'FROM sales_companies'
+			));
+			$this->assertSame('Rodasi', $row['company_name']);
+			$this->assertSame(
+				'COMPLETED',
+				$row['research_status']
+			);
+			$this->assertSame('[]', $row['manual']);
+
+			// identity_fields/latest_attempt live inside
+			// the JSONB evidence; no extra columns needed.
+			$this->assertNotFalse(pg_query(
+				self::$connection,
+				'UPDATE sales_companies SET ' .
+				'research_status = ' .
+				'\'INSUFFICIENT_EVIDENCE\', ' .
+				'identity_source = \'MANUAL\', ' .
+				'manually_verified_fields = ' .
+				'\'["city"]\'::jsonb, ' .
+				'research_evidence = ' .
+				'\'{"identity_fields":[{"field":"city",' .
+				'"value":"La Vega","state":"verified",' .
+				'"strength":"manual"}],' .
+				'"latest_attempt":{"unknowns":["City"]}}\'::jsonb'
+			));
+
+			// Check constraints reject invalid values.
+			$this->assertFalse(@pg_query(
+				self::$connection,
+				'UPDATE sales_companies SET ' .
+				'identity_source = \'GUessed\''
+			));
+			$this->assertFalse(@pg_query(
+				self::$connection,
+				'UPDATE sales_companies SET ' .
+				'manually_verified_fields = ' .
+				'\'{"city":true}\'::jsonb'
+			));
+		} finally {
+			// Restore the dump schema for the remaining
+			// tests, whatever happened above.
+			pg_query(self::$connection, $dropAiTables);
+			$dump = file_get_contents(
+				dirname(__DIR__, 3) .
+				'/.conf/postgresql/postgresql-dump.sql'
+			);
+			if ($dump !== false) {
+				pg_query(self::$connection, $dump);
+			}
+		}
+	}
+
 	public function testMigration001UpgradesPreP1SchemaAndIsIdempotent(): void
 	{
 		$migration = file_get_contents(
@@ -7005,7 +7190,8 @@ WORKER
 		);
 		$client = new class extends AiSalesAgentClient {
 			public function discoverCompanies(
-				array $request
+				array $request,
+				?int $timeout = null
 			): array {
 				return [['name' => 'Slow Co']];
 			}

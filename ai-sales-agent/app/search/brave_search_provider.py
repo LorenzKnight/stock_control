@@ -1,6 +1,8 @@
 import asyncio
 import logging
 import os
+import time
+from typing import Callable
 
 import httpx
 
@@ -19,9 +21,15 @@ class BraveSearchProvider(
     CompanySearchProvider
 ):
 
+    # Per-attempt cap; the global budget below bounds attempts+backoff.
+    attempt_timeout_seconds = 8.0
+    max_attempts = 2
+
     def __init__(
-        self
+        self,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        self._clock = clock
 
         self.api_key = os.getenv(
             "BRAVE_SEARCH_API_KEY",
@@ -45,7 +53,19 @@ class BraveSearchProvider(
         self,
         query: str,
         limit: int,
+        timeout_seconds: float | None = None,
     ) -> list[SearchResult]:
+        # One global deadline for every attempt and backoff sleep.
+        # Default preserves the previous worst case (2 x 8s + 0.5s)
+        # as an explicit bound instead of a multiplication.
+        budget = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else self.attempt_timeout_seconds * self.max_attempts + 0.5
+        )
+        if budget <= 0:
+            raise RuntimeError("Brave Search API request timed out.")
+        deadline = self._clock() + budget
 
         if query.strip() == "":
             raise ValueError(
@@ -84,20 +104,38 @@ class BraveSearchProvider(
 
 
         response = None
-        for attempt in range(2):
+        for attempt in range(self.max_attempts):
+            # Recalculate before every attempt: a slow attempt consumes
+            # budget, it never grants the retry a fresh timeout.
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise RuntimeError("Brave Search API request timed out.")
+            attempt_timeout = min(self.attempt_timeout_seconds, remaining)
             try:
-                async with httpx.AsyncClient(timeout=8.0) as client:
-                    response = await client.get(self.base_url, headers=headers, params=params)
+                async with httpx.AsyncClient(timeout=attempt_timeout) as client:
+                    response = await asyncio.wait_for(
+                        client.get(self.base_url, headers=headers, params=params),
+                        timeout=remaining,
+                    )
+            except (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException):
+                if deadline - self._clock() <= 0 or attempt == self.max_attempts - 1:
+                    raise RuntimeError("Brave Search API request timed out.") from None
+                logger.warning("Brave Search attempt timed out; retrying")
             except httpx.TransportError as error:
-                if attempt == 1:
+                if attempt == self.max_attempts - 1:
                     raise RuntimeError("Brave Search API request failed.") from None
                 logger.warning("Brave Search transport failure; retrying (%s)", type(error).__name__)
-                await asyncio.sleep(0.5 * (attempt + 1))
-                continue
-            if response.status_code not in (408, 429, 500, 502, 503, 504) or attempt == 1:
-                break
-            logger.warning("Brave Search HTTP %s; retrying", response.status_code)
-            await asyncio.sleep(0.5 * (attempt + 1))
+            else:
+                if response.status_code not in (408, 429, 500, 502, 503, 504) or attempt == self.max_attempts - 1:
+                    break
+                logger.warning("Brave Search HTTP %s; retrying", response.status_code)
+            # Backoff also draws on the same deadline; if it would
+            # exhaust the budget there is no further attempt.
+            backoff = 0.5 * (attempt + 1)
+            remaining = deadline - self._clock()
+            if remaining <= backoff:
+                raise RuntimeError("Brave Search API request timed out.")
+            await asyncio.sleep(backoff)
 
 
         if response.status_code < 200 \

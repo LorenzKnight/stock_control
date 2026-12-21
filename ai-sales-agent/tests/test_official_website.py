@@ -92,7 +92,7 @@ class OfficialWebsiteRetrieverTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Santo Domingo", result.pages[2].text)
         # Every connection was pinned to the validated IP.
         self.assertTrue(all(call[1] == PUBLIC_IP for call in transport.calls))
-        self.assertEqual(result.robots_status, "allowed")
+        self.assertEqual(result.robots_status, "unavailable")
 
     async def testCommonPathsFallbackWhenNoLinks(self):
         home = b"<html><head><title>Acme SRL</title></head><body><h1>Acme SRL</h1><p>Acme SRL sells industrial equipment and machinery to commercial customers.</p></body></html>"
@@ -130,15 +130,19 @@ class OfficialWebsiteRetrieverTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("robots_disallowed", result.failure_codes)
         self.assertIn("contact", [page.page_kind for page in result.pages])
 
-    async def testRobotsForbiddenDisallowsEverything(self):
+    async def testRobotsForbiddenIsUnavailableAndAllowsCrawling(self):
+        # RFC 9309: a 4xx robots.txt (401/403 included) is unavailable,
+        # so crawling is allowed -- it is not a complete disallow.
         routes = {
             "https://rodasi.com.do/robots.txt": RawResponse(403, {}, b"forbidden"),
+            "https://rodasi.com.do/": html_response(fixture("rodasi_home.html")),
+            "https://rodasi.com.do/nosotros": html_response(fixture("rodasi_about.html")),
+            "https://rodasi.com.do/contacto": html_response(fixture("rodasi_contact.html")),
         }
         instance, transport = retriever(routes)
         result = await instance.retrieve(website="https://rodasi.com.do")
-        self.assertEqual(result.pages, ())
-        self.assertEqual(result.robots_status, "disallowed")
-        self.assertEqual(len(transport.calls), 1)  # robots only
+        self.assertEqual(result.robots_status, "unavailable")
+        self.assertEqual(len(result.pages), 3)
 
     async def testPrivateDnsAnswerIsRejectedBeforeConnecting(self):
         resolver = FakeResolver(default=["127.0.0.1"])

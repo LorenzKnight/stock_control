@@ -1,6 +1,7 @@
 <?php
 
 use App\AiSales\AiSalesAgentClient;
+use App\AiSales\AiSalesWorkflowBudget;
 use App\AiSales\SalesCompanyRepository;
 use App\AiSales\SalesCompanyService;
 use PHPUnit\Framework\TestCase;
@@ -1701,4 +1702,969 @@ final class SalesCompanyServiceTest extends TestCase
 			]
 		);
 	}
+	public function testWorkflowBudgetAllocatesGlobalDeadline(): void
+	{
+		// Research is coherent with the Python <= 28s
+		// budget; the whole workflow answers inside 52s.
+		$this->assertSame(
+			32,
+			AiSalesWorkflowBudget::allocation(
+				0.0,
+				'research'
+			)
+		);
+
+		$this->assertSame(
+			10,
+			AiSalesWorkflowBudget::allocation(
+				0.0,
+				'qualification'
+			)
+		);
+
+		// Worst case: 32 + 10 + 8 + 2s reserve = 52s, and
+		// outreach defers instead of starting doomed.
+		$this->assertSame(
+			10,
+			AiSalesWorkflowBudget::allocation(
+				32.0,
+				'qualification'
+			)
+		);
+
+		$this->assertSame(
+			8,
+			AiSalesWorkflowBudget::allocation(
+				42.0,
+				'contacts'
+			)
+		);
+
+		$this->assertSame(
+			10,
+			AiSalesWorkflowBudget::allocation(
+				40.0,
+				'contacts'
+			)
+		);
+
+		$this->assertNull(
+			AiSalesWorkflowBudget::allocation(
+				50.0,
+				'outreach'
+			)
+		);
+
+		// Below the minimum useful slice a stage defers.
+		$this->assertSame(
+			5,
+			AiSalesWorkflowBudget::allocation(
+				45.0,
+				'qualification'
+			)
+		);
+
+		$this->assertNull(
+			AiSalesWorkflowBudget::allocation(
+				46.0,
+				'qualification'
+			)
+		);
+
+		$this->assertNull(
+			AiSalesWorkflowBudget::allocation(
+				52.0,
+				'research'
+			)
+		);
+	}
+
+
+	public function testClientPreservesEvidenceContractAndAliases(): void
+	{
+		$client =
+			new AiSalesAgentClient(
+				'https://agent.example.com',
+				'test-token'
+			);
+
+		$method =
+			new ReflectionMethod(
+				$client,
+				'validateResearchResponse'
+			);
+
+		$method->setAccessible(
+			true
+		);
+
+		$result =
+			$method->invoke(
+				$client,
+				[
+					'status' => 'COMPLETED',
+					'summary' => 'Rodasi summary.',
+					'verified_name' => 'Rodasi, S.R.L.',
+					'verified_country' =>
+						'Dominican Republic',
+					'verified_country_code' => 'do',
+					'verified_activity' =>
+						'Wholesale auto parts',
+					'identity_fields' => [
+						[
+							'field' => 'verified_name',
+							'value' => 'Rodasi, S.R.L.',
+							'state' => 'verified',
+							'strength' => 'official',
+							'source_indexes' => [0, 1],
+							'source_urls' => [
+								'https://rodasi.example.com/about',
+								'https://registry.example.com/rodasi'
+							]
+						],
+						[
+							'field' => 'country',
+							'value' =>
+								'Dominican Republic',
+							'state' => 'verified',
+							// External data cannot mint
+							// manual evidence.
+							'strength' => 'manual',
+							'source_indexes' => [0],
+							'source_urls' => []
+						],
+						[
+							'field' => 'industry',
+							'value' => null,
+							'state' => 'unknown',
+							'strength' => 'unknown',
+							'source_indexes' => [],
+							'source_urls' => []
+						]
+					],
+					'claims' => [
+						[
+							'field' => 'verified_name',
+							'text' => 'Rodasi, S.R.L.',
+							'status' => 'verified',
+							'source_indexes' => [0, 1],
+							'source_urls' => [
+								'https://rodasi.example.com/about',
+								'https://registry.example.com/rodasi',
+								'javascript:alert(1)'
+							]
+						]
+					],
+					'unknowns' => [
+						'Exact branch count'
+					],
+					'evidence' => [
+						[
+							'index' => 0,
+							'url' =>
+								'https://rodasi.example.com/about',
+							'source_type' => 'official',
+							'title' => 'About Rodasi',
+							'page_kind' => 'about',
+							'retrieved' => true,
+							'corroborated' => true
+						],
+						[
+							'index' => 1,
+							'url' =>
+								'https://registry.example.com/rodasi',
+							'source_type' => 'registry',
+							'title' => 'Registry entry',
+							'page_kind' => 'profile',
+							'retrieved' =>
+								'2026-12-21T10:00:00Z',
+							'corroborated' => false
+						]
+					],
+					'sources' => [
+						'https://rodasi.example.com/about',
+						'https://registry.example.com/rodasi'
+					],
+					'model' => 'research-model-1'
+				]
+			);
+
+		// verified_* aliases fill canonical fields before
+		// normalization (country_code was dropped before).
+		$this->assertSame(
+			'Dominican Republic',
+			$result['country']
+		);
+
+		$this->assertSame(
+			'DO',
+			$result['country_code']
+		);
+
+		$this->assertSame(
+			'DO',
+			$result['verified_country_code']
+		);
+
+		$this->assertSame(
+			'Wholesale auto parts',
+			$result['business_activity']
+		);
+
+		// Every claim source survives, unsafe URLs dropped.
+		$this->assertSame(
+			[0, 1],
+			$result['claims'][0]['source_indexes']
+		);
+
+		$this->assertSame(
+			[
+				'https://rodasi.example.com/about',
+				'https://registry.example.com/rodasi'
+			],
+			$result['claims'][0]['source_urls']
+		);
+
+		// Evidence metadata survives.
+		$this->assertSame(
+			1,
+			$result['evidence'][1]['index']
+		);
+
+		$this->assertSame(
+			'registry',
+			$result['evidence'][1]['source_type']
+		);
+
+		$this->assertSame(
+			'2026-12-21T10:00:00Z',
+			$result['evidence'][1]['retrieved']
+		);
+
+		$this->assertFalse(
+			$result['evidence'][1]['corroborated']
+		);
+
+		$byField = [];
+
+		foreach ($result['identity_fields'] as $entry) {
+			$byField[$entry['field']] = $entry;
+		}
+
+		$this->assertSame(
+			'official',
+			$byField['verified_name']['strength']
+		);
+
+		$this->assertSame(
+			'official',
+			$byField['country']['strength']
+		);
+
+		$this->assertSame(
+			'unknown',
+			$byField['industry']['state']
+		);
+
+		// Unreported fields are synthesized as unknown.
+		$this->assertSame(
+			'unknown',
+			$byField['language']['state']
+		);
+	}
+
+
+	public function testCompleteResearchProtectsStrongerFieldIndividually(): void
+	{
+		$captured = null;
+
+		$service =
+			$this->captureResearchUpdate(
+				$captured
+			);
+
+		$service->completeResearch(
+			78,
+			[
+				'company_name' => 'X',
+				'verified_name' => 'Old Name',
+				'country' => 'Dominican Republic',
+				'country_code' => 'DO',
+				'city' => 'Santiago',
+				'identity_source' => 'VERIFIED',
+				'manually_verified_fields' => '[]',
+				'research_evidence' => json_encode(
+					[
+						'claims' => [],
+						'unknowns' => [],
+						'evidence' => [],
+						'identity_fields' => [
+							[
+								'field' => 'verified_name',
+								'value' => 'Old Name',
+								'state' => 'verified',
+								'strength' => 'external',
+								'source_indexes' => [],
+								'source_urls' => []
+							],
+							[
+								'field' => 'country',
+								'value' =>
+									'Dominican Republic',
+								'state' => 'verified',
+								'strength' => 'official',
+								'source_indexes' => [0],
+								'source_urls' => [
+									'https://official.example.com/x'
+								]
+							],
+							[
+								'field' => 'city',
+								'value' => 'Santiago',
+								'state' => 'verified',
+								'strength' => 'external',
+								'source_indexes' => [],
+								'source_urls' => []
+							]
+						]
+					]
+				)
+			],
+			[
+				'outcome' => 'COMPLETED',
+				'summary' => 'New summary.',
+				// A verified name in the new research no
+				// longer unprotects every other field.
+				'verified_name' => 'New Name',
+				'country' => 'Panama',
+				'country_code' => 'PA',
+				'city' => 'Santo Domingo',
+				'sources' => [],
+				'claims' => [],
+				'unknowns' => [],
+				'evidence' => [],
+				'model' => 'new-model',
+				'identity_fields' => [
+					[
+						'field' => 'verified_name',
+						'value' => 'New Name',
+						'state' => 'verified',
+						'strength' => 'external',
+						'source_indexes' => [],
+						'source_urls' => []
+					],
+					[
+						'field' => 'country',
+						'value' => 'Panama',
+						'state' => 'inferred',
+						'strength' => 'inferred',
+						'source_indexes' => [],
+						'source_urls' => []
+					],
+					[
+						'field' => 'city',
+						'value' => 'Santo Domingo',
+						'state' => 'verified',
+						'strength' => 'official',
+						'source_indexes' => [],
+						'source_urls' => []
+					]
+				]
+			]
+		);
+
+		$this->assertSame(
+			'New Name',
+			$captured['verified_name']
+		);
+
+		$this->assertSame(
+			'Dominican Republic',
+			$captured['country']
+		);
+
+		$this->assertSame(
+			'Santo Domingo',
+			$captured['city']
+		);
+
+		$evidence =
+			json_decode(
+				$captured['research_evidence'],
+				true
+			);
+
+		$byField = [];
+
+		foreach ($evidence['identity_fields'] as $entry) {
+			$byField[$entry['field']] = $entry;
+		}
+
+		$this->assertSame(
+			'official',
+			$byField['country']['strength']
+		);
+
+		$this->assertSame(
+			'official',
+			$byField['city']['strength']
+		);
+	}
+
+
+	public function testCompleteResearchManualFieldBeatsOfficial(): void
+	{
+		$captured = null;
+
+		$service =
+			$this->captureResearchUpdate(
+				$captured
+			);
+
+		$service->completeResearch(
+			78,
+			[
+				'company_name' => 'X',
+				'verified_name' => 'X, S.R.L.',
+				'city' => 'Santiago',
+				'identity_source' => 'MANUAL',
+				'manually_verified_fields' => '["city"]'
+			],
+			[
+				'outcome' => 'COMPLETED',
+				'summary' => 'Summary.',
+				'verified_name' => 'X, S.R.L.',
+				'city' => 'Santo Domingo',
+				'sources' => [],
+				'claims' => [],
+				'unknowns' => [],
+				'evidence' => [],
+				'identity_fields' => [
+					[
+						'field' => 'city',
+						'value' => 'Santo Domingo',
+						'state' => 'verified',
+						'strength' => 'official',
+						'source_indexes' => [],
+						'source_urls' => []
+					]
+				]
+			]
+		);
+
+		$this->assertSame(
+			'Santiago',
+			$captured['city']
+		);
+
+		$this->assertSame(
+			'MANUAL',
+			$captured['identity_source']
+		);
+	}
+
+
+	public function testInsufficientAttemptKeepsPreviousVerifiedEvidence(): void
+	{
+		$captured = null;
+
+		$service =
+			$this->captureResearchUpdate(
+				$captured
+			);
+
+		$service->completeResearch(
+			78,
+			[
+				'company_name' => 'ProAmerican',
+				'verified_name' => 'ProAmerican, S.R.L.',
+				'research_summary' =>
+					'Previous verified summary.',
+				'research_model' => 'previous-model',
+				'research_evidence' => json_encode(
+					[
+						'claims' => [
+							[
+								'field' => 'verified_name',
+								'text' =>
+									'ProAmerican, S.R.L.',
+								'status' => 'verified',
+								'source_indexes' => [0],
+								'source_urls' => [
+									'https://official.example.com/x'
+								]
+							]
+						],
+						'unknowns' => [],
+						'evidence' => [
+							[
+								'index' => 0,
+								'url' =>
+									'https://official.example.com/x'
+							]
+						],
+						'identity_fields' => [
+							[
+								'field' => 'verified_name',
+								'value' =>
+									'ProAmerican, S.R.L.',
+								'state' => 'verified',
+								'strength' => 'official',
+								'source_indexes' => [0],
+								'source_urls' => [
+									'https://official.example.com/x'
+								]
+							]
+						]
+					]
+				)
+			],
+			[
+				'outcome' => 'INSUFFICIENT_EVIDENCE',
+				'summary' => null,
+				'sources' => [
+					'https://directory.example.com/x'
+				],
+				'claims' => [
+					[
+						'field' => 'verified_name',
+						'text' => 'ProAmerican',
+						'status' => 'unknown',
+						'source_indexes' => [],
+						'source_urls' => []
+					]
+				],
+				'unknowns' => [
+					'Legal identity not reconfirmed'
+				],
+				'evidence' => [],
+				'model' => 'attempt-model'
+			]
+		);
+
+		$this->assertSame(
+			[
+				'research_status',
+				'research_evidence',
+				'research_model',
+				'updated_at'
+			],
+			array_keys(
+				$captured
+			)
+		);
+
+		// Previous model/evidence stay; the attempt is
+		// stored separately with its unknowns and sources.
+		$this->assertSame(
+			'previous-model',
+			$captured['research_model']
+		);
+
+		$evidence =
+			json_decode(
+				$captured['research_evidence'],
+				true
+			);
+
+		$this->assertSame(
+			'verified',
+			$evidence['claims'][0]['status']
+		);
+
+		$this->assertSame(
+			'ProAmerican, S.R.L.',
+			$evidence['identity_fields'][0]['value']
+		);
+
+		$this->assertSame(
+			[
+				'Legal identity not reconfirmed'
+			],
+			$evidence['latest_attempt']['unknowns']
+		);
+
+		$this->assertSame(
+			[
+				'https://directory.example.com/x'
+			],
+			$evidence['latest_attempt']['sources']
+		);
+
+		$this->assertSame(
+			'attempt-model',
+			$evidence['latest_attempt']['model']
+		);
+	}
+
+
+	public function testManualIdentityCorrectionPersists(): void
+	{
+		$captured = null;
+
+		$service =
+			$this->captureResearchUpdate(
+				$captured
+			);
+
+		$result =
+			$service->correctIdentityManually(
+				78,
+				[
+					'company_name' => 'X',
+					'verified_name' => 'X',
+					'city' => 'Santiago',
+					'manually_verified_fields' =>
+						'["verified_name"]',
+					'research_evidence' => json_encode(
+						[
+							'claims' => [
+								[
+									'field' =>
+										'verified_name',
+									'text' => 'X',
+									'status' => 'verified'
+								]
+							],
+							'unknowns' => [],
+							'evidence' => [],
+							'latest_attempt' => [
+								'unknowns' => [
+									'City'
+								]
+							]
+						]
+					)
+				],
+				[
+					'city' => 'La Vega',
+					'country_code' => 'do'
+				]
+			);
+
+		$this->assertSame(
+			'La Vega',
+			$captured['city']
+		);
+
+		$this->assertSame(
+			'DO',
+			$captured['country_code']
+		);
+
+		$this->assertSame(
+			'MANUAL',
+			$captured['identity_source']
+		);
+
+		$this->assertSame(
+			[
+				'verified_name',
+				'country_code',
+				'city'
+			],
+			$result['manually_verified_fields']
+		);
+
+		$evidence =
+			json_decode(
+				$captured['research_evidence'],
+				true
+			);
+
+		$byField = [];
+
+		foreach ($evidence['identity_fields'] as $entry) {
+			$byField[$entry['field']] = $entry;
+		}
+
+		$this->assertSame(
+			'manual',
+			$byField['city']['strength']
+		);
+
+		$this->assertSame(
+			'verified',
+			$byField['city']['state']
+		);
+
+		// Prior claims and latest attempt are preserved.
+		$this->assertSame(
+			'verified',
+			$evidence['claims'][0]['status']
+		);
+
+		$this->assertSame(
+			[
+				'City'
+			],
+			$evidence['latest_attempt']['unknowns']
+		);
+	}
+
+
+	public function testManualIdentityCorrectionRejectsInvalidInput(): void
+	{
+		$invalid = [
+			[],
+			[
+				'unknown_field' => 'x'
+			],
+			[
+				'city' => '   '
+			],
+			[
+				'city' => str_repeat(
+					'a',
+					151
+				)
+			],
+			[
+				'country_code' => 'D1'
+			],
+			[
+				'country_code' => 'DOMINICAN'
+			],
+			[
+				'language' => 'spanish!'
+			]
+		];
+
+		foreach ($invalid as $fields) {
+			$repository =
+				$this->createMock(
+					SalesCompanyRepository::class
+				);
+
+			$repository
+				->expects($this->never())
+				->method('updateResearch');
+
+			$service =
+				new SalesCompanyService(
+					$repository
+				);
+
+			try {
+				$service->correctIdentityManually(
+					78,
+					[
+						'company_name' => 'X'
+					],
+					$fields
+				);
+
+				$this->fail(
+					'Invalid correction was accepted: ' .
+					json_encode(
+						array_keys(
+							$fields
+						)
+					)
+				);
+
+			} catch (InvalidArgumentException $e) {
+				$this->addToAssertionCount(
+					1
+				);
+			}
+		}
+	}
+
+
+	public function testDeferredStagesRestorePreviousStatus(): void
+	{
+		$repository =
+			$this->createMock(
+				SalesCompanyRepository::class
+			);
+
+		$qualification = null;
+		$contact = null;
+
+		$repository
+			->method('updateQualification')
+			->willReturnCallback(
+				function (
+					int $id,
+					array $data
+				) use (&$qualification): void {
+					$qualification = $data;
+				}
+			);
+
+		$repository
+			->method('updateContactSearch')
+			->willReturnCallback(
+				function (
+					int $id,
+					array $data
+				) use (&$contact): void {
+					$contact = $data;
+				}
+			);
+
+		$service =
+			new SalesCompanyService(
+				$repository
+			);
+
+		$service->deferQualification(
+			78,
+			'COMPLETED'
+		);
+
+		$this->assertSame(
+			'COMPLETED',
+			$qualification['qualification_status']
+		);
+
+		$service->deferQualification(
+			78,
+			'QUALIFYING'
+		);
+
+		$this->assertSame(
+			'PENDING',
+			$qualification['qualification_status']
+		);
+
+		$service->deferContactSearch(
+			78,
+			'NOT_FOUND'
+		);
+
+		$this->assertSame(
+			'NOT_FOUND',
+			$contact['contact_search_status']
+		);
+	}
+
+
+	public function testClientNormalizationFeedsCompleteResearch(): void
+	{
+		$client =
+			new AiSalesAgentClient(
+				'https://agent.example.com',
+				'test-token'
+			);
+
+		$method =
+			new ReflectionMethod(
+				$client,
+				'validateResearchResponse'
+			);
+
+		$method->setAccessible(
+			true
+		);
+
+		$research =
+			$method->invoke(
+				$client,
+				[
+					'status' => 'COMPLETED',
+					'summary' => 'Rodasi summary.',
+					'verified_name' => 'Rodasi, S.R.L.',
+					'verified_country_code' => 'do',
+					'identity_fields' => [
+						[
+							'field' => 'city',
+							'value' => 'Santo Domingo',
+							'state' => 'inferred',
+							'strength' => 'inferred',
+							'source_indexes' => [],
+							'source_urls' => []
+						]
+					],
+					'claims' => [
+						[
+							'field' => 'verified_name',
+							'text' => 'Rodasi, S.R.L.',
+							'status' => 'verified',
+							'source_indexes' => [0, 1],
+							'source_urls' => [
+								'https://rodasi.example.com/about',
+								'https://registry.example.com/rodasi'
+							]
+						]
+					],
+					'unknowns' => [],
+					'evidence' => [
+						[
+							'index' => 0,
+							'url' =>
+								'https://rodasi.example.com/about',
+							'source_type' => 'official',
+							'title' => 'About',
+							'page_kind' => 'about',
+							'retrieved' => true,
+							'corroborated' => true
+						]
+					],
+					'sources' => [
+						'https://rodasi.example.com/about'
+					],
+					'model' => 'research-model-1'
+				]
+			);
+
+		$captured = null;
+
+		$service =
+			$this->captureResearchUpdate(
+				$captured
+			);
+
+		$service->completeResearch(
+			77,
+			[
+				'company_name' => 'Rodasi',
+				'manually_verified_fields' => '[]'
+			],
+			$research
+		);
+
+		$this->assertSame(
+			'DO',
+			$captured['country_code']
+		);
+
+		$this->assertSame(
+			'Santo Domingo',
+			$captured['city']
+		);
+
+		$evidence =
+			json_decode(
+				$captured['research_evidence'],
+				true
+			);
+
+		$this->assertSame(
+			[0, 1],
+			$evidence['claims'][0]['source_indexes']
+		);
+
+		$this->assertTrue(
+			$evidence['evidence'][0]['corroborated']
+		);
+
+		$byField = [];
+
+		foreach ($evidence['identity_fields'] as $entry) {
+			$byField[$entry['field']] = $entry;
+		}
+
+		$this->assertSame(
+			'inferred',
+			$byField['city']['state']
+		);
+
+		$this->assertSame(
+			'verified',
+			$byField['verified_name']['state']
+		);
+	}
+
 }

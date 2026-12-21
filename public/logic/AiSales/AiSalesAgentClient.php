@@ -77,6 +77,7 @@ class AiSalesAgentClient
         array $payload,
         int $timeout = 30
     ): array {
+        $timeout = max(1, $timeout);
         $jsonPayload =
             json_encode(
                 $payload,
@@ -131,7 +132,7 @@ class AiSalesAgentClient
                     $jsonPayload,
 
                 CURLOPT_CONNECTTIMEOUT =>
-                    5,
+                    min(5, $timeout),
 
                 CURLOPT_TIMEOUT =>
                     $timeout
@@ -155,12 +156,31 @@ class AiSalesAgentClient
                 $curl
             );
 
+        $curlErrno =
+            curl_errno(
+                $curl
+            );
+
         curl_close(
             $curl
         );
 
 
         if ($response === false) {
+            // A stage that only ran out of its allocated
+            // slice of the global workflow budget is
+            // deferred by the caller, not marked failed.
+            if (
+                $curlErrno ===
+                    CURLE_OPERATION_TIMEDOUT
+            ) {
+                throw new AiSalesAgentTimeoutException(
+                    "AI Sales Agent request timed out after " .
+                    $timeout .
+                    "s."
+                );
+            }
+
             throw new \RuntimeException(
                 "AI Sales Agent request failed: " .
                 $curlError
@@ -196,7 +216,8 @@ class AiSalesAgentClient
 
 
     public function generateFirstOutreach(
-		array $context
+		array $context,
+		?int $timeout = null
 	): array {
 		if (empty($context)) {
 			throw new \InvalidArgumentException(
@@ -219,7 +240,8 @@ class AiSalesAgentClient
 				$this->resolveEndpointUrl(
 					"generate-outreach"
 				),
-				$payload
+				$payload,
+				$timeout ?? 30
 			);
 
 
@@ -291,7 +313,8 @@ class AiSalesAgentClient
 
 
 	public function generateReply(
-        array $context
+        array $context,
+        ?int $timeout = null
     ): array {
         if (empty($context)) {
             throw new \InvalidArgumentException(
@@ -314,7 +337,8 @@ class AiSalesAgentClient
                 $this->resolveEndpointUrl(
                     "generate-reply"
                 ),
-                $payload
+                $payload,
+                $timeout ?? 30
             );
 
 
@@ -365,7 +389,8 @@ class AiSalesAgentClient
 
 
     public function discoverCompanies(
-        array $request
+        array $request,
+        ?int $timeout = null
     ): array {
         $searches =
             $request["searches"] ?? null;
@@ -409,7 +434,7 @@ class AiSalesAgentClient
                     "discover-companies"
                 ),
                 $payload,
-                80
+                $timeout ?? 80
             );
 
 
@@ -428,7 +453,8 @@ class AiSalesAgentClient
 
 
 	public function researchCompany(
-		array $company
+		array $company,
+		?int $timeout = null
 	): array {
 		$companyName =
 			trim(
@@ -506,6 +532,14 @@ class AiSalesAgentClient
 			"manually_verified_fields" =>
 				array_values(
 					$manuallyVerifiedFields
+				),
+
+			// Per-field identity state/strength already
+			// persisted, so the agent knows which fields
+			// stronger evidence already backs.
+			"identity_fields" =>
+				$this->storedIdentityFields(
+					$company
 				)
 		];
 
@@ -516,7 +550,18 @@ class AiSalesAgentClient
 					"research-company"
 				),
 				$payload,
-				120
+				// Python bounds research to <= 28s; 32s
+				// adds transport slack and is the hard cap
+				// even if a caller asks for more, so the
+				// synchronous workflow deadline holds.
+				max(
+					1,
+					min(
+						$timeout ??
+						AiSalesWorkflowBudget::RESEARCH_TIMEOUT_SECONDS,
+						AiSalesWorkflowBudget::RESEARCH_TIMEOUT_SECONDS
+					)
+				)
 			);
 
 
@@ -531,12 +576,23 @@ class AiSalesAgentClient
 	 *
 	 * Contract: status/outcome is COMPLETED or
 	 * INSUFFICIENT_EVIDENCE; summary is nullable (required only
-	 * for COMPLETED); identity fields are nullable strings;
-	 * sources, claims, unknowns and evidence are arrays. The
-	 * response is untrusted external data: unknown outcome
-	 * values and non-array collections are rejected, while
-	 * individual unsafe entries (non-http(s) URLs, empty
-	 * claims) are dropped instead of failing the research.
+	 * for COMPLETED); identity fields are nullable strings,
+	 * also accepted under their verified_* mirror names;
+	 * sources, claims, unknowns, evidence and identity_fields
+	 * are arrays. Claims keep every source index/URL, evidence
+	 * keeps its index and retrieval metadata, and
+	 * identity_fields keep per-field state
+	 * (unknown|inferred|verified) and strength
+	 * (manual|official|external|inferred|unknown). Legacy
+	 * payloads without identity_fields get them synthesized
+	 * from the flat fields so persistence and UI always see
+	 * the same shape. The response is untrusted external
+	 * data: unknown outcome values and non-array collections
+	 * are rejected, individual unsafe entries (non-http(s)
+	 * URLs, empty claims) are dropped, and an external claim
+	 * of "manual" strength is downgraded to "official" —
+	 * only a human correction through the manual endpoint
+	 * may mint manual evidence.
 	 */
 	private function validateResearchResponse(
 		array $data
@@ -588,7 +644,6 @@ class AiSalesAgentClient
 					$outcome,
 					[
 						"COMPLETED",
-						"VERIFIED",
 						"INSUFFICIENT_EVIDENCE"
 					],
 					true
@@ -611,60 +666,133 @@ class AiSalesAgentClient
 		}
 
 
-		$countryCode =
-			$this->researchNullableString(
-				$data,
-				"country_code",
-				10
-			);
+		// verified_* mirrors fill the canonical fields
+		// BEFORE any normalization, so e.g. a lone
+		// verified_country_code is not dropped by the
+		// country_code validation below.
+		foreach (
+			self::RESEARCH_FIELD_ALIASES
+				as $canonical => $aliases
+		) {
+			if (!empty($data[$canonical])) {
+				continue;
+			}
 
-		if ($countryCode !== null) {
-			$countryCode =
-				strtoupper(
-					$countryCode
-				);
+			foreach ($aliases as $alias) {
+				if (!empty($data[$alias])) {
+					$data[$canonical] =
+						$data[$alias];
 
-			if (
-				preg_match(
-					'/^[A-Z]{2,3}$/',
-					$countryCode
-				) !== 1
-			) {
-				$countryCode = null;
+					break;
+				}
 			}
 		}
 
 
-		$language =
-			$this->researchNullableString(
-				$data,
-				"language",
-				10
-			);
-
-		if ($language !== null) {
-			$language =
-				strtolower(
-					$language
-				);
-		}
-
+		$identity = [];
 
 		foreach (
-			[
-				"country" => "verified_country",
-				"country_code" => "verified_country_code",
-				"city" => "verified_city",
-				"business_activity" => "verified_activity"
-			] as $canonical => $alias
+			self::RESEARCH_IDENTITY_FIELDS
+				as $field => $maxLength
 		) {
+			$identity[$field] =
+				$this->researchNullableString(
+					$data,
+					$field,
+					$maxLength
+				);
+		}
+
+
+		$identityFields =
+			$this->researchIdentityFields(
+				$data,
+				$identity
+			);
+
+		// Reconcile both directions: a value carried only
+		// by identity_fields fills the flat field (unless
+		// its state is unknown), and a flat value missing
+		// from identity_fields is already synthesized
+		// there by researchIdentityFields().
+		foreach ($identityFields as $entry) {
+			$field = $entry["field"];
+
 			if (
-				empty($data[$canonical]) &&
-				!empty($data[$alias])
+				$identity[$field] === null &&
+				$entry["value"] !== null &&
+				$entry["state"] !== "unknown"
 			) {
-				$data[$canonical] = $data[$alias];
+				$identity[$field] =
+					$entry["value"];
 			}
 		}
+
+
+		$identity["country_code"] =
+			$this->normalizeCountryCode(
+				$identity["country_code"]
+			);
+
+		if ($identity["language"] !== null) {
+			$identity["language"] =
+				strtolower(
+					$identity["language"]
+				);
+		}
+
+		foreach ($identityFields as $position => $entry) {
+			if ($entry["field"] === "country_code") {
+				$entry["value"] =
+					$this->normalizeCountryCode(
+						$entry["value"]
+					);
+			}
+
+			if (
+				$entry["field"] === "language" &&
+				$entry["value"] !== null
+			) {
+				$entry["value"] =
+					strtolower(
+						$entry["value"]
+					);
+			}
+
+			if ($entry["value"] === null) {
+				$entry["state"] = "unknown";
+				$entry["strength"] = "unknown";
+			}
+
+			$identityFields[$position] = $entry;
+		}
+
+
+		$evidence =
+			$this->researchEvidence(
+				$data
+			);
+
+		$sources =
+			$this->researchSources(
+				$data
+			);
+
+		if ($sources === []) {
+			// Legacy/evidence-only payloads: the evidence
+			// URLs are the sources.
+			foreach ($evidence as $entry) {
+				$url = $entry["url"] ?? null;
+
+				if (
+					$url !== null &&
+					!in_array($url, $sources, true)
+				) {
+					$sources[] = $url;
+				}
+			}
+		}
+
 
 		return [
 			"status" =>
@@ -677,52 +805,53 @@ class AiSalesAgentClient
 				$summary,
 
 			"description" =>
-				$this->researchNullableString(
-					$data,
-					"description",
-					10000
-				),
+				$identity["description"],
 
 			"verified_name" =>
-				$this->researchNullableString(
-					$data,
-					"verified_name",
-					255
-				),
+				$identity["verified_name"],
 
 			"country" =>
-				$this->researchNullableString(
-					$data,
-					"country",
-					100
-				),
+				$identity["country"],
 
 			"country_code" =>
-				$countryCode,
+				$identity["country_code"],
 
 			"city" =>
-				$this->researchNullableString(
-					$data,
-					"city",
-					150
-				),
+				$identity["city"],
 
 			"industry" =>
-				$this->researchNullableString(
-					$data,
-					"industry",
-					150
-				),
+				$identity["industry"],
 
 			"business_activity" =>
-				$this->researchNullableString(
-					$data,
-					"business_activity",
-					10000
-				),
+				$identity["business_activity"],
 
 			"language" =>
-				$language,
+				$identity["language"],
+
+			// verified_* mirrors of the canonical fields.
+			"verified_country" =>
+				$identity["country"],
+
+			"verified_country_code" =>
+				$identity["country_code"],
+
+			"verified_city" =>
+				$identity["city"],
+
+			"verified_industry" =>
+				$identity["industry"],
+
+			"verified_activity" =>
+				$identity["business_activity"],
+
+			"verified_business_activity" =>
+				$identity["business_activity"],
+
+			"verified_language" =>
+				$identity["language"],
+
+			"identity_fields" =>
+				$identityFields,
 
 			"inventory_context" =>
 				$this->researchNullableString(
@@ -732,9 +861,7 @@ class AiSalesAgentClient
 				),
 
 			"sources" =>
-				$this->researchSources(
-					$data
-				),
+				$sources,
 
 			"claims" =>
 				$this->researchClaims(
@@ -747,9 +874,7 @@ class AiSalesAgentClient
 				),
 
 			"evidence" =>
-				$this->researchEvidence(
-					$data
-				),
+				$evidence,
 
 			"model" =>
 				$this->researchNullableString(
@@ -758,6 +883,520 @@ class AiSalesAgentClient
 					255
 				)
 		];
+	}
+
+
+	/** Identity columns and their maximum lengths. */
+	private const RESEARCH_IDENTITY_FIELDS = [
+		"verified_name" => 255,
+		"country" => 100,
+		"country_code" => 10,
+		"city" => 150,
+		"industry" => 150,
+		"business_activity" => 10000,
+		"language" => 10,
+		"description" => 10000
+	];
+
+	/** Canonical identity field => accepted mirror names. */
+	private const RESEARCH_FIELD_ALIASES = [
+		"verified_name" => [],
+		"country" => [
+			"verified_country"
+		],
+		"country_code" => [
+			"verified_country_code"
+		],
+		"city" => [
+			"verified_city"
+		],
+		"industry" => [
+			"verified_industry"
+		],
+		"business_activity" => [
+			"verified_activity",
+			"verified_business_activity",
+			"activity"
+		],
+		"language" => [
+			"verified_language"
+		],
+		"description" => [
+			"verified_description"
+		]
+	];
+
+
+	private function normalizeCountryCode(
+		?string $value
+	): ?string {
+		if ($value === null) {
+			return null;
+		}
+
+		$value =
+			strtoupper(
+				trim(
+					$value
+				)
+			);
+
+		return preg_match(
+			'/^[A-Z]{2,3}$/',
+			$value
+		) === 1
+			? $value
+			: null;
+	}
+
+
+	/**
+	 * Identity fields already persisted on the company row,
+	 * sent with the research request. Malformed stored JSON
+	 * degrades to an empty list, never to a failed request.
+	 */
+	private function storedIdentityFields(
+		array $company
+	): array {
+		$evidence =
+			$company["research_evidence"] ?? null;
+
+		if (is_string($evidence)) {
+			$decoded =
+				json_decode(
+					$evidence,
+					true
+				);
+
+			$evidence =
+				is_array($decoded)
+					? $decoded
+					: [];
+		}
+
+		if (!is_array($evidence)) {
+			return [];
+		}
+
+		$fields =
+			$evidence["identity_fields"] ?? [];
+
+		return is_array($fields)
+			? array_values(
+				$fields
+			)
+			: [];
+	}
+
+
+	/**
+	 * Normalize identity_fields to one entry per identity
+	 * column, in canonical order:
+	 * {field, value, state, strength, source_indexes,
+	 *  source_urls}. Fields the agent did not report are
+	 * synthesized from the flat values (verified_name is
+	 * verified/external, other flat values inferred, absent
+	 * values unknown) so legacy payloads stay
+	 * distinguishable per field.
+	 */
+	private function researchIdentityFields(
+		array $data,
+		array $identity
+	): array {
+		$reported = [];
+
+		foreach (
+			$this->researchArrayField(
+				$data,
+				"identity_fields"
+			) as $entry
+		) {
+			if (!is_array($entry)) {
+				continue;
+			}
+
+			$field =
+				$this->canonicalIdentityField(
+					$this->researchEntryString(
+						$entry,
+						[
+							"field",
+							"name",
+							"attribute"
+						],
+						100
+					)
+				);
+
+			if (
+				$field === null ||
+				isset($reported[$field])
+			) {
+				continue;
+			}
+
+			$value =
+				$this->researchEntryString(
+					$entry,
+					[
+						"value",
+						"text"
+					],
+					self::RESEARCH_IDENTITY_FIELDS[$field]
+				);
+
+			$state =
+				strtolower(
+					trim(
+						(string)(
+							$entry["state"]
+							?? $entry["status"]
+							?? ''
+						)
+					)
+				);
+
+			if (
+				!in_array(
+					$state,
+					[
+						"unknown",
+						"inferred",
+						"verified"
+					],
+					true
+				)
+			) {
+				$state =
+					$value !== null
+						? "inferred"
+						: "unknown";
+			}
+
+			if ($value === null) {
+				$state = "unknown";
+			}
+
+			$strength =
+				strtolower(
+					trim(
+						(string)(
+							$entry["strength"]
+							?? ''
+						)
+					)
+				);
+
+			if (
+				!in_array(
+					$strength,
+					[
+						"manual",
+						"official",
+						"external",
+						"inferred",
+						"unknown"
+					],
+					true
+				)
+			) {
+				$strength =
+					$state === "verified"
+						? "external"
+						: $state;
+			}
+
+			// External data cannot mint manual evidence.
+			if ($strength === "manual") {
+				$strength = "official";
+			}
+
+			if ($state === "unknown") {
+				$strength = "unknown";
+			}
+
+			$reported[$field] = [
+				"field" =>
+					$field,
+
+				"value" =>
+					$value,
+
+				"state" =>
+					$state,
+
+				"strength" =>
+					$strength,
+
+				"source_indexes" =>
+					$this->researchSourceIndexes(
+						$entry
+					),
+
+				"source_urls" =>
+					$this->researchSourceUrls(
+						$entry,
+						$data
+					)
+			];
+		}
+
+
+		$fields = [];
+
+		foreach (
+			self::RESEARCH_IDENTITY_FIELDS
+				as $field => $maxLength
+		) {
+			if (isset($reported[$field])) {
+				$fields[] =
+					$reported[$field];
+
+				continue;
+			}
+
+			$value =
+				$identity[$field] ?? null;
+
+			if ($value === null) {
+				$state = "unknown";
+				$strength = "unknown";
+
+			} elseif ($field === "verified_name") {
+				$state = "verified";
+				$strength = "external";
+
+			} else {
+				$state = "inferred";
+				$strength = "inferred";
+			}
+
+			$fields[] = [
+				"field" =>
+					$field,
+
+				"value" =>
+					$value,
+
+				"state" =>
+					$state,
+
+				"strength" =>
+					$strength,
+
+				"source_indexes" =>
+					[],
+
+				"source_urls" =>
+					[]
+			];
+		}
+
+		return $fields;
+	}
+
+
+	private function canonicalIdentityField(
+		?string $field
+	): ?string {
+		if ($field === null) {
+			return null;
+		}
+
+		$field =
+			strtolower(
+				trim(
+					$field
+				)
+			);
+
+		if (
+			isset(
+				self::RESEARCH_IDENTITY_FIELDS[$field]
+			)
+		) {
+			return $field;
+		}
+
+		if ($field === "name") {
+			return "verified_name";
+		}
+
+		if ($field === "name") {
+			return "verified_name";
+		}
+
+		foreach (
+			self::RESEARCH_FIELD_ALIASES
+				as $canonical => $aliases
+		) {
+			if (
+				in_array(
+					$field,
+					$aliases,
+					true
+				)
+			) {
+				return $canonical;
+			}
+		}
+
+		return null;
+	}
+
+
+	/** Source indexes of an entry, deduplicated, order kept. */
+	private function researchSourceIndexes(
+		array $entry
+	): array {
+		$indexes = [];
+
+		$raw =
+			$entry["source_indexes"]
+			?? $entry["source_indices"]
+			?? [];
+
+		if (!is_array($raw)) {
+			$raw = [
+				$raw
+			];
+		}
+
+		foreach ($raw as $candidate) {
+			if (
+				!is_int($candidate) &&
+				!(
+					is_string($candidate) &&
+					preg_match(
+						'/^\d+$/',
+						trim($candidate)
+					) === 1
+				)
+			) {
+				continue;
+			}
+
+			$index =
+				(int)$candidate;
+
+			if (
+				$index >= 0 &&
+				!in_array(
+					$index,
+					$indexes,
+					true
+				)
+			) {
+				$indexes[] = $index;
+			}
+
+			if (count($indexes) >= 50) {
+				break;
+			}
+		}
+
+		return $indexes;
+	}
+
+
+	/**
+	 * Every safe source URL of an entry: explicit
+	 * source_urls/source_url/url first, then the URLs its
+	 * source_indexes resolve to in evidence/sources.
+	 * Deduplicated, order kept; unsafe URLs are dropped.
+	 */
+	private function researchSourceUrls(
+		array $entry,
+		array $data
+	): array {
+		$urls = [];
+
+		$candidates = [];
+
+		if (
+			isset($entry["source_urls"]) &&
+			is_array($entry["source_urls"])
+		) {
+			$candidates =
+				$entry["source_urls"];
+		}
+
+		$candidates[] =
+			$entry["source_url"] ?? null;
+
+		$candidates[] =
+			$entry["url"] ?? null;
+
+		foreach ($candidates as $candidate) {
+			$url =
+				$this->researchSafeUrl(
+					$candidate
+				);
+
+			if (
+				$url !== null &&
+				!in_array(
+					$url,
+					$urls,
+					true
+				)
+			) {
+				$urls[] = $url;
+			}
+		}
+
+		foreach (
+			$this->researchSourceIndexes($entry)
+				as $index
+		) {
+			$evidenceEntry =
+				$data["evidence"][$index] ?? null;
+
+			$candidate =
+				is_array($evidenceEntry)
+					? (
+						$evidenceEntry["url"]
+						?? $evidenceEntry["source_url"]
+						?? null
+					)
+					: null;
+
+			if ($candidate === null) {
+				$sourceEntry =
+					$data["sources"][$index] ?? null;
+
+				$candidate =
+					is_array($sourceEntry)
+						? (
+							$sourceEntry["url"]
+							?? $sourceEntry["source_url"]
+							?? null
+						)
+						: $sourceEntry;
+			}
+
+			$url =
+				$this->researchSafeUrl(
+					$candidate
+				);
+
+			if (
+				$url !== null &&
+				!in_array(
+					$url,
+					$urls,
+					true
+				)
+			) {
+				$urls[] = $url;
+			}
+		}
+
+		return array_slice(
+			$urls,
+			0,
+			50
+		);
 	}
 
 
@@ -1053,51 +1692,20 @@ class AiSalesAgentClient
 				continue;
 			}
 
-			$sourceUrl =
-				$this->researchSafeUrl(
-					$entry["source_url"]
-					?? $entry["url"]
-					?? null
+			// Every source of the claim is kept, not just
+			// the first: indexes into evidence/sources and
+			// all resolved URLs, with source_url as the
+			// legacy first-URL mirror.
+			$sourceIndexes =
+				$this->researchSourceIndexes(
+					$entry
 				);
 
-			if (
-				$sourceUrl === null &&
-				isset($entry["source_urls"]) &&
-				is_array($entry["source_urls"])
-			) {
-				foreach (
-					$entry["source_urls"]
-					as $candidate
-				) {
-					$sourceUrl =
-						$this->researchSafeUrl(
-							$candidate
-						);
-
-					if ($sourceUrl !== null) {
-						break;
-					}
-				}
-			}
-
-			if (
-				$sourceUrl === null &&
-				isset($entry["source_indexes"]) &&
-				is_array($entry["source_indexes"])
-			) {
-				foreach ($entry["source_indexes"] as $idx) {
-					$evidenceEntry =
-						$data["evidence"][(int)$idx] ?? null;
-					$candidate = is_array($evidenceEntry)
-						? ($evidenceEntry["url"] ?? null)
-						: ($data["sources"][(int)$idx] ?? null);
-					$sourceUrl =
-						$this->researchSafeUrl($candidate);
-					if ($sourceUrl !== null) {
-						break;
-					}
-				}
-			}
+			$sourceUrls =
+				$this->researchSourceUrls(
+					$entry,
+					$data
+				);
 
 			$claims[] = [
 				"field" =>
@@ -1115,8 +1723,14 @@ class AiSalesAgentClient
 						?? null
 					),
 
+				"source_indexes" =>
+					$sourceIndexes,
+
+				"source_urls" =>
+					$sourceUrls,
+
 				"source_url" =>
-					$sourceUrl
+					$sourceUrls[0] ?? null
 			];
 
 			if (count($claims) >= 100) {
@@ -1198,7 +1812,7 @@ class AiSalesAgentClient
 			$this->researchArrayField(
 				$data,
 				"evidence"
-			) as $entry
+			) as $position => $entry
 		) {
 			if (!is_array($entry)) {
 				continue;
@@ -1230,14 +1844,32 @@ class AiSalesAgentClient
 
 			$sourceUrl =
 				$this->researchSafeUrl(
-					$entry["source_url"]
-					?? $entry["url"]
+					$entry["url"]
+					?? $entry["source_url"]
 					?? null
+				);
+
+			// The agent's own index is the identity claims
+			// reference; fall back to the list position for
+			// legacy entries without one.
+			$index =
+				isset($entry["index"]) &&
+				is_numeric($entry["index"]) &&
+				(int)$entry["index"] >= 0
+					? (int)$entry["index"]
+					: $position;
+
+			$title =
+				$this->researchEntryString(
+					$entry,
+					["title"],
+					500
 				);
 
 			if (
 				$text === null &&
-				$sourceUrl === null
+				$sourceUrl === null &&
+				$title === null
 			) {
 				continue;
 			}
@@ -1286,6 +1918,40 @@ class AiSalesAgentClient
 			}
 
 			$evidence[] = [
+				"index" =>
+					$index,
+
+				"url" =>
+					$sourceUrl,
+
+				"source_type" =>
+					$this->researchEntryString(
+						$entry,
+						["source_type"],
+						50
+					),
+
+				"title" =>
+					$title,
+
+				"page_kind" =>
+					$this->researchEntryString(
+						$entry,
+						["page_kind"],
+						50
+					),
+
+				"retrieved" =>
+					$this->researchRetrievedFlag(
+						$entry["retrieved"] ?? null
+					),
+
+				"corroborated" =>
+					$this->researchBooleanFlag(
+						$entry["corroborated"] ?? null
+					),
+
+				// Legacy mirrors for existing consumers.
 				"field" =>
 					$field,
 
@@ -1296,28 +1962,7 @@ class AiSalesAgentClient
 					$sourceUrl,
 
 				"domain" =>
-					$domain,
-
-				"source_type" =>
-					$this->researchEntryString(
-						$entry,
-						["source_type"],
-						50
-					),
-
-				"page_kind" =>
-					$this->researchEntryString(
-						$entry,
-						["page_kind"],
-						50
-					),
-
-				"title" =>
-					$this->researchEntryString(
-						$entry,
-						["title"],
-						500
-					)
+					$domain
 			];
 
 			if (count($evidence) >= 100) {
@@ -1329,8 +1974,78 @@ class AiSalesAgentClient
 	}
 
 
+	/**
+	 * retrieved is either a boolean or a retrieval
+	 * timestamp string; both are preserved, anything else
+	 * becomes null (unknown, never fabricated).
+	 */
+	private function researchRetrievedFlag(
+		mixed $value
+	): bool|string|null {
+		if (is_bool($value)) {
+			return $value;
+		}
+
+		if (
+			is_string($value) &&
+			trim($value) !== ''
+		) {
+			return mb_substr(
+				trim($value),
+				0,
+				64
+			);
+		}
+
+		return null;
+	}
+
+
+	private function researchBooleanFlag(
+		mixed $value
+	): ?bool {
+		if (is_bool($value)) {
+			return $value;
+		}
+
+		if ($value === 1 || $value === 0) {
+			return $value === 1;
+		}
+
+		if (is_string($value)) {
+			$normalized =
+				strtolower(
+					trim($value)
+				);
+
+			if (
+				in_array(
+					$normalized,
+					["true", "yes", "1"],
+					true
+				)
+			) {
+				return true;
+			}
+
+			if (
+				in_array(
+					$normalized,
+					["false", "no", "0"],
+					true
+				)
+			) {
+				return false;
+			}
+		}
+
+		return null;
+	}
+
+
     public function qualifyCompany(
-        array $company
+        array $company,
+        ?int $timeout = null
     ): array {
         $companyName =
             trim(
@@ -1395,7 +2110,7 @@ class AiSalesAgentClient
                     "qualify-company"
                 ),
                 $payload,
-                60
+                $timeout ?? 60
             );
 
 
@@ -1470,7 +2185,8 @@ class AiSalesAgentClient
 
 
     public function findCompanyContacts(
-        array $company
+        array $company,
+        ?int $timeout = null
     ): array {
         $companyName =
             trim(
@@ -1522,7 +2238,7 @@ class AiSalesAgentClient
                     "find-company-contacts"
                 ),
                 $payload,
-                120
+                $timeout ?? 120
             );
 
 

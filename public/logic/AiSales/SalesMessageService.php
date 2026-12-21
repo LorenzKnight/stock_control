@@ -1030,7 +1030,8 @@ class SalesMessageService
 
 
 	public function generateFirstOutreach(
-		int $conversationId
+		int $conversationId,
+		?int $timeout = null
 	): array {
 		if ($conversationId <= 0) {
 			throw new \InvalidArgumentException(
@@ -1343,11 +1344,20 @@ class SalesMessageService
 			new AiSalesAgentClient();
 
 
+		// Only pass the timeout when a workflow budget
+		// allocated one, keeping the legacy call shape
+		// (and its mocks) unchanged otherwise.
 		$generatedOutreach =
-			$this->aiSalesAgentClient
-				->generateFirstOutreach(
-					$context
-				);
+			$timeout === null
+				? $this->aiSalesAgentClient
+					->generateFirstOutreach(
+						$context
+					)
+				: $this->aiSalesAgentClient
+					->generateFirstOutreach(
+						$context,
+						$timeout
+					);
 
 
 		$now =

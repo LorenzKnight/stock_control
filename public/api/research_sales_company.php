@@ -1,6 +1,8 @@
 <?php
 
 use App\AiSales\AiSalesAgentClient;
+use App\AiSales\AiSalesAgentTimeoutException;
+use App\AiSales\AiSalesWorkflowBudget;
 use App\AiSales\SalesCompanyRepository;
 use App\AiSales\SalesCompanyService;
 use App\AiSales\SalesContactRepository;
@@ -22,6 +24,18 @@ $response = [
 	"success" => false,
 	"message" => "Invalid request."
 ];
+
+
+// One global budget for the whole synchronous workflow:
+// research (Python <= 28s, client 32s) plus qualification,
+// contacts and outreach must answer inside 52s, well under
+// the 60s browser/proxy window. Downstream stages only get
+// the time actually left; a stage whose minimum slice no
+// longer fits is deferred with its status untouched, never
+// marked failed for running out of budget.
+$budget = new AiSalesWorkflowBudget();
+
+$deferredStages = [];
 
 
 try {
@@ -103,6 +117,17 @@ try {
 		);
 	}
 
+	$researchTimeout =
+		$budget->timeoutFor(
+			"research"
+		);
+
+	if ($researchTimeout === null) {
+		throw new RuntimeException(
+			"Research workflow budget exhausted before research could start."
+		);
+	}
+
 	$service->markResearching(
 		$salesCompanyId
 	);
@@ -112,7 +137,8 @@ try {
 		$client = new AiSalesAgentClient();
 
 		$research = $client->researchCompany(
-			$company
+			$company,
+			$researchTimeout
 		);
 
 
@@ -152,6 +178,14 @@ try {
 			$researchOutcome !==
 				"INSUFFICIENT_EVIDENCE"
 		) {
+			$previousQualificationStatus = null;
+
+			$previousContactSearchStatus = null;
+
+			$qualificationStarted = false;
+
+			$contactSearchStarted = false;
+
         try {
             $researchedCompany = $repository->findById(
 				$salesCompanyId
@@ -163,12 +197,39 @@ try {
                 );
             }
 
+			$previousQualificationStatus =
+				$researchedCompany[
+					"qualification_status"
+				] ?? null;
+
+			$previousContactSearchStatus =
+				$researchedCompany[
+					"contact_search_status"
+				] ?? null;
+
+			$qualificationTimeout =
+				$budget->timeoutFor(
+					"qualification"
+				);
+
+			if ($qualificationTimeout === null) {
+				// Deferred, not failed: qualification
+				// status stays as it was and the stage
+				// can be retried on its own endpoint.
+				throw new AiSalesAgentTimeoutException(
+					"Qualification deferred: workflow budget exhausted."
+				);
+			}
+
             $service->markQualifying(
                 $salesCompanyId
             );
 
+			$qualificationStarted = true;
+
             $qualification = $client->qualifyCompany(
-				$researchedCompany
+				$researchedCompany,
+				$qualificationTimeout
 			);
 
             $service->completeQualification(
@@ -195,12 +256,26 @@ try {
 						$contactRepository
 					);
 
+					$contactTimeout =
+						$budget->timeoutFor(
+							"contacts"
+						);
+
+					if ($contactTimeout === null) {
+						throw new AiSalesAgentTimeoutException(
+							"Contact search deferred: workflow budget exhausted."
+						);
+					}
+
 					$service->markContactSearching(
 						$salesCompanyId
 					);
 
+					$contactSearchStarted = true;
+
 					$contactSearch = $client->findCompanyContacts(
-						$researchedCompany
+						$researchedCompany,
+						$contactTimeout
 					);
 
 					$contacts = $contactSearch["contacts"] ?? [];
@@ -321,11 +396,34 @@ try {
 							);
 
 
-							$outreach = $messageService->generateFirstOutreach(
-								$conversationId
-							);
+							$outreachTimeout =
+								$budget->timeoutFor(
+									"outreach"
+								);
+
+							if ($outreachTimeout === null) {
+								// Lead and conversation exist;
+								// only the draft generation is
+								// deferred to a later request.
+								$deferredStages[] =
+									"outreach";
+
+							} else {
+								$outreach = $messageService->generateFirstOutreach(
+									$conversationId,
+									$outreachTimeout
+								);
+							}
 
 						} catch (Throwable $leadError) {
+							if (
+								$leadError instanceof
+									AiSalesAgentTimeoutException
+							) {
+								$deferredStages[] =
+									"outreach";
+							}
+
 							error_log(
 								"AI Sales automatic lead creation failed: " .
 									$leadError->getMessage()
@@ -341,13 +439,32 @@ try {
 
 
 					try {
-						$service->markContactSearchFailed(
-							$salesCompanyId
-						);
+						if (
+							$contactError instanceof
+								AiSalesAgentTimeoutException
+						) {
+							$deferredStages[] =
+								"contacts";
+
+							$deferredStages[] =
+								"outreach";
+
+							if ($contactSearchStarted) {
+								$service->deferContactSearch(
+									$salesCompanyId,
+									$previousContactSearchStatus
+								);
+							}
+
+						} else {
+							$service->markContactSearchFailed(
+								$salesCompanyId
+							);
+						}
 
 					} catch (Throwable $statusError) {
 						error_log(
-							"Could not mark company contact search as failed: " .
+							"Could not update company contact search status: " .
 								$statusError->getMessage()
 						);
 					}
@@ -373,13 +490,35 @@ try {
 
 
             try {
-                $service->markQualificationFailed(
-                    $salesCompanyId
-                );
+				if (
+					$qualificationError instanceof
+						AiSalesAgentTimeoutException
+				) {
+					$deferredStages[] =
+						"qualification";
+
+					$deferredStages[] =
+						"contacts";
+
+					$deferredStages[] =
+						"outreach";
+
+					if ($qualificationStarted) {
+						$service->deferQualification(
+							$salesCompanyId,
+							$previousQualificationStatus
+						);
+					}
+
+				} else {
+	                $service->markQualificationFailed(
+	                    $salesCompanyId
+	                );
+				}
 
             } catch (Throwable $statusError) {
                 error_log(
-                    "Could not mark company qualification as failed: " .
+                    "Could not update company qualification status: " .
                         $statusError->getMessage()
                 );
             }
@@ -443,7 +582,13 @@ try {
 				"contacts_created" => count($createdContacts),
 				"lead" => $lead,
 				"conversation" => $conversation,
-				"outreach" => $outreach
+				"outreach" => $outreach,
+				"deferred_stages" =>
+					array_values(
+						array_unique(
+							$deferredStages
+						)
+					)
 			]
 	];
 

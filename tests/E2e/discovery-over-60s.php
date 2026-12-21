@@ -87,7 +87,7 @@ if (($argv[1] ?? '') === '--worker') {
 		{
 		}
 
-		public function discoverCompanies(array $request): array
+		public function discoverCompanies(array $request, ?int $timeout = null): array
 		{
 			sleep($this->delay);
 			return [['name' => 'Slow Discovery Co']];

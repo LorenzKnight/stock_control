@@ -1,0 +1,285 @@
+// Behavioral render tests for the verified-research card:
+// per-field identity state/strength, previous verified
+// evidence kept next to the latest insufficient attempt,
+// every claim source link, and the manual correction form.
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const elements = {};
+
+function el(id) {
+	if (!elements[id]) {
+		elements[id] = {
+			id,
+			value: '',
+			disabled: false,
+			textContent: '',
+			innerHTML: '',
+			isConnected: true,
+			style: {},
+			dataset: {},
+			querySelectorAll: () => [],
+			querySelector: () => null,
+			addEventListener() {},
+			appendChild() {}
+		};
+	}
+	return elements[id];
+}
+
+const context = {
+	console,
+	setTimeout,
+	clearTimeout,
+	AbortController,
+	URLSearchParams,
+	URL,
+	alert: () => {},
+	sessionStorage: {
+		getItem: () => null,
+		setItem: () => {},
+		removeItem: () => {}
+	},
+	crypto: {
+		randomUUID: () =>
+			'12345678-1234-1234-1234-123456789abc'
+	},
+	fetch: async () => ({
+		ok: true,
+		status: 200,
+		json: async () => ({
+			success: true,
+			data: [],
+			translations: {
+				identity_fields: 'Identity fields',
+				latest_attempt: 'Latest research attempt',
+				latest_unknowns:
+					'Still unknown after the latest attempt',
+				correct_identity:
+					'Correct identity manually',
+				strength_manual: 'Manual',
+				strength_official: 'Official source',
+				strength_external: 'External source',
+				state_verified: 'Verified',
+				state_inferred: 'Inferred',
+				state_unknown: 'Unknown'
+			}
+		}),
+		text: async () => '{}'
+	}),
+	CustomEvent: class {},
+	FormData: class { append() {} }
+};
+context.window = context;
+context.addEventListener = () => {};
+context.document = {
+	getElementById: el,
+	createElement: () => ({
+		style: {},
+		dataset: {},
+		remove() {},
+		addEventListener() {}
+	}),
+	head: { appendChild() {} },
+	addEventListener() {},
+	dispatchEvent() {},
+	querySelector: () => null,
+	querySelectorAll: () => []
+};
+vm.createContext(context);
+vm.runInContext(
+	fs.readFileSync(
+		path.join(
+			__dirname,
+			'../../public/js/sys-admin/aiSales.js'
+		),
+		'utf8'
+	),
+	context
+);
+
+(async () => {
+	await context.loadAiSales();
+
+	const render =
+		context.__aiSalesRenderCompanyResearch;
+	assert.strictEqual(typeof render, 'function');
+
+	// Insufficient attempt after a verified research: the
+	// previous evidence and identity stay visible and the
+	// latest unknowns are shown separately.
+	const insufficientHtml = render({
+		sales_company_id: 78,
+		company_name: 'ProAmerican',
+		research_status: 'INSUFFICIENT_EVIDENCE',
+		research_summary: 'Previous verified summary.',
+		verified_name: 'ProAmerican, S.R.L.',
+		country: 'Dominican Republic',
+		country_code: 'DO',
+		city: 'Santiago',
+		identity_source: 'VERIFIED',
+		manually_verified_fields: '["city"]',
+		research_sources: JSON.stringify([
+			'https://official.example.com/proamerican'
+		]),
+		research_evidence: JSON.stringify({
+			claims: [
+				{
+					field: 'verified_name',
+					text: 'ProAmerican, S.R.L.',
+					status: 'verified',
+					source_indexes: [0, 1],
+					source_urls: [
+						'https://official.example.com/proamerican',
+						'https://registry.example.com/proamerican'
+					]
+				}
+			],
+			unknowns: [],
+			evidence: [
+				{
+					index: 0,
+					url: 'https://official.example.com/proamerican',
+					source_type: 'official',
+					title: 'Official profile',
+					page_kind: 'about',
+					retrieved: true,
+					corroborated: true
+				}
+			],
+			identity_fields: [
+				{
+					field: 'verified_name',
+					value: 'ProAmerican, S.R.L.',
+					state: 'verified',
+					strength: 'official',
+					source_indexes: [0],
+					source_urls: [
+						'https://official.example.com/proamerican'
+					]
+				},
+				{
+					field: 'country',
+					value: 'Dominican Republic',
+					state: 'verified',
+					strength: 'external',
+					source_indexes: [],
+					source_urls: []
+				},
+				{
+					field: 'industry',
+					value: null,
+					state: 'unknown',
+					strength: 'unknown',
+					source_indexes: [],
+					source_urls: []
+				}
+			],
+			latest_attempt: {
+				outcome: 'INSUFFICIENT_EVIDENCE',
+				claims: [],
+				unknowns: ['Legal identity not reconfirmed'],
+				evidence: [],
+				sources: [
+					'https://directory.example.com/proamerican'
+				],
+				attempted_at: '2026-12-21 12:00:00'
+			}
+		})
+	});
+
+	assert(insufficientHtml.includes('INSUFFICIENT EVIDENCE'));
+	assert(insufficientHtml.includes('Previous verified summary.'));
+	// Previous verified claim with BOTH source links.
+	assert(insufficientHtml.includes('ProAmerican, S.R.L.'));
+	assert(
+		insufficientHtml.includes(
+			'href="https://official.example.com/proamerican"'
+		)
+	);
+	assert(
+		insufficientHtml.includes(
+			'href="https://registry.example.com/proamerican"'
+		)
+	);
+	// Per-field state/strength, manual city included.
+	assert(insufficientHtml.includes('Identity fields'));
+	assert(insufficientHtml.includes('Santiago'));
+	assert(insufficientHtml.includes('Manual'));
+	assert(insufficientHtml.includes('Official source'));
+	assert(insufficientHtml.includes('Unknown'));
+	// Latest attempt unknowns shown separately.
+	assert(insufficientHtml.includes('Latest research attempt'));
+	assert(
+		insufficientHtml.includes(
+			'Legal identity not reconfirmed'
+		)
+	);
+	// Evidence metadata.
+	assert(insufficientHtml.includes('Official profile'));
+	assert(insufficientHtml.includes('corroborated'));
+	// Manual correction form with prefilled inputs.
+	assert(
+		insufficientHtml.includes(
+			'Correct identity manually'
+		)
+	);
+	assert(
+		insufficientHtml.includes(
+			'data-identity-field="verified_name"'
+		)
+	);
+	assert(
+		insufficientHtml.includes(
+			'data-identity-correction-save'
+		)
+	);
+
+	// Completed research renders identity fields and the
+	// correction form too, without a latest attempt.
+	const completedHtml = render({
+		sales_company_id: 77,
+		company_name: 'Rodasi',
+		research_status: 'COMPLETED',
+		research_summary: 'Rodasi summary.',
+		verified_name: 'Rodasi, S.R.L.',
+		country: 'Dominican Republic',
+		city: 'Santo Domingo',
+		business_activity: 'Wholesale auto parts',
+		manually_verified_fields: '[]',
+		research_sources: '[]',
+		research_evidence: JSON.stringify({
+			claims: [],
+			unknowns: ['Exact branch count'],
+			evidence: [],
+			identity_fields: [
+				{
+					field: 'city',
+					value: 'Santo Domingo',
+					state: 'inferred',
+					strength: 'inferred',
+					source_indexes: [],
+					source_urls: []
+				}
+			]
+		})
+	});
+
+	assert(completedHtml.includes('Rodasi summary.'));
+	assert(completedHtml.includes('Inferred'));
+	assert(
+		completedHtml.includes(
+			'data-identity-correction-form'
+		)
+	);
+	assert(
+		!completedHtml.includes('Latest research attempt')
+	);
+
+	console.log('AiSalesResearchIdentityTest: OK');
+})().catch(error => {
+	console.error(error);
+	process.exit(1);
+});

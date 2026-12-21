@@ -293,20 +293,57 @@ class SalesCompanyService
 	}
 
 
+	/** Identity columns and their maximum lengths. */
+	private const IDENTITY_FIELDS = [
+		"verified_name" => 255,
+		"country" => 100,
+		"country_code" => 10,
+		"city" => 150,
+		"industry" => 150,
+		"business_activity" => 10000,
+		"language" => 10,
+		"description" => 10000
+	];
+
+	private const STATE_RANK = [
+		"unknown" => 0,
+		"inferred" => 1,
+		"verified" => 2
+	];
+
+	private const STRENGTH_RANK = [
+		"unknown" => 0,
+		"inferred" => 1,
+		"external" => 2,
+		"official" => 3,
+		"manual" => 4
+	];
+
+
 	/**
 	 * Persist a research outcome.
 	 *
-	 * COMPLETED stores the verified identity, summary and
-	 * evidence, except that fields a human verified manually
-	 * (manually_verified_fields) and an already verified
-	 * identity facing weaker external data (no verified_name
-	 * in the new research) are never overwritten, and null
-	 * research values never erase existing data.
+	 * COMPLETED stores the identity, summary and evidence,
+	 * resolving every identity field on its own evidence:
+	 * a field a human verified manually is never overwritten,
+	 * and neither is a field whose persisted state/strength
+	 * (research_evidence.identity_fields) is stronger than
+	 * the incoming one — even when the new research did
+	 * verify a name. Equal or stronger incoming evidence
+	 * updates the field; null/unknown incoming values never
+	 * erase existing data. The resolved per-field
+	 * state/strength is persisted back into
+	 * research_evidence.identity_fields.
 	 *
-	 * INSUFFICIENT_EVIDENCE only records the outcome, the
-	 * evidence/unknowns and the model: the prior summary,
-	 * identity, qualification scores and contacts stay as
-	 * they were.
+	 * INSUFFICIENT_EVIDENCE never discards previous verified
+	 * evidence: prior claims/unknowns/evidence/identity_fields
+	 * and sources stay at the top level and the new attempt
+	 * is stored separately under latest_attempt (with its
+	 * own unknowns and sources) for the UI to show alongside.
+	 * Only when there is no previous verified evidence does
+	 * the attempt itself become the top-level evidence, as
+	 * before. Identity, summary, scores and contacts are
+	 * untouched either way.
 	 */
 	public function completeResearch(
 		int $salesCompanyId,
@@ -333,27 +370,106 @@ class SalesCompanyService
 		}
 
 
-		$evidenceJson =
-			$this->researchEvidenceJson(
-				$company,
-				$research
-			);
-
-		$model =
-			$this->nullableString(
-				$research["model"] ?? null
-			) ??
-			$this->nullableString(
-				$company["research_model"] ?? null
-			);
-
 		$now =
 			date(
 				"Y-m-d H:i:s"
 			);
 
+		$incomingModel =
+			$this->nullableString(
+				$research["model"] ?? null
+			);
+
+		$existingModel =
+			$this->nullableString(
+				$company["research_model"] ?? null
+			);
+
 
 		if ($outcome === "INSUFFICIENT_EVIDENCE") {
+			$previous =
+				$this->storedResearchEvidence(
+					$company
+				);
+
+			$attempt = [
+				"outcome" =>
+					"INSUFFICIENT_EVIDENCE",
+
+				"claims" =>
+					$this->researchList(
+						$research,
+						"claims"
+					),
+
+				"unknowns" =>
+					$this->researchList(
+						$research,
+						"unknowns"
+					),
+
+				"evidence" =>
+					$this->researchList(
+						$research,
+						"evidence"
+					),
+
+				"identity_fields" =>
+					$this->incomingIdentityFields(
+						$research
+					),
+
+				"sources" =>
+					$this->researchList(
+						$research,
+						"sources"
+					),
+
+				"model" =>
+					$incomingModel,
+
+				"attempted_at" =>
+					$now
+			];
+
+			if (
+				$this->hasVerifiedEvidence(
+					$previous
+				)
+			) {
+				// Keep the verified record intact; the
+				// failed attempt is visible separately.
+				$stored = $previous;
+				$stored["latest_attempt"] =
+					$attempt;
+
+				$model =
+					$existingModel ??
+					$incomingModel;
+
+			} else {
+				$stored = [
+					"claims" =>
+						$attempt["claims"],
+
+					"unknowns" =>
+						$attempt["unknowns"],
+
+					"evidence" =>
+						$attempt["evidence"],
+
+					"identity_fields" =>
+						$attempt["identity_fields"],
+
+					"latest_attempt" =>
+						$attempt
+				];
+
+				$model =
+					$incomingModel ??
+					$existingModel;
+			}
+
 			$this->repository->updateResearch(
 				$salesCompanyId,
 				[
@@ -361,7 +477,10 @@ class SalesCompanyService
 						"INSUFFICIENT_EVIDENCE",
 
 					"research_evidence" =>
-						$evidenceJson,
+						$this->encodeJson(
+							$stored,
+							"Could not encode company research evidence."
+						),
 
 					"research_model" =>
 						$model,
@@ -376,17 +495,14 @@ class SalesCompanyService
 
 
 		$sources =
-			$research["sources"] ?? [];
-
-		if (!is_array($sources)) {
-			$sources = [];
-		}
+			$this->researchList(
+				$research,
+				"sources"
+			);
 
 		$encodedSources =
 			$this->encodeJson(
-				array_values(
-					$sources
-				),
+				$sources,
 				"Could not encode company research sources."
 			);
 
@@ -446,10 +562,15 @@ class SalesCompanyService
 					$encodedSources,
 
 				"research_evidence" =>
-					$evidenceJson,
+					$this->completedEvidenceJson(
+						$company,
+						$research,
+						$identity["identity_fields"]
+					),
 
 				"research_model" =>
-					$model,
+					$incomingModel ??
+					$existingModel,
 
 				"research_status" =>
 					"COMPLETED",
@@ -462,6 +583,357 @@ class SalesCompanyService
 
 				"updated_at" =>
 					$now
+			]
+		);
+	}
+
+
+	/**
+	 * Manual identity correction by a root/system_admin
+	 * user (authorization is enforced by the endpoint).
+	 *
+	 * Each corrected field is validated, stored in its
+	 * column, added to manually_verified_fields and marked
+	 * verified/manual in research_evidence.identity_fields,
+	 * with identity_source MANUAL. Other identity fields,
+	 * claims, evidence and any latest_attempt are preserved.
+	 * Research can never overwrite a manually verified field
+	 * afterwards. Empty values are rejected: a correction
+	 * states what the field is, it does not blank it.
+	 *
+	 * @return array{identity_fields: array,
+	 *               manually_verified_fields: string[]}
+	 */
+	public function correctIdentityManually(
+		int $salesCompanyId,
+		array $company,
+		array $fields
+	): array {
+		if ($salesCompanyId <= 0) {
+			throw new \InvalidArgumentException(
+				"Invalid sales company ID."
+			);
+		}
+
+		if ($fields === []) {
+			throw new \InvalidArgumentException(
+				"At least one identity field is required."
+			);
+		}
+
+
+		$corrections = [];
+
+		foreach ($fields as $field => $value) {
+			if (
+				!is_string($field) ||
+				!isset(
+					self::IDENTITY_FIELDS[$field]
+				)
+			) {
+				throw new \InvalidArgumentException(
+					"Unknown identity field: " .
+					(string)$field .
+					"."
+				);
+			}
+
+			if (!is_string($value)) {
+				throw new \InvalidArgumentException(
+					"Identity field " .
+					$field .
+					" must be a string."
+				);
+			}
+
+			$value =
+				trim(
+					$value
+				);
+
+			if ($value === '') {
+				throw new \InvalidArgumentException(
+					"Identity field " .
+					$field .
+					" cannot be empty."
+				);
+			}
+
+			if (
+				mb_strlen($value) >
+					self::IDENTITY_FIELDS[$field]
+			) {
+				throw new \InvalidArgumentException(
+					"Identity field " .
+					$field .
+					" is too long."
+				);
+			}
+
+			if ($field === "country_code") {
+				$value =
+					strtoupper(
+						$value
+					);
+
+				if (
+					preg_match(
+						'/^[A-Z]{2,3}$/',
+						$value
+					) !== 1
+				) {
+					throw new \InvalidArgumentException(
+						"Country code must be 2 or 3 letters."
+					);
+				}
+			}
+
+			if ($field === "language") {
+				$value =
+					strtolower(
+						$value
+					);
+
+				if (
+					preg_match(
+						'/^[a-z]{2,3}(-[a-z]{2})?$/',
+						$value
+					) !== 1
+				) {
+					throw new \InvalidArgumentException(
+						"Language must be a language code such as es or en."
+					);
+				}
+			}
+
+			$corrections[$field] = $value;
+		}
+
+
+		$manualFields =
+			$this->manuallyVerifiedFields(
+				$company
+			);
+
+		foreach (
+			array_keys(
+				self::IDENTITY_FIELDS
+			) as $field
+		) {
+			if (
+				isset($corrections[$field]) &&
+				!in_array(
+					$field,
+					$manualFields,
+					true
+				)
+			) {
+				$manualFields[] = $field;
+			}
+		}
+
+		// Keep the persisted list in canonical field order.
+		$manualFields =
+			array_values(
+				array_filter(
+					array_keys(
+						self::IDENTITY_FIELDS
+					),
+					static fn (string $field): bool =>
+						in_array(
+							$field,
+							$manualFields,
+							true
+						)
+				)
+			);
+
+
+		$identityFields =
+			$this->existingIdentityFields(
+				$company
+			);
+
+		foreach ($identityFields as $position => $entry) {
+			$field = $entry["field"];
+
+			if (isset($corrections[$field])) {
+				$identityFields[$position] = [
+					"field" =>
+						$field,
+
+					"value" =>
+						$corrections[$field],
+
+					"state" =>
+						"verified",
+
+					"strength" =>
+						"manual",
+
+					"source_indexes" =>
+						[],
+
+					"source_urls" =>
+						[]
+				];
+			}
+		}
+
+
+		$stored =
+			$this->storedResearchEvidence(
+				$company
+			);
+
+		$stored["claims"] =
+			is_array($stored["claims"] ?? null)
+				? array_values(
+					$stored["claims"]
+				)
+				: [];
+
+		$stored["unknowns"] =
+			is_array($stored["unknowns"] ?? null)
+				? array_values(
+					$stored["unknowns"]
+				)
+				: [];
+
+		$stored["evidence"] =
+			is_array($stored["evidence"] ?? null)
+				? array_values(
+					$stored["evidence"]
+				)
+				: [];
+
+		$stored["identity_fields"] =
+			$identityFields;
+
+
+		$update = $corrections;
+
+		$update["manually_verified_fields"] =
+			$this->encodeJson(
+				$manualFields,
+				"Could not encode manually verified fields."
+			);
+
+		$update["identity_source"] =
+			"MANUAL";
+
+		$update["research_evidence"] =
+			$this->encodeJson(
+				$stored,
+				"Could not encode company research evidence."
+			);
+
+		$update["updated_at"] =
+			date(
+				"Y-m-d H:i:s"
+			);
+
+
+		$this->repository->updateResearch(
+			$salesCompanyId,
+			$update
+		);
+
+
+		return [
+			"identity_fields" =>
+				$identityFields,
+
+			"manually_verified_fields" =>
+				$manualFields
+		];
+	}
+
+
+	/**
+	 * Restore the qualification status a deferred stage had
+	 * before it was marked QUALIFYING, so running out of
+	 * workflow budget never reads as a failed qualification.
+	 * Scores/reason are left exactly as they were.
+	 */
+	public function deferQualification(
+		int $salesCompanyId,
+		?string $previousStatus
+	): void {
+		$status =
+			strtoupper(
+				trim(
+					(string)$previousStatus
+				)
+			);
+
+		if (
+			!in_array(
+				$status,
+				[
+					"PENDING",
+					"COMPLETED",
+					"FAILED"
+				],
+				true
+			)
+		) {
+			$status = "PENDING";
+		}
+
+		$this->repository->updateQualification(
+			$salesCompanyId,
+			[
+				"qualification_status" =>
+					$status,
+
+				"updated_at" =>
+					date(
+						"Y-m-d H:i:s"
+					)
+			]
+		);
+	}
+
+
+	/** Contact-search counterpart of deferQualification(). */
+	public function deferContactSearch(
+		int $salesCompanyId,
+		?string $previousStatus
+	): void {
+		$status =
+			strtoupper(
+				trim(
+					(string)$previousStatus
+				)
+			);
+
+		if (
+			!in_array(
+				$status,
+				[
+					"PENDING",
+					"COMPLETED",
+					"NOT_FOUND",
+					"FAILED",
+					"SKIPPED"
+				],
+				true
+			)
+		) {
+			$status = "PENDING";
+		}
+
+		$this->repository->updateContactSearch(
+			$salesCompanyId,
+			[
+				"contact_search_status" =>
+					$status,
+
+				"updated_at" =>
+					date(
+						"Y-m-d H:i:s"
+					)
 			]
 		);
 	}
@@ -558,122 +1030,711 @@ class SalesCompanyService
 	}
 
 
-	private function resolveResearchIdentity(
-		array $company,
-		array $research
+	/** Decoded research_evidence of a company row, or []. */
+	private function storedResearchEvidence(
+		array $company
 	): array {
+		$evidence =
+			$company["research_evidence"] ?? null;
+
+		if (is_string($evidence)) {
+			$decoded =
+				json_decode(
+					$evidence,
+					true
+				);
+
+			$evidence =
+				is_array($decoded)
+					? $decoded
+					: [];
+		}
+
+		return is_array($evidence)
+			? $evidence
+			: [];
+	}
+
+
+	/**
+	 * Previous evidence worth protecting from an
+	 * insufficient attempt: verified identity fields, or
+	 * claims/evidence carrying a verified claim. A prior
+	 * insufficient attempt (unknowns only) is not verified
+	 * evidence and may be superseded.
+	 */
+	private function hasVerifiedEvidence(
+		array $stored
+	): bool {
+		$identityFields =
+			$stored["identity_fields"] ?? [];
+
+		if (is_array($identityFields)) {
+			foreach ($identityFields as $entry) {
+				if (
+					is_array($entry) &&
+					($entry["state"] ?? null) ===
+						"verified" &&
+					$this->nullableString(
+						$entry["value"] ?? null
+					) !== null
+				) {
+					return true;
+				}
+			}
+		}
+
+		$claims =
+			$stored["claims"] ?? [];
+
+		if (is_array($claims)) {
+			foreach ($claims as $claim) {
+				if (
+					is_array($claim) &&
+					strtolower(
+						(string)(
+							$claim["status"] ?? ''
+						)
+					) === "verified"
+				) {
+					return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+
+	private function researchList(
+		array $research,
+		string $key
+	): array {
+		$value =
+			$research[$key] ?? [];
+
+		return is_array($value)
+			? array_values(
+				$value
+			)
+			: [];
+	}
+
+
+	/**
+	 * Normalize one identity_fields list (stored or
+	 * incoming) to canonical entries keyed by field.
+	 * Unknown fields/states/strengths are dropped or
+	 * degraded, never trusted as-is; an incoming "manual"
+	 * strength is downgraded unless $allowManual (stored
+	 * data written by the manual correction path).
+	 */
+	private function normalizeIdentityFieldEntries(
+		mixed $entries,
+		bool $allowManual
+	): array {
+		$normalized = [];
+
+		if (!is_array($entries)) {
+			return $normalized;
+		}
+
+		foreach ($entries as $entry) {
+			if (!is_array($entry)) {
+				continue;
+			}
+
+			$field =
+				$this->nullableString(
+					$entry["field"] ?? null
+				);
+
+			if (
+				$field === null ||
+				!isset(
+					self::IDENTITY_FIELDS[$field]
+				) ||
+				isset($normalized[$field])
+			) {
+				continue;
+			}
+
+			$value =
+				$this->nullableString(
+					$entry["value"] ?? null
+				);
+
+			$state =
+				strtolower(
+					trim(
+						(string)(
+							$entry["state"] ?? ''
+						)
+					)
+				);
+
+			if (
+				!isset(
+					self::STATE_RANK[$state]
+				)
+			) {
+				$state =
+					$value !== null
+						? "inferred"
+						: "unknown";
+			}
+
+			if ($value === null) {
+				$state = "unknown";
+			}
+
+			$strength =
+				strtolower(
+					trim(
+						(string)(
+							$entry["strength"] ?? ''
+						)
+					)
+				);
+
+			if (
+				!isset(
+					self::STRENGTH_RANK[$strength]
+				)
+			) {
+				$strength =
+					$state === "verified"
+						? "external"
+						: $state;
+			}
+
+			if (
+				$strength === "manual" &&
+				!$allowManual
+			) {
+				$strength = "official";
+			}
+
+			if ($state === "unknown") {
+				$strength = "unknown";
+			}
+
+			$normalized[$field] = [
+				"field" =>
+					$field,
+
+				"value" =>
+					$value,
+
+				"state" =>
+					$state,
+
+				"strength" =>
+					$strength,
+
+				"source_indexes" =>
+					$this->normalizeSourceIndexes(
+						$entry["source_indexes"]
+							?? []
+					),
+
+				"source_urls" =>
+					$this->normalizeSourceUrls(
+						$entry["source_urls"]
+							?? []
+					)
+			];
+		}
+
+		return $normalized;
+	}
+
+
+	private function normalizeSourceIndexes(
+		mixed $indexes
+	): array {
+		if (!is_array($indexes)) {
+			return [];
+		}
+
+		$normalized = [];
+
+		foreach ($indexes as $index) {
+			if (
+				is_numeric($index) &&
+				(int)$index >= 0 &&
+				!in_array(
+					(int)$index,
+					$normalized,
+					true
+				)
+			) {
+				$normalized[] =
+					(int)$index;
+			}
+		}
+
+		return array_slice(
+			$normalized,
+			0,
+			50
+		);
+	}
+
+
+	private function normalizeSourceUrls(
+		mixed $urls
+	): array {
+		if (!is_array($urls)) {
+			return [];
+		}
+
+		$normalized = [];
+
+		foreach ($urls as $url) {
+			if (!is_string($url)) {
+				continue;
+			}
+
+			$scheme =
+				strtolower(
+					(string)parse_url(
+						trim($url),
+						PHP_URL_SCHEME
+					)
+				);
+
+			if (
+				in_array(
+					$scheme,
+					[
+						"http",
+						"https"
+					],
+					true
+				) &&
+				!in_array(
+					trim($url),
+					$normalized,
+					true
+				)
+			) {
+				$normalized[] =
+					trim($url);
+			}
+		}
+
+		return array_slice(
+			$normalized,
+			0,
+			50
+		);
+	}
+
+
+	/**
+	 * Per-field identity state already persisted for the
+	 * company: stored identity_fields where present, with
+	 * values re-anchored to the columns, otherwise derived
+	 * from the columns and identity_source (manual fields
+	 * are verified/manual, a verified identity's present
+	 * fields verified/external, anything else present is
+	 * inferred, absent is unknown).
+	 *
+	 * @return array<int, array> canonical order
+	 */
+	private function existingIdentityFields(
+		array $company
+	): array {
+		$stored =
+			$this->normalizeIdentityFieldEntries(
+				$this->storedResearchEvidence(
+					$company
+				)["identity_fields"] ?? [],
+				true
+			);
+
 		$manualFields =
 			$this->manuallyVerifiedFields(
 				$company
 			);
 
-		$existingVerifiedName =
-			$this->nullableString(
-				$company["verified_name"] ?? null
+		$identitySource =
+			strtoupper(
+				trim(
+					(string)(
+						$company["identity_source"]
+						?? ''
+					)
+				)
 			);
 
-		$incomingVerifiedName =
-			$this->nullableString(
-				$research["verified_name"] ?? null
-			);
+		$fields = [];
 
-		// An identity already backed by a verified name is
-		// stronger than external research that could not
-		// verify a name: keep the existing identity fields.
-		$preserveVerifiedIdentity =
-			$existingVerifiedName !== null &&
-			$incomingVerifiedName === null;
-
-
-		$identityFields = [
-			"verified_name",
-			"country",
-			"country_code",
-			"city",
-			"industry",
-			"business_activity",
-			"language",
-			"description"
-		];
-
-		$identity = [];
-
-		foreach ($identityFields as $field) {
-			$existing =
+		foreach (
+			array_keys(
+				self::IDENTITY_FIELDS
+			) as $field
+		) {
+			$columnValue =
 				$this->nullableString(
 					$company[$field] ?? null
 				);
 
 			if (
-				$preserveVerifiedIdentity ||
 				in_array(
 					$field,
 					$manualFields,
 					true
-				)
+				) &&
+				$columnValue !== null
 			) {
-				$identity[$field] =
-					$existing;
+				$fields[] = [
+					"field" =>
+						$field,
+
+					"value" =>
+						$columnValue,
+
+					"state" =>
+						"verified",
+
+					"strength" =>
+						"manual",
+
+					"source_indexes" =>
+						[],
+
+					"source_urls" =>
+						[]
+				];
 
 				continue;
 			}
 
-			$identity[$field] =
-				$this->nullableString(
-					$research[$field] ?? null
-				) ??
-				$existing;
+			if (isset($stored[$field])) {
+				$entry =
+					$stored[$field];
+
+				// The column is the value of record; a
+				// stored entry describing another value
+				// no longer proves this one.
+				if (
+					$entry["value"] !==
+						$columnValue
+				) {
+					$entry["value"] =
+						$columnValue;
+
+					if ($columnValue === null) {
+						$entry["state"] =
+							"unknown";
+						$entry["strength"] =
+							"unknown";
+
+					} elseif (
+						$entry["state"] ===
+							"unknown"
+					) {
+						$entry["state"] =
+							"inferred";
+						$entry["strength"] =
+							"inferred";
+					}
+				}
+
+				$fields[] = $entry;
+
+				continue;
+			}
+
+			if ($columnValue === null) {
+				$state = "unknown";
+				$strength = "unknown";
+
+			} elseif (
+				$field === "verified_name" ||
+				$identitySource === "VERIFIED"
+			) {
+				$state = "verified";
+				$strength = "external";
+
+			} else {
+				$state = "inferred";
+				$strength = "inferred";
+			}
+
+			$fields[] = [
+				"field" =>
+					$field,
+
+				"value" =>
+					$columnValue,
+
+				"state" =>
+					$state,
+
+				"strength" =>
+					$strength,
+
+				"source_indexes" =>
+					[],
+
+				"source_urls" =>
+					[]
+			];
 		}
 
+		return $fields;
+	}
 
-		$existingSource =
-			$this->nullableString(
-				$company["identity_source"] ?? null
+
+	/**
+	 * Incoming per-field identity state: the agent's
+	 * identity_fields where reported, synthesized from the
+	 * flat research fields otherwise (verified_name is
+	 * verified/external, other present fields inferred,
+	 * absent unknown). A flat value fills a reported entry
+	 * that carries none, at inferred strength at most,
+	 * except verified_name.
+	 *
+	 * @return array<int, array> canonical order
+	 */
+	private function incomingIdentityFields(
+		array $research
+	): array {
+		$reported =
+			$this->normalizeIdentityFieldEntries(
+				$research["identity_fields"] ?? [],
+				false
 			);
 
-		if ($existingSource !== null) {
-			$existingSource =
-				strtoupper(
-					$existingSource
+		$fields = [];
+
+		foreach (
+			array_keys(
+				self::IDENTITY_FIELDS
+			) as $field
+		) {
+			$flatValue =
+				$this->nullableString(
+					$research[$field] ?? null
 				);
+
+			if (isset($reported[$field])) {
+				$entry =
+					$reported[$field];
+
+				if (
+					$entry["value"] === null &&
+					$flatValue !== null
+				) {
+					$entry["value"] =
+						$flatValue;
+
+					$entry["state"] =
+						$field ===
+							"verified_name"
+							? "verified"
+							: "inferred";
+
+					$entry["strength"] =
+						$field ===
+							"verified_name"
+							? "external"
+							: "inferred";
+				}
+
+				$fields[] = $entry;
+
+				continue;
+			}
+
+			if ($flatValue === null) {
+				$state = "unknown";
+				$strength = "unknown";
+
+			} elseif ($field === "verified_name") {
+				$state = "verified";
+				$strength = "external";
+
+			} else {
+				$state = "inferred";
+				$strength = "inferred";
+			}
+
+			$fields[] = [
+				"field" =>
+					$field,
+
+				"value" =>
+					$flatValue,
+
+				"state" =>
+					$state,
+
+				"strength" =>
+					$strength,
+
+				"source_indexes" =>
+					[],
+
+				"source_urls" =>
+					[]
+			];
 		}
 
-		if (
-			$existingSource === "MANUAL" ||
-			!empty($manualFields)
-		) {
+		return $fields;
+	}
+
+
+	/** Comparable evidence rank: state first, then strength. */
+	private function identityRank(
+		array $entry
+	): int {
+		return
+			(self::STATE_RANK[$entry["state"]] ?? 0) *
+				10 +
+			(self::STRENGTH_RANK[$entry["strength"]] ?? 0);
+	}
+
+
+	/**
+	 * Resolve every identity field independently: manual
+	 * fields and stronger persisted evidence win, equal or
+	 * stronger incoming evidence updates, unknown incoming
+	 * values never erase. Returns column values plus the
+	 * resolved identity_fields and identity_source.
+	 */
+	private function resolveResearchIdentity(
+		array $company,
+		array $research
+	): array {
+		$existing =
+			$this->existingIdentityFields(
+				$company
+			);
+
+		$incoming =
+			$this->incomingIdentityFields(
+				$research
+			);
+
+		$manualFields =
+			$this->manuallyVerifiedFields(
+				$company
+			);
+
+		$identity = [];
+		$resolved = [];
+
+		foreach ($existing as $position => $existingEntry) {
+			$field =
+				$existingEntry["field"];
+
+			$incomingEntry =
+				$incoming[$position];
+
+			if (
+				in_array(
+					$field,
+					$manualFields,
+					true
+				) &&
+				$existingEntry["value"] !== null
+			) {
+				$winner = $existingEntry;
+
+			} elseif (
+				$incomingEntry["value"] === null ||
+				$incomingEntry["state"] ===
+					"unknown"
+			) {
+				$winner = $existingEntry;
+
+			} elseif (
+				$existingEntry["value"] === null ||
+				$this->identityRank(
+					$incomingEntry
+				) >=
+					$this->identityRank(
+						$existingEntry
+					)
+			) {
+				$winner = $incomingEntry;
+
+			} else {
+				$winner = $existingEntry;
+			}
+
+			$identity[$field] =
+				$winner["value"];
+
+			$resolved[] = $winner;
+		}
+
+
+		if (!empty($manualFields)) {
 			$identitySource = "MANUAL";
 
-		} elseif ($incomingVerifiedName !== null) {
+		} elseif (
+			$resolved[0]["state"] ===
+				"verified" &&
+			$resolved[0]["value"] !== null
+		) {
+			// resolved[0] is verified_name (canonical order).
 			$identitySource = "VERIFIED";
-
-		} elseif ($existingVerifiedName !== null) {
-			$identitySource =
-				$existingSource ?? "VERIFIED";
 
 		} else {
 			$identitySource = null;
 
-			foreach ($identityFields as $field) {
-				if ($identity[$field] !== null) {
-					$identitySource = "INFERRED";
+			foreach ($resolved as $entry) {
+				if ($entry["value"] !== null) {
+					$identitySource =
+						"INFERRED";
 
 					break;
 				}
 			}
+
+			$identitySource ??=
+				$this->nullableString(
+					$company["identity_source"]
+						?? null
+				);
 		}
 
 		$identity["identity_source"] =
-			$identitySource;
+			$identitySource !== null
+				? strtoupper(
+					$identitySource
+				)
+				: null;
+
+		$identity["identity_fields"] =
+			$resolved;
 
 		return $identity;
 	}
 
 
-	private function researchEvidenceJson(
+	/**
+	 * Evidence JSON for a completed research: new
+	 * claims/unknowns/evidence when the payload carries
+	 * them (legacy payloads keep the stored ones), the
+	 * resolved identity_fields, and no stale latest_attempt
+	 * — a completed research supersedes the failed attempt.
+	 */
+	private function completedEvidenceJson(
 		array $company,
-		array $research
-	): ?string {
+		array $research,
+		array $identityFields
+	): string {
+		$stored =
+			$this->storedResearchEvidence(
+				$company
+			);
+
 		$hasEvidenceData =
 			array_key_exists(
 				"claims",
@@ -688,58 +1749,61 @@ class SalesCompanyService
 				$research
 			);
 
-		if (!$hasEvidenceData) {
-			// Legacy research payloads carry no evidence;
-			// keep whatever evidence is already stored.
-			$existing =
-				$company["research_evidence"]
-				?? null;
-
-			if (is_string($existing)) {
-				return $existing;
-			}
-
-			if (is_array($existing)) {
-				return $this->encodeJson(
-					$existing,
-					"Could not encode company research evidence."
+		if ($hasEvidenceData) {
+			$claims =
+				$this->researchList(
+					$research,
+					"claims"
 				);
-			}
 
-			return null;
+			$unknowns =
+				$this->researchList(
+					$research,
+					"unknowns"
+				);
+
+			$evidence =
+				$this->researchList(
+					$research,
+					"evidence"
+				);
+
+		} else {
+			$claims =
+				is_array($stored["claims"] ?? null)
+					? array_values(
+						$stored["claims"]
+					)
+					: [];
+
+			$unknowns =
+				is_array($stored["unknowns"] ?? null)
+					? array_values(
+						$stored["unknowns"]
+					)
+					: [];
+
+			$evidence =
+				is_array($stored["evidence"] ?? null)
+					? array_values(
+						$stored["evidence"]
+					)
+					: [];
 		}
-
-		$claims =
-			$research["claims"] ?? [];
-
-		$unknowns =
-			$research["unknowns"] ?? [];
-
-		$evidence =
-			$research["evidence"] ?? [];
 
 		return $this->encodeJson(
 			[
 				"claims" =>
-					is_array($claims)
-						? array_values(
-							$claims
-						)
-						: [],
+					$claims,
 
 				"unknowns" =>
-					is_array($unknowns)
-						? array_values(
-							$unknowns
-						)
-						: [],
+					$unknowns,
 
 				"evidence" =>
-					is_array($evidence)
-						? array_values(
-							$evidence
-						)
-						: []
+					$evidence,
+
+				"identity_fields" =>
+					$identityFields
 			],
 			"Could not encode company research evidence."
 		);

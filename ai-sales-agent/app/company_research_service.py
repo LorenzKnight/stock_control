@@ -29,8 +29,11 @@ Evidence policy
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
+import time
+from typing import Callable
 from dataclasses import dataclass
 from textwrap import dedent
 from urllib.parse import urlsplit
@@ -64,12 +67,20 @@ from .schemas import (
     CompanyResearchAnalysis,
     CompanyResearchClaim,
     CompanyResearchEvidence,
+    CompanyResearchIdentityField,
     CompanyResearchRequest,
     CompanyResearchResponse,
 )
 from .search.base import SearchResult
 from .search.factory import create_company_search_provider
 
+# Time budgets, coherent with the PHP client timeout (30s): the whole
+# Python research call is bounded by 28s, the evidence phase (official
+# website retrieval and Brave search in parallel) by 12s, and the AI
+# provider gets whatever remains of the 28s.  Retries inside Brave /
+# the AI provider draw on those same deadlines, never multiply them.
+RESEARCH_TOTAL_TIMEOUT_SECONDS = 28.0
+EVIDENCE_PHASE_TIMEOUT_SECONDS = 12.0
 _MAX_EVIDENCE_TEXT_CHARS = 24000
 _OFFICIAL_PAGE_PROMPT_CHARS = 6000
 _EXTERNAL_PROMPT_CHARS = 1200
@@ -102,7 +113,10 @@ class _Evidence:
         return CompanyResearchEvidence(
             index=self.index,
             url=self.url,
+            source_url=self.url,
+            domain=self.host or None,
             source_type=self.source_type,
+            strength="official" if self.is_official else "external",
             title=self.title or None,
             page_kind=self.page_kind,
             retrieved=self.retrieved,
@@ -110,18 +124,264 @@ class _Evidence:
         )
 
 
+# ----------------------------------------------------------------------
+# Evidence contract helpers (identity states + claim-to-source mapping)
+# ----------------------------------------------------------------------
+
+_IDENTITY_FIELDS = (
+    "verified_name",
+    "verified_country",
+    "verified_country_code",
+    "verified_city",
+    "verified_activity",
+    "industry",
+    "language",
+)
+
+_MANUAL_FIELD_ALIASES = {
+    "verified_name": {"verified_name", "name", "company_name"},
+    "verified_country": {"verified_country", "country"},
+    "verified_country_code": {"verified_country_code", "country_code"},
+    "verified_city": {"verified_city", "city"},
+    "verified_activity": {"verified_activity", "business_activity", "activity"},
+    "industry": {"industry"},
+    "language": {"language"},
+}
+
+
+def _manual_identity_fields(request: CompanyResearchRequest) -> set[str]:
+    """Canonical identity fields a human already verified, per request."""
+    declared = {
+        str(field).strip().lower()
+        for field in (request.manually_verified_fields or [])
+    }
+    return {
+        canonical
+        for canonical, aliases in _MANUAL_FIELD_ALIASES.items()
+        if declared & aliases
+    }
+
+
+def _request_field_value(
+    request: CompanyResearchRequest, canonical: str
+) -> str | None:
+    return {
+        "verified_name": request.verified_name,
+        "verified_country": request.country,
+        "verified_country_code": request.country_code,
+        "verified_city": request.city,
+        "verified_activity": request.business_activity,
+        "industry": request.industry,
+        "language": request.language,
+    }.get(canonical)
+
+
+def _strength_for_indexes(
+    by_index: dict[int, _Evidence], indexes: list[int], manual: bool = False
+) -> str:
+    if manual:
+        return "manual"
+    if any(by_index[index].is_official for index in indexes if index in by_index):
+        return "official"
+    if indexes:
+        return "external"
+    return "none"
+
+
+def _make_claim(
+    field: str,
+    text: str,
+    status: str,
+    indexes: list[int],
+    by_index: dict[int, _Evidence],
+    manual: bool = False,
+) -> CompanyResearchClaim:
+    valid = sorted({index for index in indexes if index in by_index})
+    if status == "unknown":
+        valid = []
+    urls = [by_index[index].url for index in valid]
+    return CompanyResearchClaim(
+        field=field or "general",
+        text=text,
+        status=status,
+        strength=(
+            "none"
+            if status == "unknown"
+            else _strength_for_indexes(by_index, valid, manual=manual)
+        ),
+        source_indexes=valid,
+        source_urls=urls,
+        source_url=urls[0] if urls else None,
+    )
+
+
+def _normalise_claim_field(field: str | None, text: str) -> str:
+    candidate = (field or "").strip().lower().replace(" ", "_")
+    aliases = {
+        alias: canonical
+        for canonical, names in _MANUAL_FIELD_ALIASES.items()
+        for alias in names
+    }
+    if candidate in _IDENTITY_FIELDS:
+        return candidate
+    if candidate in aliases:
+        return aliases[candidate]
+    if candidate and candidate != "general":
+        cleaned = re.sub(r"[^a-z0-9_]+", "_", candidate).strip("_")
+        return cleaned[:100] or "general"
+    lowered = text.lower()
+    for canonical, keywords in (
+        ("verified_name", ("company name", "verified name")),
+        ("verified_country", ("country",)),
+        ("verified_city", ("city",)),
+        ("verified_activity", ("activity", "operations")),
+        ("industry", ("industry",)),
+        ("language", ("language",)),
+    ):
+        if any(keyword in lowered for keyword in keywords):
+            return canonical
+    return "general"
+
+
+def _identity_fields(
+    request: CompanyResearchRequest,
+    values: dict[str, tuple[str | None, list[int], bool]],
+    evidence: list[_Evidence],
+) -> list[CompanyResearchIdentityField]:
+    """Per-field verified/inferred/unknown state with strength + sources.
+
+    ``values`` maps a canonical field to (value, supporting evidence
+    indexes, derived?) where ``derived`` marks values inferred from
+    other verified data (industry from activity, detected language).
+    Human-verified fields are reported as verified/manual with the
+    human-supplied value when the request carries one, so weaker
+    external data is never presented as replacing them.
+    """
+    by_index = {item.index: item for item in evidence}
+    manual = _manual_identity_fields(request)
+    fields: list[CompanyResearchIdentityField] = []
+    for canonical in _IDENTITY_FIELDS:
+        value, indexes, derived = values.get(canonical, (None, [], False))
+        valid = sorted({index for index in indexes if index in by_index})
+        if canonical in manual and (_request_field_value(request, canonical) or value):
+            fields.append(
+                CompanyResearchIdentityField(
+                    field=canonical,
+                    value=_request_field_value(request, canonical) or value,
+                    status="verified",
+                    strength="manual",
+                    source_indexes=valid,
+                    source_urls=[by_index[index].url for index in valid],
+                )
+            )
+        elif value and valid:
+            fields.append(
+                CompanyResearchIdentityField(
+                    field=canonical,
+                    value=value,
+                    status="inferred" if derived else "verified",
+                    strength=_strength_for_indexes(by_index, valid),
+                    source_indexes=valid,
+                    source_urls=[by_index[index].url for index in valid],
+                )
+            )
+        elif value:
+            fields.append(
+                CompanyResearchIdentityField(
+                    field=canonical,
+                    value=value,
+                    status="inferred",
+                    strength="external",
+                    source_indexes=[],
+                    source_urls=[],
+                )
+            )
+        else:
+            fields.append(
+                CompanyResearchIdentityField(
+                    field=canonical,
+                    value=None,
+                    status="unknown",
+                    strength="none",
+                    source_indexes=[],
+                    source_urls=[],
+                )
+            )
+    return fields
+
+
+def _identity_source(
+    identity_fields: list[CompanyResearchIdentityField],
+) -> str | None:
+    if any(
+        field.strength == "manual" and field.value for field in identity_fields
+    ):
+        return "MANUAL"
+    if any(
+        field.field == "verified_name" and field.status == "verified"
+        for field in identity_fields
+    ):
+        return "VERIFIED"
+    if any(field.value for field in identity_fields):
+        return "INFERRED"
+    return None
+
+
 class CompanyResearchService:
-    def __init__(self, retriever=None, search_provider=None, ai_provider=None):
+    def __init__(
+        self,
+        retriever=None,
+        search_provider=None,
+        ai_provider=None,
+        clock: Callable[[], float] = time.monotonic,
+        total_timeout_seconds: float = RESEARCH_TOTAL_TIMEOUT_SECONDS,
+        evidence_timeout_seconds: float = EVIDENCE_PHASE_TIMEOUT_SECONDS,
+    ):
         # Injectable for tests; factories are used lazily otherwise so the
         # existing patch points keep working.
         self._retriever = retriever
         self._search_provider = search_provider
         self._ai_provider = ai_provider
+        self._clock = clock
+        self._total_timeout_seconds = total_timeout_seconds
+        # The evidence phase can never exceed the global budget.
+        self._evidence_timeout_seconds = min(
+            evidence_timeout_seconds, total_timeout_seconds
+        )
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def _accepts_timeout(func) -> bool:
+        """True when ``func`` declares ``timeout_seconds`` (or **kwargs).
+
+        Real providers/retriever do; older test fakes may not, and they
+        are still bounded by the caller's ``asyncio.wait_for``.
+        """
+        try:
+            parameters = inspect.signature(func).parameters
+        except (TypeError, ValueError):
+            return False
+        if "timeout_seconds" in parameters:
+            return True
+        return any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+
+    async def _call_with_budget(self, func, timeout_seconds: float, **kwargs):
+        """Await ``func`` inside one budget, passing it down when accepted."""
+        if timeout_seconds <= 0:
+            raise asyncio.TimeoutError()
+        if self._accepts_timeout(func):
+            kwargs["timeout_seconds"] = timeout_seconds
+        return await asyncio.wait_for(func(**kwargs), timeout=timeout_seconds)
+
     async def research_company(
         self, request: CompanyResearchRequest
     ) -> CompanyResearchResponse:
+        # One global deadline for evidence + AI (28s by default, inside
+        # the PHP client's 30s).  Every phase below draws on it.
+        deadline = self._clock() + self._total_timeout_seconds
         search_provider = self._search_provider or create_company_search_provider()
         ai_provider = self._ai_provider or create_ai_provider()
         retriever = self._retriever or OfficialWebsiteRetriever()
@@ -129,27 +389,53 @@ class CompanyResearchService:
         query = self._build_query(request)
         official_host = self._official_host(request)
 
+        # Evidence phase: official retrieval and Brave search run in
+        # parallel, each bounded by the evidence budget (12s) and by
+        # whatever remains of the global deadline, whichever is less.
+        # Brave retries and retrieval attempts/redirects draw on that
+        # same budget inside their implementations.
+        evidence_budget = min(
+            self._evidence_timeout_seconds, deadline - self._clock()
+        )
+
         async def run_retrieval() -> RetrievalResult:
             if official_host is None and not (request.website or request.domain):
                 return RetrievalResult(start_url=None)
-            return await retriever.retrieve(
-                website=request.website, domain=request.domain
+            return await self._call_with_budget(
+                retriever.retrieve,
+                evidence_budget,
+                website=request.website,
+                domain=request.domain,
             )
 
         async def run_search() -> list[SearchResult]:
-            return await search_provider.search_companies(query=query, limit=8)
+            return await self._call_with_budget(
+                search_provider.search_companies,
+                evidence_budget,
+                query=query,
+                limit=8,
+            )
 
         retrieval, search_results = await asyncio.gather(
             run_retrieval(), run_search(), return_exceptions=True
         )
         retrieval_failures: list[str] = []
         if isinstance(retrieval, BaseException):
-            retrieval_failures.append("official_retrieval_failed")
+            retrieval_failures.append(
+                "official_retrieval_timeout"
+                if isinstance(retrieval, (asyncio.TimeoutError, TimeoutError))
+                else "official_retrieval_failed"
+            )
             retrieval = RetrievalResult(start_url=None)
         else:
             retrieval_failures.extend(retrieval.failure_codes)
         if isinstance(search_results, BaseException):
-            retrieval_failures.append("external_search_failed")
+            retrieval_failures.append(
+                "external_search_timeout"
+                if isinstance(search_results, (asyncio.TimeoutError, TimeoutError))
+                or "timed out" in str(search_results).lower()
+                else "external_search_failed"
+            )
             search_results = []
         if not (request.website or request.domain):
             retrieval_failures.append("no_official_website")
@@ -160,6 +446,7 @@ class CompanyResearchService:
 
         if not self._has_sufficient_evidence(request, evidence):
             return self._insufficient_response(
+                request=request,
                 evidence=evidence,
                 rejected_count=rejected_count,
                 retrieval_failures=retrieval_failures,
@@ -172,13 +459,48 @@ class CompanyResearchService:
                 ],
             )
 
+        # AI phase: whatever remains of the global deadline (about 16s
+        # when the evidence phase used its full 12s).  Provider retries
+        # draw on this same remainder.
+        ai_budget = deadline - self._clock()
+        if ai_budget <= 0:
+            return self._insufficient_response(
+                request=request,
+                evidence=evidence,
+                rejected_count=rejected_count,
+                retrieval_failures=[*retrieval_failures, "research_timeout"],
+                model="",
+                unknowns=[
+                    "Research timed out before the analysis could be completed.",
+                ],
+            )
         instructions = self._instructions()
         user_input = self._user_input(request, evidence)
-        research = await ai_provider.generate_structured(
-            instructions=instructions,
-            user_input=user_input,
-            response_model=CompanyResearchAnalysis,
-        )
+        try:
+            research = await self._call_with_budget(
+                ai_provider.generate_structured,
+                ai_budget,
+                instructions=instructions,
+                user_input=user_input,
+                response_model=CompanyResearchAnalysis,
+            )
+        except (asyncio.TimeoutError, TimeoutError, RuntimeError) as error:
+            if not isinstance(
+                error, (asyncio.TimeoutError, TimeoutError)
+            ) and "timed out" not in str(error).lower():
+                raise
+            # Structured insufficient outcome with the evidence kept,
+            # rather than an exception after the PHP client gave up.
+            return self._insufficient_response(
+                request=request,
+                evidence=evidence,
+                rejected_count=rejected_count,
+                retrieval_failures=[*retrieval_failures, "research_timeout"],
+                model="",
+                unknowns=[
+                    "Research timed out before the analysis could be completed.",
+                ],
+            )
         return self._validate_analysis(
             request=request,
             analysis=research.data,
@@ -448,10 +770,13 @@ OUTPUT:
   inventory_context: 1 or 2 sentences only if inventory, warehousing,
   stock, distribution, logistics or physical goods are supported;
   otherwise null.
-- claims: list the key factual claims.  Each claim is "verified" only
-  when directly supported by cited evidence, "inferred" when it is a
-  reasonable inference from cited evidence, or "unknown" when it cannot
-  be established.  Verified/inferred claims must cite source_indexes.
+- claims: list the key factual claims.  Each claim carries "field"
+  (verified_name, verified_country, verified_country_code,
+  verified_city, verified_activity, industry, language or general).
+  Each claim is "verified" only when directly supported by cited
+  evidence, "inferred" when it is a reasonable inference from cited
+  evidence, or "unknown" when it cannot be established.
+  Verified/inferred claims must cite source_indexes.
 - unknowns: list important facts that could not be established
   (for example country or city when unsupported).
 - language: short code (es, en, pt, ...) only when clearly supported by
@@ -613,10 +938,21 @@ Research this company using only the numbered evidence above.
             unknowns.append("Verified activity could not be established from the evidence.")
 
         industry = analysis.industry
+        industry_indexes: list[int] = []
+        industry_derived = False
         if industry and overlap_ratio(industry, all_text) < 0.5:
             industry = None
+        if industry:
+            industry_indexes = supporting_indexes(
+                lambda text: overlap_ratio(industry, text) >= 0.5
+            ) or supporting_indexes(
+                lambda text: overlap_ratio(industry, text) > 0
+            )
         if not industry:
+            # Derived from the verified activity: inferred, not verified.
             industry = verified_activity
+            industry_indexes = list(activity_indexes)
+            industry_derived = bool(industry)
 
         # --- language (deterministic detection wins over the model) ---
         detected_language = detect_language(official_text or all_text)
@@ -625,6 +961,11 @@ Research this company using only the numbered evidence above.
             language = None
         if detected_language:
             language = detected_language
+        language_indexes = [
+            item.index
+            for item in evidence
+            if not official_text or item.is_official
+        ] if language else []
 
         allowed_texts = [
             value
@@ -670,8 +1011,12 @@ Research this company using only the numbered evidence above.
             )
             if claim.status == "unknown":
                 claims.append(
-                    CompanyResearchClaim(
-                        text=claim_text, status="unknown", source_indexes=[]
+                    _make_claim(
+                        _normalise_claim_field(claim.field, claim_text),
+                        claim_text,
+                        "unknown",
+                        [],
+                        by_index,
                     )
                 )
                 continue
@@ -686,10 +1031,12 @@ Research this company using only the numbered evidence above.
                 dropped_claim = True
                 continue
             claims.append(
-                CompanyResearchClaim(
-                    text=claim_text,
-                    status=claim.status,
-                    source_indexes=valid_indexes,
+                _make_claim(
+                    _normalise_claim_field(claim.field, claim_text),
+                    claim_text,
+                    claim.status,
+                    valid_indexes,
+                    by_index,
                 )
             )
         if dropped_claim:
@@ -698,24 +1045,32 @@ Research this company using only the numbered evidence above.
         # Synthesise field claims when the model omitted them, so the
         # verified fields always carry explicit claim/source provenance.
         if not any(claim.status == "verified" for claim in claims):
-            for label, value, indexes in (
-                ("Verified name", verified_name, name_indexes),
-                ("Verified activity", verified_activity, activity_indexes),
-                ("Verified country", verified_country, country_indexes),
-                ("Verified city", verified_city, city_indexes),
+            for field, label, value, indexes in (
+                ("verified_name", "Verified name", verified_name, name_indexes),
+                ("verified_activity", "Verified activity", verified_activity, activity_indexes),
+                ("verified_country", "Verified country", verified_country, country_indexes),
+                ("verified_city", "Verified city", verified_city, city_indexes),
             ):
                 if value and indexes:
                     claims.append(
-                        CompanyResearchClaim(
-                            text=f"{label}: {value}",
-                            status="verified",
-                            source_indexes=indexes,
+                        _make_claim(
+                            field,
+                            f"{label}: {value}",
+                            "verified",
+                            indexes,
+                            by_index,
                         )
                     )
         for unknown in unknowns:
             if not any(claim.text == unknown for claim in claims):
                 claims.append(
-                    CompanyResearchClaim(text=unknown, status="unknown", source_indexes=[])
+                    _make_claim(
+                        _normalise_claim_field(None, unknown),
+                        unknown,
+                        "unknown",
+                        [],
+                        by_index,
+                    )
                 )
 
         cited_indexes = {
@@ -743,6 +1098,27 @@ Research this company using only the numbered evidence above.
 
         unknowns = list(dict.fromkeys(unknowns))[:12]
         sources = [by_index[index].url for index in sorted(cited_indexes)]
+        identity_fields = _identity_fields(
+            request,
+            {
+                "verified_name": (verified_name, name_indexes, False),
+                "verified_country": (verified_country, country_indexes, False),
+                "verified_country_code": (
+                    verified_country_code,
+                    country_indexes,
+                    False,
+                ),
+                "verified_city": (verified_city, city_indexes, False),
+                "verified_activity": (
+                    verified_activity,
+                    activity_indexes,
+                    False,
+                ),
+                "industry": (industry, industry_indexes, industry_derived),
+                "language": (language, language_indexes, True),
+            },
+            evidence,
+        )
 
         if not core_supported:
             return CompanyResearchResponse(
@@ -756,6 +1132,9 @@ Research this company using only the numbered evidence above.
                 verified_country_code=verified_country_code,
                 verified_city=verified_city,
                 verified_activity=verified_activity,
+                business_activity=verified_activity,
+                identity_source=_identity_source(identity_fields),
+                identity_fields=identity_fields,
                 country=verified_country,
                 country_code=verified_country_code,
                 city=verified_city,
@@ -781,6 +1160,9 @@ Research this company using only the numbered evidence above.
             verified_country_code=verified_country_code,
             verified_city=verified_city,
             verified_activity=verified_activity,
+            business_activity=verified_activity,
+            identity_source=_identity_source(identity_fields),
+            identity_fields=identity_fields,
             country=verified_country,
             country_code=verified_country_code,
             city=verified_city,
@@ -815,7 +1197,43 @@ Research this company using only the numbered evidence above.
         retrieval_failures: list[str],
         model: str,
         unknowns: list[str],
+        request: CompanyResearchRequest | None = None,
     ) -> CompanyResearchResponse:
+        """Structured insufficient outcome: nothing fabricated, but the
+        identity-field states, unknown claims (with their field) and
+        whatever evidence was accepted are still reported.  Fields a
+        human already verified stay verified/manual; every other
+        identity field is explicitly unknown with no sources."""
+        by_index = {item.index: item for item in evidence}
+        identity_fields = (
+            _identity_fields(request, {}, evidence)
+            if request is not None
+            else _identity_fields(
+                CompanyResearchRequest(name="unknown"), {}, evidence
+            )
+        )
+        claims = [
+            _make_claim(
+                _normalise_claim_field(None, unknown),
+                unknown,
+                "unknown",
+                [],
+                by_index,
+            )
+            for unknown in unknowns
+        ]
+        for field in identity_fields:
+            if field.strength == "manual" and field.value:
+                claims.append(
+                    _make_claim(
+                        field.field,
+                        f"{field.field}: {field.value}",
+                        "verified",
+                        [],
+                        by_index,
+                        manual=True,
+                    )
+                )
         return CompanyResearchResponse(
             status="insufficient_evidence",
             outcome="INSUFFICIENT_EVIDENCE",
@@ -827,15 +1245,15 @@ Research this company using only the numbered evidence above.
             verified_country_code=None,
             verified_city=None,
             verified_activity=None,
+            business_activity=None,
+            identity_source=_identity_source(identity_fields),
+            identity_fields=identity_fields,
             country=None,
             country_code=None,
             city=None,
             industry=None,
             language=None,
-            claims=[
-                CompanyResearchClaim(text=unknown, status="unknown", source_indexes=[])
-                for unknown in unknowns
-            ],
+            claims=claims,
             unknowns=unknowns,
             evidence=[item.metadata() for item in evidence],
             sources=[],

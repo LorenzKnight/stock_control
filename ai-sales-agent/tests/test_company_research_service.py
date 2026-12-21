@@ -145,6 +145,7 @@ class CompanyResearchServiceTest(
                 "company operations services"
             ),
             limit=8,
+            timeout_seconds=12.0,
         )
 
 
