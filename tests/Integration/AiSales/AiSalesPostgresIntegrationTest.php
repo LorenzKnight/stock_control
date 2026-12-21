@@ -696,7 +696,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				file_put_contents(
 					$tree .
 					'/.conf/postgresql/migrations/' .
-					'003_runner_rollback_probe.sql',
+					'004_runner_rollback_probe.sql',
 					"CREATE TABLE runner_rollback_probe " .
 					"(id INTEGER);\nSELECT 1 / 0;\n"
 				);
@@ -788,6 +788,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				[
 					'001_ai_sales_p1.sql',
 					'002_ai_sales_discovery_jobs.sql',
+					'003_ai_sales_verified_research.sql',
 				],
 				array_column($rows, 'version')
 			);
@@ -833,7 +834,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				'SELECT count(*) FROM schema_migrations'
 			);
 			$this->assertSame(
-				'2',
+				'3',
 				pg_fetch_result($count, 0, 0)
 			);
 			[$exit, $output] = $run($runner, true);
@@ -874,7 +875,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$count = pg_query(
 				self::$connection,
 				'SELECT count(*) FROM schema_migrations ' .
-				"WHERE version LIKE '003_%'"
+				"WHERE version LIKE '004_%'"
 			);
 			$this->assertSame(
 				'0',
@@ -887,7 +888,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 					'/.conf/postgresql/migrations/' .
 						'001_ai_sales_p1.sql',
 					'/.conf/postgresql/migrations/' .
-						'003_runner_rollback_probe.sql',
+						'004_runner_rollback_probe.sql',
 				] as $file) {
 					if (file_exists($tree . $file)) {
 						unlink($tree . $file);
