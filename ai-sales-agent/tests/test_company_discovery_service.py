@@ -121,8 +121,8 @@ class CompanyDiscoveryServiceTest(
             )
 
 
-        # Primary + fallback variant per search (shortfall below limit).
-        self.assertEqual(provider.search_companies.await_count, 4)
+        # No-city search runs once; city search may use fallback variant.
+        self.assertEqual(provider.search_companies.await_count, 3)
         self.assertEqual(analyzer.analyze_results.await_count, 2)
 
 
@@ -148,7 +148,7 @@ class CompanyDiscoveryServiceTest(
 
         second_call = (
             provider.search_companies
-            .await_args_list[2]
+            .await_args_list[1]
         )
 
         self.assertEqual(
@@ -394,11 +394,11 @@ class CompanyDiscoveryServiceTest(
             )
 
 
-        # Discovery primary+fallback, then suggestion lookup.
-        self.assertEqual(provider.search_companies.await_count, 3)
+        # No-city discovery once, then suggestion lookup.
+        self.assertEqual(provider.search_companies.await_count, 2)
         first_call = provider.search_companies.await_args_list[0]
         self.assertEqual(first_call.kwargs["limit"], 20)
-        second_call = provider.search_companies.await_args_list[2]
+        second_call = provider.search_companies.await_args_list[1]
         self.assertEqual(second_call.kwargs["limit"], 5)
 
 

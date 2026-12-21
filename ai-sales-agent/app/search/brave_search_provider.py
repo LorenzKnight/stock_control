@@ -1,11 +1,10 @@
 import asyncio
 import logging
-import html
 import os
-import re
 
 import httpx
 
+from ..text_utils import clean_plain_text
 from .base import (
     CompanySearchProvider,
     SearchResult,
@@ -14,10 +13,6 @@ from .base import (
 
 logger = logging.getLogger(__name__)
 
-
-def clean_plain_text(value: str) -> str:
-    text = re.sub(r"<[^>]+>", " ", value or "")
-    return " ".join(html.unescape(text).split())
 
 
 class BraveSearchProvider(

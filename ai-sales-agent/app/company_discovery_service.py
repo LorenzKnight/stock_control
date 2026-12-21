@@ -12,6 +12,7 @@ from .search.factory import (
 from .company_analyzer_service import (
     CompanyAnalyzerService,
 )
+from .discovery_terms import ES_COUNTRY, ES_INDUSTRY
 
 
 class CompanyDiscoveryService:
@@ -23,22 +24,14 @@ class CompanyDiscoveryService:
 
 
 
-    _ES_INDUSTRY = {
-        "automotive parts wholesale and distribution": "repuestos automotrices mayorista distribución",
-        "automotive parts": "repuestos automotrices",
-        "logistics": "logística",
-        "hardware": "ferretería",
-        "construction materials": "materiales de construcción",
-    }
-    _ES_COUNTRY = {"dominican republic": "República Dominicana", "mexico": "México"}
 
     def _query(self, search, include_city=True):
         spanish = (search.language or "").lower().startswith("es")
         industry = search.industry or ""
         country = search.country or ""
         if spanish:
-            industry = self._ES_INDUSTRY.get(industry.strip().lower(), industry)
-            country = self._ES_COUNTRY.get(country.strip().lower(), country)
+            industry = ES_INDUSTRY.get(industry.strip().lower(), industry)
+            country = ES_COUNTRY.get(country.strip().lower(), country)
         parts = [industry]
         if include_city and search.city:
             parts.append(search.city)
@@ -148,7 +141,7 @@ class CompanyDiscoveryService:
             fetch_limit = min(20, max(search.limit, search.limit * 4))
             found = []
             seen_urls = set()
-            for include_city in (True, False):
+            for include_city in ((True, False) if search.city else (True,)):
                 if found and len(found) >= search.limit:
                     break
                 if time.monotonic() >= deadline:

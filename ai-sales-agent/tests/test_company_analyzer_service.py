@@ -327,13 +327,14 @@ class CompanyAnalyzerServiceTest(
     async def testDimaprGenericTitleAndRawHtmlAreNormalizedInFallback(self) -> None:
         provider=AsyncMock(); provider.generate_structured.side_effect=RuntimeError("down")
         search=CompanySearchCriteria(search_id="do",country="Dominican Republic",city="Santo Domingo",industry="Automotive Parts Wholesale and Distribution",language="es",limit=5)
-        results=[SearchResult(title="About Us",url="https://dimapr.com/aboutus.aspx",snippet="The <strong>Santo Domingo</strong> warehouse &amp; automotive parts distribution")]
+        results=[SearchResult(title="About Us",url="https://dimapr.com/aboutus.aspx",snippet="The &lt;strong&gt;Santo Domingo&lt;/strong&gt; warehouse &amp; automotive parts distribution",profile_name="DIMAPR")]
         with patch("app.company_analyzer_service.create_ai_provider",return_value=provider):
             candidates=await CompanyAnalyzerService().analyze_results(search=search,results=results)
         self.assertEqual(len(candidates),1)
         self.assertEqual(candidates[0].name,"DIMAPR")
         self.assertNotIn("<strong>",candidates[0].source_text)
         self.assertIn("Santo Domingo warehouse & automotive",candidates[0].source_text)
+        self.assertNotIn("&lt;",candidates[0].source_text)
 
     async def testAiGenericNameReplacedByProfileNameAndCapped(self) -> None:
         from app.schemas import CompanyAnalysisItem, CompanyAnalysisResponse
@@ -349,6 +350,37 @@ class CompanyAnalyzerServiceTest(
         ]
         with patch("app.company_analyzer_service.create_ai_provider",return_value=provider):
             candidates=await CompanyAnalyzerService().analyze_results(search=search,results=results)
+        self.assertEqual([c.name for c in candidates],["DIMAPR"])
+
+    async def testFallbackRejectsDomainOnlyAndArbitraryTitleIdentity(self) -> None:
+        provider=AsyncMock(); provider.generate_structured.side_effect=RuntimeError("down")
+        search=CompanySearchCriteria(search_id="do",country="Dominican Republic",city="Santo Domingo",industry="Automotive Parts",language="es",limit=5)
+        results=[
+            SearchResult(title="About Us",url="https://dimapr.com/aboutus.aspx",snippet="Automotive parts warehouse Santo Domingo Republica Dominicana"),
+            SearchResult(title="Repuestos del Caribe | Inicio",url="https://empresa123.example.do",snippet="Automotive parts warehouse Santo Domingo Republica Dominicana"),
+        ]
+        with patch("app.company_analyzer_service.create_ai_provider",return_value=provider):
+            candidates=await CompanyAnalyzerService().analyze_results(search=search,results=results)
+        self.assertEqual(candidates,[])
+
+    async def testSpanishFallbackSatisfiesEnglishCriteria(self) -> None:
+        provider=AsyncMock(); provider.generate_structured.side_effect=RuntimeError("down")
+        search=CompanySearchCriteria(search_id="do",country="Dominican Republic",city="Santo Domingo",industry="Automotive Parts Wholesale and Distribution",language="es",limit=5)
+        results=[SearchResult(title="About Us",url="https://dimapr.com/aboutus.aspx",snippet="Distribuidora mayorista de repuestos automotrices en Santo Domingo, Republica Dominicana",profile_name="DIMAPR")]
+        with patch("app.company_analyzer_service.create_ai_provider",return_value=provider):
+            candidates=await CompanyAnalyzerService().analyze_results(search=search,results=results)
+        self.assertEqual([c.name for c in candidates],["DIMAPR"])
+        self.assertEqual(candidates[0].country,"Dominican Republic")
+        self.assertEqual(candidates[0].city,"Santo Domingo")
+
+    async def testProfileNameIsSuppliedToAiAnalyzer(self) -> None:
+        provider=AsyncMock()
+        provider.generate_structured.return_value=AIStructuredResult(data=CompanyAnalysisResponse(results=[CompanyAnalysisItem(result_index=0,is_company=True,matches_search=True,company_name="DIMAPR")]),model="test")
+        search=CompanySearchCriteria(search_id="do",country="Dominican Republic",industry="Automotive Parts",limit=5)
+        results=[SearchResult(title="About Us",url="https://dimapr.com/aboutus.aspx",snippet="Automotive parts Dominican Republic",profile_name="DIMAPR")]
+        with patch("app.company_analyzer_service.create_ai_provider",return_value=provider):
+            candidates=await CompanyAnalyzerService().analyze_results(search=search,results=results)
+        self.assertIn('"profile_name": "DIMAPR"',provider.generate_structured.await_args.kwargs["user_input"])
         self.assertEqual([c.name for c in candidates],["DIMAPR"])
 
 if __name__ == "__main__":
