@@ -625,6 +625,171 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		}
 	}
 
+	public function testSecondResearchKeepsHistoricalEvidenceInPostgres(): void
+	{
+		$insert = pg_query(
+			self::$connection,
+			"INSERT INTO sales_companies (company_name) " .
+			"VALUES ('X') RETURNING sales_company_id"
+		);
+		$this->assertNotFalse($insert);
+		$companyId =
+			(int)pg_fetch_result($insert, 0, 0);
+
+		$service =
+			new \App\AiSales\SalesCompanyService(
+				new SalesCompanyRepository()
+			);
+
+		$officialUrl =
+			'https://official.example.com/about';
+
+		$service->completeResearch(
+			$companyId,
+			[
+				'company_name' => 'X',
+				'manually_verified_fields' => '[]'
+			],
+			[
+				'outcome' => 'COMPLETED',
+				'summary' => 'First summary.',
+				'verified_name' => 'X, S.R.L.',
+				'country' => 'Dominican Republic',
+				'country_code' => 'DO',
+				'city' => 'Santiago',
+				'sources' => [$officialUrl],
+				'claims' => [],
+				'unknowns' => [],
+				'evidence' => [
+					[
+						'index' => 0,
+						'url' => $officialUrl,
+						'source_url' => $officialUrl,
+						'source_type' =>
+							'official_website',
+						'strength' => 'official',
+						'title' => 'About X',
+						'page_kind' => 'about',
+						'retrieved' => true,
+						'corroborated' => true
+					]
+				],
+				'identity_fields' => [
+					[
+						'field' => 'country',
+						'value' => 'Dominican Republic',
+						'state' => 'verified',
+						'strength' => 'official',
+						'source_indexes' => [0],
+						'source_urls' => [$officialUrl]
+					]
+				]
+			]
+		);
+
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT * FROM sales_companies ' .
+			'WHERE sales_company_id = $1',
+			[$companyId]
+		));
+		$this->assertIsArray($row);
+
+		// Weaker second research reusing index 0 for a
+		// different URL must not orphan the retained
+		// official country evidence in PostgreSQL.
+		$service->completeResearch(
+			$companyId,
+			$row,
+			[
+				'outcome' => 'COMPLETED',
+				'summary' => 'Second summary.',
+				'verified_name' => 'X, S.R.L.',
+				'country' => 'Panama',
+				'country_code' => 'PA',
+				'sources' => [
+					'https://directory.example.com/x'
+				],
+				'claims' => [],
+				'unknowns' => [],
+				'evidence' => [
+					[
+						'index' => 0,
+						'url' =>
+							'https://directory.example.com/x',
+						'source_url' =>
+							'https://directory.example.com/x',
+						'source_type' =>
+							'external_search_result',
+						'strength' => 'external',
+						'title' => 'Directory X',
+						'page_kind' => 'search_result',
+						'retrieved' => false,
+						'corroborated' => false
+					]
+				],
+				'identity_fields' => [
+					[
+						'field' => 'country',
+						'value' => 'Panama',
+						'state' => 'inferred',
+						'strength' => 'inferred',
+						'source_indexes' => [0],
+						'source_urls' => [
+							'https://directory.example.com/x'
+						]
+					]
+				]
+			]
+		);
+
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT country, research_sources, ' .
+			'research_evidence::text AS evidence ' .
+			'FROM sales_companies ' .
+			'WHERE sales_company_id = $1',
+			[$companyId]
+		));
+
+		$this->assertSame(
+			'Dominican Republic',
+			$row['country']
+		);
+
+		$evidence =
+			json_decode($row['evidence'], true);
+
+		$byIndex = [];
+		foreach ($evidence['evidence'] as $entry) {
+			$byIndex[$entry['index']] = $entry;
+		}
+
+		$country = null;
+		foreach ($evidence['identity_fields'] as $entry) {
+			if ($entry['field'] === 'country') {
+				$country = $entry;
+			}
+		}
+
+		$this->assertNotNull($country);
+		$this->assertSame(
+			[$officialUrl],
+			$country['source_urls']
+		);
+		$this->assertSame(
+			$officialUrl,
+			$byIndex[$country['source_indexes'][0]]['url']
+		);
+		$this->assertSame(
+			[
+				'https://directory.example.com/x',
+				$officialUrl
+			],
+			json_decode($row['research_sources'], true)
+		);
+	}
+
 	public function testMigration001UpgradesPreP1SchemaAndIsIdempotent(): void
 	{
 		$migration = file_get_contents(

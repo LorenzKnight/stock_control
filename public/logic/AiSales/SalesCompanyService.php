@@ -494,23 +494,29 @@ class SalesCompanyService
 		}
 
 
-		$sources =
-			$this->researchList(
-				$research,
-				"sources"
-			);
-
-		$encodedSources =
-			$this->encodeJson(
-				$sources,
-				"Could not encode company research sources."
-			);
-
-
 		$identity =
 			$this->resolveResearchIdentity(
 				$company,
 				$research
+			);
+
+		// Merge retained historical evidence into the
+		// incoming collection (remapped indexes) so every
+		// preserved identity field keeps resolvable,
+		// correctly-attributed sources, and research_sources
+		// stays consistent with the merged evidence.
+		$merged =
+			$this->mergedCompletedEvidence(
+				$company,
+				$research,
+				$identity["identity_fields"],
+				$identity["retained_identity_fields"]
+			);
+
+		$encodedSources =
+			$this->encodeJson(
+				$merged["sources"],
+				"Could not encode company research sources."
 			);
 
 
@@ -562,10 +568,9 @@ class SalesCompanyService
 					$encodedSources,
 
 				"research_evidence" =>
-					$this->completedEvidenceJson(
-						$company,
-						$research,
-						$identity["identity_fields"]
+					$this->encodeJson(
+						$merged["evidence"],
+						"Could not encode company research evidence."
 					),
 
 				"research_model" =>
@@ -1627,6 +1632,7 @@ class SalesCompanyService
 
 		$identity = [];
 		$resolved = [];
+		$retained = [];
 
 		foreach ($existing as $position => $existingEntry) {
 			$field =
@@ -1669,6 +1675,10 @@ class SalesCompanyService
 
 			$identity[$field] =
 				$winner["value"];
+
+			if ($winner === $existingEntry) {
+				$retained[] = $existingEntry;
+			}
 
 			$resolved[] = $winner;
 		}
@@ -1714,22 +1724,37 @@ class SalesCompanyService
 		$identity["identity_fields"] =
 			$resolved;
 
+		$identity["retained_identity_fields"] =
+			$retained;
+
 		return $identity;
 	}
 
 
 	/**
-	 * Evidence JSON for a completed research: new
-	 * claims/unknowns/evidence when the payload carries
-	 * them (legacy payloads keep the stored ones), the
-	 * resolved identity_fields, and no stale latest_attempt
-	 * — a completed research supersedes the failed attempt.
+	 * Evidence + sources for a completed research.
+	 *
+	 * Incoming claims/unknowns/evidence replace the stored
+	 * collection (legacy payloads without evidence data keep
+	 * the stored one), EXCEPT the supporting evidence of
+	 * identity fields retained from previous research
+	 * because their historical evidence is stronger (or
+	 * manual): those entries are merged in with remapped
+	 * indexes, preserved URLs/provenance, no index
+	 * collisions and no duplicates (same URL reuses the
+	 * incoming entry). Historical claims for retained
+	 * fields are carried over remapped the same way.
+	 * research_sources is the incoming source list plus
+	 * every retained source URL not already present.
+	 *
+	 * @return array{evidence: array, sources: array}
 	 */
-	private function completedEvidenceJson(
+	private function mergedCompletedEvidence(
 		array $company,
 		array $research,
-		array $identityFields
-	): string {
+		array $identityFields,
+		array $retainedFields
+	): array {
 		$stored =
 			$this->storedResearchEvidence(
 				$company
@@ -1791,24 +1816,409 @@ class SalesCompanyService
 					: [];
 		}
 
-		return $this->encodeJson(
-			[
-				"claims" =>
-					$claims,
+		$sources =
+			$this->normalizeSourceUrls(
+				$this->researchList(
+					$research,
+					"sources"
+				)
+			);
 
-				"unknowns" =>
-					$unknowns,
+		if (!$hasEvidenceData || $retainedFields === []) {
+			return [
+				"evidence" => [
+					"claims" => $claims,
+					"unknowns" => $unknowns,
+					"evidence" => $evidence,
+					"identity_fields" => $identityFields
+				],
+				"sources" => $sources
+			];
+		}
 
-				"evidence" =>
-					$evidence,
+		$storedEvidence =
+			is_array($stored["evidence"] ?? null)
+				? array_values($stored["evidence"])
+				: [];
 
-				"identity_fields" =>
-					$identityFields
-			],
-			"Could not encode company research evidence."
+		$storedByIndex = [];
+
+		foreach ($storedEvidence as $entry) {
+			if (
+				is_array($entry) &&
+				isset($entry["index"]) &&
+				is_numeric($entry["index"])
+			) {
+				$storedByIndex[(int)$entry["index"]] =
+					$entry;
+			}
+		}
+
+		// Index the incoming collection by index and URL;
+		// drop duplicate URLs and repair index collisions
+		// so merged indexes stay unique.
+		$merged = [];
+		$indexByUrl = [];
+		$usedIndexes = [];
+		$nextIndex = 0;
+
+		foreach ($evidence as $entry) {
+			if (!is_array($entry)) {
+				continue;
+			}
+
+			$url =
+				$this->evidenceEntryUrl($entry);
+
+			if (
+				$url !== null &&
+				isset($indexByUrl[$url])
+			) {
+				continue;
+			}
+
+			$index =
+				isset($entry["index"]) &&
+				is_numeric($entry["index"]) &&
+				(int)$entry["index"] >= 0 &&
+				!isset($usedIndexes[(int)$entry["index"]])
+					? (int)$entry["index"]
+					: $nextIndex;
+
+			while (isset($usedIndexes[$index])) {
+				$index++;
+			}
+
+			$entry["index"] = $index;
+			$usedIndexes[$index] = true;
+			$nextIndex = max($nextIndex, $index + 1);
+
+			if ($url !== null) {
+				$indexByUrl[$url] = $index;
+			}
+
+			$merged[] = $entry;
+		}
+
+		// Resolve one historical reference to a merged
+		// index, appending the historical entry (provenance
+		// intact) when its URL is not already present.
+		$resolveHistorical =
+			function (
+				?array $storedEntry,
+				?string $url,
+				string $strength
+			) use (
+				&$merged,
+				&$indexByUrl,
+				&$usedIndexes,
+				&$nextIndex
+			): ?int {
+				$entryUrl =
+					$storedEntry !== null
+						? $this->evidenceEntryUrl(
+							$storedEntry
+						)
+						: null;
+
+				$url = $entryUrl ?? $url;
+
+				if ($url === null) {
+					return null;
+				}
+
+				if (isset($indexByUrl[$url])) {
+					return $indexByUrl[$url];
+				}
+
+				while (isset($usedIndexes[$nextIndex])) {
+					$nextIndex++;
+				}
+
+				$index = $nextIndex++;
+				$usedIndexes[$index] = true;
+				$indexByUrl[$url] = $index;
+
+				if ($storedEntry !== null) {
+					$entry = $storedEntry;
+					$entry["historical_index"] =
+						isset($storedEntry["index"]) &&
+						is_numeric($storedEntry["index"])
+							? (int)$storedEntry["index"]
+							: null;
+					$entry["index"] = $index;
+					$entry["url"] = $url;
+					$entry["source_url"] = $url;
+
+				} else {
+					$entry = [
+						"index" => $index,
+						"url" => $url,
+						"source_url" => $url,
+						"domain" =>
+							parse_url(
+								$url,
+								PHP_URL_HOST
+							) ?: null,
+						"source_type" =>
+							"historical_research",
+						"strength" => $strength,
+						"title" => null,
+						"page_kind" => null,
+						"retrieved" => false,
+						"corroborated" => false,
+						"historical_index" => null
+					];
+				}
+
+				$merged[] = $entry;
+
+				return $index;
+			};
+
+		// Remap retained identity fields onto merged indexes.
+		$retainedByField = [];
+
+		foreach ($retainedFields as $retained) {
+			$indexes = [];
+			$urls = [];
+
+			foreach (
+				$retained["source_indexes"] ?? []
+				as $position => $oldIndex
+			) {
+				$storedEntry =
+					$storedByIndex[(int)$oldIndex]
+						?? null;
+
+				$url =
+					$retained["source_urls"][$position]
+						?? null;
+
+				$mapped =
+					$resolveHistorical(
+						$storedEntry,
+						is_string($url) ? $url : null,
+						(string)(
+							$retained["strength"]
+								?? "external"
+						)
+					);
+
+				if ($mapped !== null) {
+					$indexes[] = $mapped;
+					$urls[] =
+						array_search(
+							$mapped,
+							$indexByUrl,
+							true
+						) ?: null;
+				}
+			}
+
+			// URLs without a stored index still prove the
+			// retained field; keep them resolvable too.
+			foreach (
+				$retained["source_urls"] ?? []
+				as $url
+			) {
+				if (
+					is_string($url) &&
+					!in_array($url, $urls, true)
+				) {
+					$mapped =
+						$resolveHistorical(
+							null,
+							$url,
+							(string)(
+								$retained["strength"]
+									?? "external"
+							)
+						);
+
+					if ($mapped !== null) {
+						$indexes[] = $mapped;
+						$urls[] = $url;
+					}
+				}
+			}
+
+			$retained["source_indexes"] =
+				array_values(array_unique($indexes));
+
+			$retained["source_urls"] =
+				array_values(
+					array_unique(
+						array_filter(
+							$urls,
+							static fn ($url): bool =>
+								is_string($url) &&
+								$url !== ''
+						)
+					)
+				);
+
+			$retainedByField[$retained["field"]] =
+				$retained;
+		}
+
+		foreach ($identityFields as $position => $entry) {
+			if (isset($retainedByField[$entry["field"]])) {
+				$identityFields[$position] =
+					$retainedByField[$entry["field"]];
+			}
+		}
+
+		// Carry historical claims for retained fields,
+		// remapped, without duplicating incoming claims.
+		$storedClaims =
+			is_array($stored["claims"] ?? null)
+				? array_values($stored["claims"])
+				: [];
+
+		$claimKeys = [];
+
+		foreach ($claims as $claim) {
+			if (is_array($claim)) {
+				$claimKeys[
+					$this->claimKey($claim)
+				] = true;
+			}
+		}
+
+		foreach ($storedClaims as $claim) {
+			if (
+				!is_array($claim) ||
+				!isset(
+					$retainedByField[
+						(string)($claim["field"] ?? '')
+					]
+				) ||
+				isset($claimKeys[$this->claimKey($claim)])
+			) {
+				continue;
+			}
+
+			$indexes = [];
+			$urls = [];
+
+			foreach (
+				$this->normalizeSourceIndexes(
+					$claim["source_indexes"] ?? []
+				) as $position => $oldIndex
+			) {
+				$claimUrls =
+					$this->normalizeSourceUrls(
+						$claim["source_urls"] ?? []
+					);
+
+				$mapped =
+					$resolveHistorical(
+						$storedByIndex[$oldIndex] ?? null,
+						$claimUrls[$position] ?? null,
+						(string)(
+							$claim["strength"]
+								?? "external"
+						)
+					);
+
+				if ($mapped !== null) {
+					$indexes[] = $mapped;
+					$urls[] = $indexByUrl === []
+						? null
+						: array_search(
+							$mapped,
+							$indexByUrl,
+							true
+						);
+				}
+			}
+
+			$claim["source_indexes"] =
+				array_values(array_unique($indexes));
+
+			$claim["source_urls"] =
+				array_values(
+					array_unique(
+						array_filter(
+							$urls,
+							static fn ($url): bool =>
+								is_string($url) &&
+								$url !== ''
+						)
+					)
+				);
+
+			$claim["source_url"] =
+				$claim["source_urls"][0] ?? null;
+
+			$claims[] = $claim;
+			$claimKeys[$this->claimKey($claim)] = true;
+		}
+
+		// research_sources: incoming plus retained URLs.
+		foreach ($retainedByField as $retained) {
+			foreach ($retained["source_urls"] as $url) {
+				if (!in_array($url, $sources, true)) {
+					$sources[] = $url;
+				}
+			}
+		}
+
+		usort(
+			$merged,
+			static fn (array $a, array $b): int =>
+				$a["index"] <=> $b["index"]
 		);
+
+		return [
+			"evidence" => [
+				"claims" => $claims,
+				"unknowns" => $unknowns,
+				"evidence" => $merged,
+				"identity_fields" => $identityFields
+			],
+			"sources" => $sources
+		];
 	}
 
+
+	private function evidenceEntryUrl(
+		array $entry
+	): ?string {
+		foreach (["url", "source_url"] as $key) {
+			$url =
+				$this->normalizeSourceUrls(
+					[$entry[$key] ?? null]
+				);
+
+			if ($url !== []) {
+				return $url[0];
+			}
+		}
+
+		return null;
+	}
+
+
+	private function claimKey(
+		array $claim
+	): string {
+		return implode(
+			"\x1f",
+			[
+				(string)($claim["field"] ?? ''),
+				(string)($claim["status"] ?? ''),
+				trim(
+					(string)(
+						$claim["text"] ??
+						$claim["value"] ??
+						''
+					)
+				)
+			]
+		);
+	}
 
 	private function encodeJson(
 		array $value,

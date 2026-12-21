@@ -278,6 +278,84 @@ vm.runInContext(
 		!completedHtml.includes('Latest research attempt')
 	);
 
+	// Merged evidence after a second research: retained
+	// historical identity source (remapped index 2) and
+	// research_sources both render their links.
+	const mergedHtml = render({
+		sales_company_id: 79,
+		company_name: 'X',
+		research_status: 'COMPLETED',
+		research_summary: 'Second summary.',
+		verified_name: 'X, S.R.L.',
+		country: 'Dominican Republic',
+		city: 'Santiago',
+		manually_verified_fields: '[]',
+		research_sources: JSON.stringify([
+			'https://directory.example.com/x',
+			'https://official.example.com/about'
+		]),
+		research_evidence: JSON.stringify({
+			claims: [
+				{
+					field: 'country',
+					text: 'Country: Dominican Republic',
+					status: 'verified',
+					source_indexes: [2],
+					source_urls: [
+						'https://official.example.com/about'
+					]
+				}
+			],
+			unknowns: [],
+			evidence: [
+				{
+					index: 0,
+					url: 'https://directory.example.com/x',
+					source_type: 'external_search_result',
+					title: 'Directory X',
+					page_kind: 'search_result',
+					retrieved: false,
+					corroborated: false
+				},
+				{
+					index: 2,
+					historical_index: 0,
+					url: 'https://official.example.com/about',
+					source_type: 'official_website',
+					title: 'About X',
+					page_kind: 'about',
+					retrieved: true,
+					corroborated: true
+				}
+			],
+			identity_fields: [
+				{
+					field: 'country',
+					value: 'Dominican Republic',
+					state: 'verified',
+					strength: 'official',
+					source_indexes: [2],
+					source_urls: [
+						'https://official.example.com/about'
+					]
+				}
+			]
+		})
+	});
+
+	assert(
+		mergedHtml.includes(
+			'href="https://official.example.com/about"'
+		)
+	);
+	assert(
+		mergedHtml.includes(
+			'href="https://directory.example.com/x"'
+		)
+	);
+	assert(mergedHtml.includes('About X'));
+	assert(mergedHtml.includes('Dominican Republic'));
+
 	console.log('AiSalesResearchIdentityTest: OK');
 })().catch(error => {
 	console.error(error);

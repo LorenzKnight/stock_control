@@ -2112,6 +2112,334 @@ final class SalesCompanyServiceTest extends TestCase
 	}
 
 
+	public function testSecondResearchPreservesStrongerHistoricalEvidenceRemapped(): void
+	{
+		$captured = [];
+
+		$repository =
+			$this->createMock(
+				SalesCompanyRepository::class
+			);
+
+		$repository
+			->expects($this->exactly(2))
+			->method('updateResearch')
+			->willReturnCallback(
+				function (
+					int $salesCompanyId,
+					array $data
+				) use (&$captured): void {
+					$captured[] = $data;
+				}
+			);
+
+		$service =
+			new SalesCompanyService(
+				$repository
+			);
+
+		$officialUrl =
+			'https://official.example.com/about';
+
+		// First successful research: official evidence
+		// (index 0) verifies country and city.
+		$service->completeResearch(
+			78,
+			[
+				'company_name' => 'X',
+				'manually_verified_fields' => '[]'
+			],
+			[
+				'outcome' => 'COMPLETED',
+				'summary' => 'First summary.',
+				'verified_name' => 'X, S.R.L.',
+				'country' => 'Dominican Republic',
+				'country_code' => 'DO',
+				'city' => 'Santiago',
+				'sources' => [$officialUrl],
+				'claims' => [
+					[
+						'field' => 'country',
+						'text' =>
+							'Country: Dominican Republic',
+						'status' => 'verified',
+						'strength' => 'official',
+						'source_indexes' => [0],
+						'source_urls' => [$officialUrl],
+						'source_url' => $officialUrl
+					]
+				],
+				'unknowns' => [],
+				'evidence' => [
+					[
+						'index' => 0,
+						'url' => $officialUrl,
+						'source_url' => $officialUrl,
+						'domain' => 'official.example.com',
+						'source_type' =>
+							'official_website',
+						'strength' => 'official',
+						'title' => 'About X',
+						'page_kind' => 'about',
+						'retrieved' => true,
+						'corroborated' => true
+					]
+				],
+				'model' => 'first-model',
+				'identity_fields' => [
+					[
+						'field' => 'country',
+						'value' => 'Dominican Republic',
+						'state' => 'verified',
+						'strength' => 'official',
+						'source_indexes' => [0],
+						'source_urls' => [$officialUrl]
+					],
+					[
+						'field' => 'city',
+						'value' => 'Santiago',
+						'state' => 'verified',
+						'strength' => 'official',
+						'source_indexes' => [0],
+						'source_urls' => [$officialUrl]
+					]
+				]
+			]
+		);
+
+		$first = $captured[0];
+
+		// Second successful research: weaker inferred
+		// country/city, and its own evidence reuses
+		// indexes 0 and 1 for different URLs (collision
+		// with the historical index 0).
+		$service->completeResearch(
+			78,
+			array_merge(
+				$first,
+				[
+					'company_name' => 'X',
+					'manually_verified_fields' => '[]'
+				]
+			),
+			[
+				'outcome' => 'COMPLETED',
+				'summary' => 'Second summary.',
+				'verified_name' => 'X, S.R.L.',
+				'country' => 'Panama',
+				'country_code' => 'PA',
+				'city' => 'Panama City',
+				'sources' => [
+					'https://directory.example.com/x',
+					'https://registry.example.com/x'
+				],
+				'claims' => [
+					[
+						'field' => 'verified_name',
+						'text' => 'X, S.R.L.',
+						'status' => 'verified',
+						'strength' => 'external',
+						'source_indexes' => [1],
+						'source_urls' => [
+							'https://registry.example.com/x'
+						],
+						'source_url' =>
+							'https://registry.example.com/x'
+					]
+				],
+				'unknowns' => [],
+				'evidence' => [
+					[
+						'index' => 0,
+						'url' =>
+							'https://directory.example.com/x',
+						'source_url' =>
+							'https://directory.example.com/x',
+						'source_type' =>
+							'external_search_result',
+						'strength' => 'external',
+						'title' => 'Directory X',
+						'page_kind' => 'search_result',
+						'retrieved' => false,
+						'corroborated' => false
+					],
+					[
+						'index' => 1,
+						'url' =>
+							'https://registry.example.com/x',
+						'source_url' =>
+							'https://registry.example.com/x',
+						'source_type' =>
+							'external_search_result',
+						'strength' => 'external',
+						'title' => 'Registry X',
+						'page_kind' => 'search_result',
+						'retrieved' => false,
+						'corroborated' => true
+					]
+				],
+				'model' => 'second-model',
+				'identity_fields' => [
+					[
+						'field' => 'country',
+						'value' => 'Panama',
+						'state' => 'inferred',
+						'strength' => 'inferred',
+						'source_indexes' => [0],
+						'source_urls' => [
+							'https://directory.example.com/x'
+						]
+					],
+					[
+						'field' => 'city',
+						'value' => 'Panama City',
+						'state' => 'inferred',
+						'strength' => 'inferred',
+						'source_indexes' => [0],
+						'source_urls' => [
+							'https://directory.example.com/x'
+						]
+					]
+				]
+			]
+		);
+
+		$second = $captured[1];
+
+		$this->assertSame(
+			'Dominican Republic',
+			$second['country']
+		);
+
+		$this->assertSame(
+			'Santiago',
+			$second['city']
+		);
+
+		$evidence =
+			json_decode(
+				$second['research_evidence'],
+				true
+			);
+
+		$byIndex = [];
+		$urls = [];
+
+		foreach ($evidence['evidence'] as $entry) {
+			$this->assertArrayNotHasKey(
+				$entry['index'],
+				$byIndex,
+				'duplicate evidence index'
+			);
+
+			$byIndex[$entry['index']] = $entry;
+			$urls[] = $entry['url'];
+		}
+
+		$this->assertSame(
+			$urls,
+			array_values(array_unique($urls)),
+			'duplicate evidence URL'
+		);
+
+		// Historical official entry merged at a fresh
+		// index with provenance intact.
+		$this->assertArrayHasKey(2, $byIndex);
+		$this->assertSame(
+			$officialUrl,
+			$byIndex[2]['url']
+		);
+		$this->assertSame(
+			0,
+			$byIndex[2]['historical_index']
+		);
+		$this->assertSame(
+			'official_website',
+			$byIndex[2]['source_type']
+		);
+		$this->assertSame(
+			'About X',
+			$byIndex[2]['title']
+		);
+		$this->assertTrue(
+			$byIndex[2]['retrieved']
+		);
+
+		$byField = [];
+
+		foreach ($evidence['identity_fields'] as $entry) {
+			$byField[$entry['field']] = $entry;
+		}
+
+		foreach (['country', 'city'] as $field) {
+			$this->assertSame(
+				[2],
+				$byField[$field]['source_indexes']
+			);
+
+			$this->assertSame(
+				[$officialUrl],
+				$byField[$field]['source_urls']
+			);
+
+			// The remapped index resolves to the
+			// official URL, not the incoming index 0.
+			$this->assertSame(
+				$byField[$field]['source_urls'][0],
+				$byIndex[
+					$byField[$field]['source_indexes'][0]
+				]['url']
+			);
+		}
+
+		// Historical claim carried over remapped;
+		// incoming claim untouched.
+		$claimFields =
+			array_column(
+				$evidence['claims'],
+				'field'
+			);
+
+		$this->assertContains(
+			'verified_name',
+			$claimFields
+		);
+
+		$this->assertContains(
+			'country',
+			$claimFields
+		);
+
+		foreach ($evidence['claims'] as $claim) {
+			foreach (
+				$claim['source_indexes']
+				as $position => $index
+			) {
+				$this->assertSame(
+					$claim['source_urls'][$position],
+					$byIndex[$index]['url']
+				);
+			}
+		}
+
+		// research_sources consistent with merged
+		// evidence: incoming plus retained official URL.
+		$sources =
+			json_decode(
+				$second['research_sources'],
+				true
+			);
+
+		$this->assertSame(
+			[
+				'https://directory.example.com/x',
+				'https://registry.example.com/x',
+				$officialUrl
+			],
+			$sources
+		);
+	}
+
 	public function testCompleteResearchManualFieldBeatsOfficial(): void
 	{
 		$captured = null;
