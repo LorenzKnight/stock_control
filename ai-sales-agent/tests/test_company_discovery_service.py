@@ -121,15 +121,9 @@ class CompanyDiscoveryServiceTest(
             )
 
 
-        self.assertEqual(
-            provider.search_companies.await_count,
-            2
-        )
-
-        self.assertEqual(
-            analyzer.analyze_results.await_count,
-            2
-        )
+        # No-city search runs once; city search may use fallback variant.
+        self.assertEqual(provider.search_companies.await_count, 3)
+        self.assertEqual(analyzer.analyze_results.await_count, 2)
 
 
         first_call = (
@@ -148,7 +142,7 @@ class CompanyDiscoveryServiceTest(
 
         self.assertEqual(
             first_call.kwargs["limit"],
-            10
+            20
         )
 
 
@@ -167,7 +161,7 @@ class CompanyDiscoveryServiceTest(
 
         self.assertEqual(
             second_call.kwargs["limit"],
-            5
+            20
         )
 
 
@@ -400,32 +394,12 @@ class CompanyDiscoveryServiceTest(
             )
 
 
-        self.assertEqual(
-            provider.search_companies.await_count,
-            2
-        )
-
-
-        first_call = (
-            provider.search_companies
-            .await_args_list[0]
-        )
-
-        self.assertEqual(
-            first_call.kwargs["limit"],
-            10
-        )
-
-
-        second_call = (
-            provider.search_companies
-            .await_args_list[1]
-        )
-
-        self.assertEqual(
-            second_call.kwargs["limit"],
-            5
-        )
+        # No-city discovery once, then suggestion lookup.
+        self.assertEqual(provider.search_companies.await_count, 2)
+        first_call = provider.search_companies.await_args_list[0]
+        self.assertEqual(first_call.kwargs["limit"], 20)
+        second_call = provider.search_companies.await_args_list[1]
+        self.assertEqual(second_call.kwargs["limit"], 5)
 
 
         self.assertEqual(
@@ -579,6 +553,26 @@ class CompanyDiscoveryServiceTest(
         self.assertLess(elapsed,0.15)
         self.assertEqual([c.domain for c in response.companies],["uno.mx"])
         analyzer.fallback_candidates.assert_called_once()
+
+    async def testOversamplesAndUsesSpanishQueryWithFallbackSearch(self) -> None:
+        provider = AsyncMock()
+        provider.search_companies.side_effect = [
+            [SearchResult(title="About Us", url="https://dimapr.com/aboutus.aspx", snippet="Repuestos en <strong>Santo Domingo</strong>")],
+            [SearchResult(title="Otra Repuestos", url="https://otra.example.do", snippet="Repuestos Santo Domingo")],
+        ]
+        analyzer = AsyncMock()
+        analyzer.analyze_results.side_effect = [
+            [CompanyCandidate(name="DIMAPR", website="https://dimapr.com", domain="dimapr.com", source_url="https://dimapr.com/aboutus.aspx", source_type="DISCOVERY", search_id="do")],
+            [CompanyCandidate(name="Otra", website="https://otra.example.do", domain="otra.example.do", source_url="https://otra.example.do", source_type="DISCOVERY", search_id="do")],
+        ]
+        request = CompanyDiscoveryRequest(searches=[CompanySearchCriteria(search_id="do", country="Dominican Republic", city="Santo Domingo", industry="Automotive Parts Wholesale and Distribution", language="es", limit=5)])
+        with patch("app.company_discovery_service.create_company_search_provider", return_value=provider), patch("app.company_discovery_service.CompanyAnalyzerService", return_value=analyzer):
+            response = await CompanyDiscoveryService().find_companies(request)
+        self.assertEqual(provider.search_companies.await_count, 2)
+        self.assertEqual(provider.search_companies.await_args_list[0].kwargs["limit"], 20)
+        self.assertIn("repuestos automotrices", provider.search_companies.await_args_list[0].kwargs["query"])
+        self.assertIn("República Dominicana empresa", provider.search_companies.await_args_list[0].kwargs["query"])
+        self.assertEqual(len(response.companies), 2)
 
 if __name__ == "__main__":
     unittest.main()

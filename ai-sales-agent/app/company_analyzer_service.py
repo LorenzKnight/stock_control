@@ -15,10 +15,94 @@ from .schemas import (
     CompanySearchCriteria,
     CompanySuggestion,
 )
+from .discovery_terms import COUNTRY_ALIASES, INDUSTRY_ALIASES
 from .search.base import SearchResult
+from .text_utils import clean_plain_text
 
 
 logger = logging.getLogger(__name__)
+
+GENERIC_PAGE_NAMES = {
+    "about", "about us", "acerca de", "acerca de nosotros", "bienvenido",
+    "bienvenidos", "company", "contact", "contact us", "contacto",
+    "empresa", "home", "inicio", "nosotros", "nuestra empresa",
+    "quienes somos", "servicios", "services", "welcome",
+}
+
+
+def _norm_text(value):
+    return "".join(
+        c for c in unicodedata.normalize("NFKD", (value or "").lower())
+        if not unicodedata.combining(c)
+    )
+
+
+def is_generic_page_name(value):
+    return _norm_text(clean_plain_text(value)).strip(" .!") in GENERIC_PAGE_NAMES
+
+
+def _identity_tokens(value):
+    stop = {
+        "company", "companies", "empresa", "empresas", "the", "and", "de",
+        "la", "el", "en", "y", "los", "las", "del", "srl", "sa", "inc",
+        "llc", "ltd", "corp", "group", "grupo",
+    }
+    return [
+        token
+        for token in re.findall(r"[a-z0-9]+", _norm_text(value))
+        if len(token) > 1 and token not in stop
+    ]
+
+
+def _compact(value):
+    return re.sub(r"[^a-z0-9]", "", _norm_text(value))
+
+
+def _name_is_supported(name, result, domain, include_title=True, include_profile=True):
+    """A name is verified only if its distinctive tokens are corroborated
+    by title/snippet/profile evidence or by the domain itself. A bare
+    domain label or an arbitrary page-title segment is not evidence."""
+    if not name or len(name) > 120 or is_generic_page_name(name):
+        return False
+    tokens = _identity_tokens(name)
+    if not tokens:
+        return False
+    evidence_parts = [result.snippet or ""]
+    if include_title:
+        evidence_parts.append(result.title)
+    if include_profile:
+        evidence_parts.append(getattr(result, "profile_name", None) or "")
+    evidence_text = _norm_text(" ".join(evidence_parts))
+    evidence_tokens = set(re.findall(r"[a-z0-9]+", evidence_text))
+    domain_compact = _compact(domain)
+    name_compact = _compact(name)
+    if name_compact and name_compact in domain_compact:
+        return True
+    return all(
+        token in evidence_tokens or token in domain_compact
+        for token in tokens
+    )
+
+
+def derive_company_name(result, domain):
+    profile = clean_plain_text(getattr(result, "profile_name", None) or "")
+    if profile and _name_is_supported(profile, result, domain, include_profile=False):
+        return profile
+    geography = {
+        "dominican republic", "republica dominicana", "mexico",
+        "santo domingo", "guadalajara",
+    }
+    for segment in re.split(r"\s+[|\-–—:]\s+", clean_plain_text(result.title)):
+        segment = segment.strip()
+        if _norm_text(segment) in geography:
+            continue
+        if _name_is_supported(segment, result, domain, include_title=False):
+            return segment
+    # Never invent a name from an arbitrary domain label. It is usable only
+    # when the same identity appears in the supplied evidence (e.g. a
+    # verified profile_name, handled above).
+    return None
+
 
 
 class CompanyAnalyzerService:
@@ -49,12 +133,17 @@ class CompanyAnalyzerService:
                 continue
             if any(domain == b or domain.endswith("." + b) for b in blocked_domains):
                 continue
-            text = norm(f"{result.title} {result.snippet or ''}")
-            evidence = norm(f"{result.title} {result.snippet or ''} {domain}")
+            text = norm(clean_plain_text(f"{result.title} {result.snippet or ''}"))
+            evidence = norm(f"{text} {domain}")
             if any(marker in text for marker in non_company):
                 continue
             city_ok = supported(search.city, text) if search.city else False
             country_ok = supported(search.country, text) if search.country else False
+            if search.country and not country_ok:
+                for alias in COUNTRY_ALIASES.get(norm(search.country).strip(), ()):
+                    if supported(alias, text):
+                        country_ok = True
+                        break
             if suggestion is not None:
                 # Suggestion fallback: identity + domain + available geography.
                 identity_terms = terms(suggestion.name)
@@ -75,12 +164,15 @@ class CompanyAnalyzerService:
             else:
                 # Sector: at least one distinctive industry term; geography:
                 # explicit city or country. Geo-only/sector-only rejected.
-                if not industry_terms or not any(t.rstrip("s") in evidence or t in evidence for t in industry_terms):
+                evidence_terms = list(industry_terms)
+                for term in industry_terms:
+                    evidence_terms.extend(INDUSTRY_ALIASES.get(term, ()))
+                if not industry_terms or not any(t.rstrip("s") in evidence or t in evidence for t in evidence_terms):
                     continue
                 if not city_ok and not country_ok:
                     continue
-            name = suggestion.name.strip() if suggestion is not None else re.split(r"\s+[|\-–—:]\s+", result.title.strip())[0].strip()
-            if not name or len(name) > 120 or norm(name) in ("inicio","home","contacto","nosotros"):
+            name = suggestion.name.strip() if suggestion is not None else derive_company_name(result, domain)
+            if not name or len(name) > 120 or is_generic_page_name(name):
                 continue
             seen_domains.add(domain)
             candidates.append(CompanyCandidate(
@@ -91,7 +183,7 @@ class CompanyAnalyzerService:
                 city=search.city if city_ok else None,
                 industry=None if suggestion is not None else search.industry,
                 source_url=result.url,
-                source_text=result.snippet,
+                source_text=clean_plain_text(result.snippet) or None,
                 source_type="DISCOVERY",
                 search_id=search.search_id,
                 suggested_by_user=False,
@@ -133,6 +225,9 @@ class CompanyAnalyzerService:
 
                     "snippet":
                         result.snippet,
+
+                    "profile_name":
+                        getattr(result, "profile_name", None),
                 }
             )
 
@@ -201,6 +296,7 @@ COMPANY NAME RULES:
   company_name should contain the identifiable website,
   organization, or brand name supported by the result.
 - Never invent a company_name.
+- Never use generic page titles such as About Us, Home, Contact Us or Welcome as company_name; use profile_name when supplied; if identity evidence is insufficient, reject the result instead of guessing from the domain or page title.
 - Examples:
   "Dominican Republic | DSV" -> "DSV"
   "Logistics Services In The Dominican Republic | DP World"
@@ -268,6 +364,7 @@ Classify every supplied result.
 
 
         candidates = []
+        seen_domains = set()
 
 
         result_map = {
@@ -318,13 +415,16 @@ Classify every supplied result.
                 domain = domain[4:]
 
 
-            company_name = (
-                analyzed.company_name
-                or ""
-            ).strip()
-
-            if company_name == "":
+            if domain in seen_domains:
                 continue
+            if len(candidates) >= max(0, search.limit):
+                break
+            company_name = clean_plain_text(analyzed.company_name or "")
+            if not _name_is_supported(company_name, source, domain, include_title=False):
+                company_name = derive_company_name(source, domain) or ""
+            if not _name_is_supported(company_name, source, domain, include_title=False):
+                continue
+            seen_domains.add(domain)
 
 
             candidates.append(
@@ -339,7 +439,7 @@ Classify every supplied result.
                         or search.industry
                     ),
                     source_url=source.url,
-                    source_text=source.snippet,
+                    source_text=clean_plain_text(source.snippet) or None,
                     source_type="DISCOVERY",
                     search_id=search.search_id,
                     suggested_by_user=False,

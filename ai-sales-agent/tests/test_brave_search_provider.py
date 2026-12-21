@@ -53,7 +53,8 @@ class BraveSearchProviderTest(
                             "https://example.com",
 
                         "description":
-                            "Logistics company.",
+                            "Logistics <strong>company</strong> &amp; services.",
+                        "profile": {"name": "Example Logistics"},
                     }
                 ]
             }
@@ -125,8 +126,9 @@ class BraveSearchProviderTest(
 
         self.assertEqual(
             results[0].snippet,
-            "Logistics company."
+            "Logistics company & services."
         )
+        self.assertEqual(results[0].profile_name, "Example Logistics")
     async def testRetriesTransientHttpFailure(self) -> None:
         failed=MagicMock(status_code=503); ok=MagicMock(status_code=200)
         ok.json.return_value={"web":{"results":[{"title":"Ferreteria Guadalajara","url":"https://example.mx","description":"Materiales"}]}}

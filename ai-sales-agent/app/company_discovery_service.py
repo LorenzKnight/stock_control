@@ -12,6 +12,7 @@ from .search.factory import (
 from .company_analyzer_service import (
     CompanyAnalyzerService,
 )
+from .discovery_terms import ES_COUNTRY, ES_INDUSTRY
 
 
 class CompanyDiscoveryService:
@@ -21,6 +22,22 @@ class CompanyDiscoveryService:
     def __init__(self, budget_seconds=None):
         self.budget_seconds = self.GLOBAL_BUDGET_SECONDS if budget_seconds is None else budget_seconds
 
+
+
+
+    def _query(self, search, include_city=True):
+        spanish = (search.language or "").lower().startswith("es")
+        industry = search.industry or ""
+        country = search.country or ""
+        if spanish:
+            industry = ES_INDUSTRY.get(industry.strip().lower(), industry)
+            country = ES_COUNTRY.get(country.strip().lower(), country)
+        parts = [industry]
+        if include_city and search.city:
+            parts.append(search.city)
+        parts.append(country)
+        parts.append("empresa" if spanish else "company")
+        return " ".join(part for part in parts if part)
 
     def deduplicate_companies(
         self,
@@ -119,48 +136,35 @@ class CompanyDiscoveryService:
         for search in request.searches:
             if time.monotonic() >= deadline:
                 break
-            query_parts = []
-
-
-            if search.industry:
-                query_parts.append(
-                    search.industry
-                )
-
-            if search.city:
-                query_parts.append(
-                    search.city
-                )
-
-            if search.country:
-                query_parts.append(
-                    search.country
-                )
-
-
-            query_parts.append(
-                "company"
-            )
-
-
-            query = " ".join(
-                query_parts
-            )
-
-
-            try:
-                results = await within_budget(search_provider.search_companies(query=query, limit=search.limit))
-            except asyncio.TimeoutError:
-                break
-            try:
-                candidates = await within_budget(analyzer.analyze_results(search=search, results=results))
-            except asyncio.TimeoutError:
-                candidates = analyzer.fallback_candidates(search, results)
-
-
-            companies.extend(
-                candidates
-            )
+            # Oversample: filtering/dedup discard many results, so request
+            # more than the display limit (provider caps at 20).
+            fetch_limit = min(20, max(search.limit, search.limit * 4))
+            found = []
+            seen_urls = set()
+            for include_city in ((True, False) if search.city else (True,)):
+                if found and len(found) >= search.limit:
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                query = self._query(search, include_city=include_city)
+                try:
+                    results = await within_budget(search_provider.search_companies(query=query, limit=fetch_limit))
+                except asyncio.TimeoutError:
+                    break
+                results = [r for r in results if r.url not in seen_urls]
+                seen_urls.update(r.url for r in results)
+                if not results:
+                    continue
+                try:
+                    candidates = await within_budget(analyzer.analyze_results(search=search, results=results))
+                except asyncio.TimeoutError:
+                    candidates = analyzer.fallback_candidates(search, results)
+                known = {(c.domain or "").lower() for c in found}
+                for candidate in candidates:
+                    if (candidate.domain or "").lower() not in known:
+                        found.append(candidate)
+                        known.add((candidate.domain or "").lower())
+            companies.extend(found[:search.limit])
 
 
         for index, suggestion in enumerate(
