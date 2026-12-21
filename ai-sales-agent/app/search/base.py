@@ -10,6 +10,7 @@ class SearchResult:
     title: str
     url: str
     snippet: str | None = None
+    profile_name: str | None = None
 
 
 class CompanySearchProvider(ABC):

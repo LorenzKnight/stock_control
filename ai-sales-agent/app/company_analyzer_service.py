@@ -1,3 +1,4 @@
+import html
 import json
 import logging
 import re
@@ -19,6 +20,47 @@ from .search.base import SearchResult
 
 
 logger = logging.getLogger(__name__)
+
+GENERIC_PAGE_NAMES = {
+    "about", "about us", "acerca de", "acerca de nosotros", "bienvenido",
+    "bienvenidos", "company", "contact", "contact us", "contacto",
+    "empresa", "home", "inicio", "nosotros", "nuestra empresa",
+    "quienes somos", "servicios", "services", "welcome",
+}
+
+
+def _norm_text(value):
+    return "".join(
+        c for c in unicodedata.normalize("NFKD", (value or "").lower())
+        if not unicodedata.combining(c)
+    )
+
+
+def clean_plain_text(value):
+    text = re.sub(r"<[^>]+>", " ", value or "")
+    return " ".join(html.unescape(text).split())
+
+
+def is_generic_page_name(value):
+    return _norm_text(clean_plain_text(value)).strip(" .!") in GENERIC_PAGE_NAMES
+
+
+def derive_company_name(result, domain):
+    profile = clean_plain_text(getattr(result, "profile_name", None) or "")
+    if profile and not is_generic_page_name(profile):
+        return profile
+    for segment in re.split(r"\s+[|\-–—:]\s+", clean_plain_text(result.title)):
+        segment = segment.strip()
+        if segment and not is_generic_page_name(segment) and len(segment) <= 120:
+            # Skip pure geography segments.
+            if _norm_text(segment) in {"dominican republic", "republica dominicana", "mexico", "santo domingo", "guadalajara"}:
+                continue
+            return segment
+    label = (domain or "").split(".")[0]
+    if label and label not in {"www", "example"}:
+        return label.upper() if len(label) <= 8 else label.capitalize()
+    return None
+
 
 
 class CompanyAnalyzerService:
@@ -79,8 +121,8 @@ class CompanyAnalyzerService:
                     continue
                 if not city_ok and not country_ok:
                     continue
-            name = suggestion.name.strip() if suggestion is not None else re.split(r"\s+[|\-–—:]\s+", result.title.strip())[0].strip()
-            if not name or len(name) > 120 or norm(name) in ("inicio","home","contacto","nosotros"):
+            name = suggestion.name.strip() if suggestion is not None else derive_company_name(result, domain)
+            if not name or len(name) > 120 or is_generic_page_name(name):
                 continue
             seen_domains.add(domain)
             candidates.append(CompanyCandidate(
@@ -91,7 +133,7 @@ class CompanyAnalyzerService:
                 city=search.city if city_ok else None,
                 industry=None if suggestion is not None else search.industry,
                 source_url=result.url,
-                source_text=result.snippet,
+                source_text=clean_plain_text(result.snippet) or None,
                 source_type="DISCOVERY",
                 search_id=search.search_id,
                 suggested_by_user=False,
@@ -201,6 +243,7 @@ COMPANY NAME RULES:
   company_name should contain the identifiable website,
   organization, or brand name supported by the result.
 - Never invent a company_name.
+- Never use generic page titles such as About Us, Home, Contact Us or Welcome as company_name; use the verified brand/profile/domain identity instead.
 - Examples:
   "Dominican Republic | DSV" -> "DSV"
   "Logistics Services In The Dominican Republic | DP World"
@@ -268,6 +311,7 @@ Classify every supplied result.
 
 
         candidates = []
+        seen_domains = set()
 
 
         result_map = {
@@ -318,13 +362,16 @@ Classify every supplied result.
                 domain = domain[4:]
 
 
-            company_name = (
-                analyzed.company_name
-                or ""
-            ).strip()
-
-            if company_name == "":
+            if domain in seen_domains:
                 continue
+            if len(candidates) >= max(0, search.limit):
+                break
+            company_name = clean_plain_text(analyzed.company_name or "")
+            if not company_name or is_generic_page_name(company_name):
+                company_name = derive_company_name(source, domain) or ""
+            if not company_name or is_generic_page_name(company_name):
+                continue
+            seen_domains.add(domain)
 
 
             candidates.append(
@@ -339,7 +386,7 @@ Classify every supplied result.
                         or search.industry
                     ),
                     source_url=source.url,
-                    source_text=source.snippet,
+                    source_text=clean_plain_text(source.snippet) or None,
                     source_type="DISCOVERY",
                     search_id=search.search_id,
                     suggested_by_user=False,

@@ -1,6 +1,8 @@
 import asyncio
 import logging
+import html
 import os
+import re
 
 import httpx
 
@@ -11,6 +13,11 @@ from .base import (
 
 
 logger = logging.getLogger(__name__)
+
+
+def clean_plain_text(value: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", value or "")
+    return " ".join(html.unescape(text).split())
 
 
 class BraveSearchProvider(
@@ -140,12 +147,7 @@ class BraveSearchProvider(
 
         for result in results:
 
-            title = str(
-                result.get(
-                    "title",
-                    ""
-                )
-            ).strip()
+            title = clean_plain_text(str(result.get("title", "")))
 
             url = str(
                 result.get(
@@ -154,12 +156,9 @@ class BraveSearchProvider(
                 )
             ).strip()
 
-            description = str(
-                result.get(
-                    "description",
-                    ""
-                )
-            ).strip()
+            description = clean_plain_text(str(result.get("description", "")))
+            profile = result.get("profile") or {}
+            profile_name = clean_plain_text(str(profile.get("name", ""))) if isinstance(profile, dict) else ""
 
 
             if title == "" or url == "":
@@ -170,10 +169,8 @@ class BraveSearchProvider(
                 SearchResult(
                     title=title,
                     url=url,
-                    snippet=(
-                        description
-                        or None
-                    ),
+                    snippet=description or None,
+                    profile_name=profile_name or None,
                 )
             )
 
