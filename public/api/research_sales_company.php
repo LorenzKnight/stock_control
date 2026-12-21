@@ -134,7 +134,24 @@ try {
 
 		$outreach = null;
 
+		$researchOutcome = strtoupper(
+			trim(
+				(string)(
+					$research["outcome"]
+					?? $research["status"]
+					?? "COMPLETED"
+				)
+			)
+		);
 
+
+		// Insufficient evidence never starts the
+		// qualification, contact, lead or outreach chain;
+		// prior scores and contacts stay untouched.
+		if (
+			$researchOutcome !==
+				"INSUFFICIENT_EVIDENCE"
+		) {
         try {
             $researchedCompany = $repository->findById(
 				$salesCompanyId
@@ -367,6 +384,7 @@ try {
                 );
             }
         }
+		}
 
 	} catch (Throwable $e) {
         error_log(
@@ -410,10 +428,15 @@ try {
 
 	$response = [
 		"success" => true,
-		"message" => "Company researched successfully.",
+		"message" =>
+			$researchOutcome ===
+				"INSUFFICIENT_EVIDENCE"
+				? "Company research finished with insufficient evidence."
+				: "Company researched successfully.",
 		"data" =>
 			[
 				"sales_company_id" => $salesCompanyId,
+				"research_outcome" => $researchOutcome,
 				"research" => $research,
                 "qualification" => $qualification,
 				"contact_search" => $contactSearch,

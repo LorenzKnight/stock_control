@@ -1648,6 +1648,9 @@ window.loadAiSales = async function () {
 			case 'FAILED':
 				return 'bubble bubble-danger';
 
+			case 'INSUFFICIENT_EVIDENCE':
+				return 'bubble bubble-warning';
+
 			case 'PENDING':
 			default:
 				return 'bubble bubble-warning';
@@ -1689,6 +1692,316 @@ window.loadAiSales = async function () {
 
 			return [];
 		}
+	}
+
+
+	function parseResearchEvidence(
+		company
+	) {
+		const empty = {
+			claims: [],
+			unknowns: [],
+			evidence: []
+		};
+
+		let value =
+			company.research_evidence;
+
+		if (
+			typeof value === 'string' &&
+			value.trim() !== ''
+		) {
+			try {
+				value =
+					JSON.parse(
+						value
+					);
+
+			} catch (error) {
+				console.error(
+					'Could not parse research evidence:',
+					error
+				);
+
+				return empty;
+			}
+		}
+
+		if (
+			!value ||
+			typeof value !== 'object' ||
+			Array.isArray(value)
+		) {
+			return empty;
+		}
+
+		return {
+			claims:
+				Array.isArray(value.claims)
+					? value.claims
+					: [],
+
+			unknowns:
+				Array.isArray(value.unknowns)
+					? value.unknowns
+					: [],
+
+			evidence:
+				Array.isArray(value.evidence)
+					? value.evidence
+					: []
+		};
+	}
+
+
+	function safeResearchSourceUrl(
+		value
+	) {
+		if (typeof value !== 'string') {
+			return null;
+		}
+
+		try {
+			const url =
+				new URL(
+					value.trim()
+				);
+
+			if (
+				url.protocol !== 'http:' &&
+				url.protocol !== 'https:'
+			) {
+				return null;
+			}
+
+			return url.href;
+
+		} catch (error) {
+			return null;
+		}
+	}
+
+
+	function researchSourceDomain(
+		value
+	) {
+		const safeUrl =
+			safeResearchSourceUrl(
+				value
+			);
+
+		if (!safeUrl) {
+			return null;
+		}
+
+		try {
+			return new URL(
+				safeUrl
+			).hostname;
+
+		} catch (error) {
+			return null;
+		}
+	}
+
+
+	function renderResearchSourceLink(
+		value
+	) {
+		const safeUrl =
+			safeResearchSourceUrl(
+				value
+			);
+
+		const domain =
+			researchSourceDomain(
+				value
+			);
+
+		if (!safeUrl || !domain) {
+			return '';
+		}
+
+		return `
+			<a
+				href="${escapeHtml(safeUrl)}"
+				target="_blank"
+				rel="noopener noreferrer"
+			>
+				${escapeHtml(domain)}
+			</a>
+		`;
+	}
+
+
+	function renderResearchClaims(
+		company
+	) {
+		const researchEvidence =
+			parseResearchEvidence(
+				company
+			);
+
+		const groups = [
+			{
+				status: 'verified',
+				label: 'Verified'
+			},
+			{
+				status: 'inferred',
+				label: 'Inferred'
+			},
+			{
+				status: 'unknown',
+				label: 'Unknown'
+			}
+		];
+
+		const sections =
+			groups.map(
+				group => {
+					const claims =
+						researchEvidence.claims.filter(
+							claim =>
+								claim &&
+								typeof claim === 'object' &&
+								String(
+									claim.status || 'inferred'
+								).toLowerCase() ===
+									group.status
+						);
+
+					const items =
+						claims.map(
+							claim => {
+								const field =
+									claim.field
+										? `${escapeHtml(claim.field)}: `
+										: '';
+
+								const text =
+									escapeHtml(
+										claim.text ||
+										claim.value ||
+										''
+									);
+
+								const sourceLink =
+									renderResearchSourceLink(
+										claim.source_url ||
+										claim.url
+									);
+
+								return `
+									<li>
+										${field}${text}
+										${sourceLink}
+									</li>
+								`;
+							}
+						);
+
+					if (
+						group.status === 'unknown'
+					) {
+						researchEvidence.unknowns.forEach(
+							unknown => {
+								const text =
+									typeof unknown === 'string'
+										? unknown
+										: (
+											unknown &&
+											typeof unknown === 'object'
+												? (
+													unknown.text ||
+													unknown.field ||
+													''
+												)
+												: ''
+										);
+
+								if (text) {
+									items.push(
+										`<li>${escapeHtml(text)}</li>`
+									);
+								}
+							}
+						);
+					}
+
+					if (items.length === 0) {
+						return '';
+					}
+
+					return `
+						<div class="ai-sales-research-claim-group">
+							<strong>
+								${group.label}
+							</strong>
+
+							<ul class="ai-sales-research-claim-list">
+								${items.join('')}
+							</ul>
+						</div>
+					`;
+				}
+			).filter(Boolean);
+
+		if (sections.length === 0) {
+			return '';
+		}
+
+		return `
+			<div class="ai-sales-research-claims">
+				${sections.join('')}
+			</div>
+		`;
+	}
+
+
+	function renderResearchSources(
+		company
+	) {
+		const sources =
+			parseResearchSources(
+				company.research_sources
+			);
+
+		const links =
+			sources
+				.map(
+					source =>
+						renderResearchSourceLink(
+							typeof source === 'string'
+								? source
+								: (
+									source &&
+									typeof source === 'object'
+										? (
+											source.url ||
+											source.source_url
+										)
+										: null
+								)
+						)
+				)
+				.filter(Boolean);
+
+		if (links.length === 0) {
+			return '';
+		}
+
+		return `
+			<div class="ai-sales-research-sources">
+				<strong>
+					Sources
+				</strong>
+
+				<div class="ai-sales-research-source-list">
+					${links.join('')}
+				</div>
+			</div>
+		`;
 	}
 
 
@@ -1791,6 +2104,67 @@ window.loadAiSales = async function () {
 		}
 
 
+		if (status === 'INSUFFICIENT_EVIDENCE') {
+			return `
+				<section
+					class="ai-sales-card ai-sales-research-card"
+					id="ai-sales-company-research"
+				>
+					<div class="ai-sales-header">
+						<h3>
+							Company Research
+						</h3>
+
+						<span class="${getResearchStatusBubble(status)}">
+							INSUFFICIENT EVIDENCE
+						</span>
+					</div>
+
+					<p class="ai-sales-research-message">
+						Not enough verified evidence was found
+						to confirm this company's identity.
+						Qualification was not run and any
+						previous research was kept unchanged.
+					</p>
+
+					${
+						company.research_summary
+							? `
+								<div class="ai-sales-research-section">
+									<strong>
+										Previous summary
+									</strong>
+
+									<p>
+										${escapeHtml(
+											company.research_summary
+										)}
+									</p>
+								</div>
+							`
+							: ''
+					}
+
+					${renderResearchClaims(company)}
+
+					${renderResearchSources(company)}
+
+					<button
+						type="button"
+						class="button-style-agree"
+						data-research-company-id="${
+							Number(
+								company.sales_company_id
+							)
+						}"
+					>
+						Retry research
+					</button>
+				</section>
+			`;
+		}
+
+
 		if (status === 'PENDING') {
 			return `
 				<section
@@ -1827,12 +2201,6 @@ window.loadAiSales = async function () {
 		}
 
 
-		const sources =
-			parseResearchSources(
-				company.research_sources
-			);
-
-
 		return `
 			<section
 				class="ai-sales-card ai-sales-research-card"
@@ -1849,6 +2217,34 @@ window.loadAiSales = async function () {
 				</div>
 
 				<div class="ai-sales-research-content">
+
+					${
+						company.verified_name ||
+						company.business_activity
+							? `
+								<div class="ai-sales-research-section">
+									<strong>
+										Verified identity
+									</strong>
+
+									<p>
+										${escapeHtml(
+											company.verified_name ||
+											company.company_name ||
+											''
+										)}
+										${
+											company.business_activity
+												? ` — ${escapeHtml(
+													company.business_activity
+												)}`
+												: ''
+										}
+									</p>
+								</div>
+							`
+							: ''
+					}
 
 					<div class="ai-sales-research-section">
 						<strong>
@@ -1890,31 +2286,9 @@ window.loadAiSales = async function () {
 
 				</div>
 
-				${
-					sources.length > 0
-						? `
-							<div class="ai-sales-research-sources">
-								<strong>
-									Sources
-								</strong>
+				${renderResearchClaims(company)}
 
-								<div class="ai-sales-research-source-list">
-									${sources.map(
-										(source, index) => `
-											<a
-												href="${escapeHtml(source)}"
-												target="_blank"
-												rel="noopener noreferrer"
-											>
-												Source ${index + 1}
-											</a>
-										`
-									).join('')}
-								</div>
-							</div>
-						`
-						: ''
-				}
+				${renderResearchSources(company)}
 
 				${
 					company.researched_at
@@ -2010,7 +2384,12 @@ window.loadAiSales = async function () {
 					</div>
 
 					<p class="ai-sales-qualification-message">
-						Company research must be completed first.
+						${
+							company.research_status ===
+								'INSUFFICIENT_EVIDENCE'
+								? 'Research found insufficient verified evidence, so qualification was not run.'
+								: 'Company research must be completed first.'
+						}
 					</p>
 				</section>
 			`;

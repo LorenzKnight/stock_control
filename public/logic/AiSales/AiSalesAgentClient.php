@@ -427,109 +427,906 @@ class AiSalesAgentClient
     }
 
 
-    public function researchCompany(
-        array $company
-    ): array {
-        $companyName =
-            trim(
-                (string)(
-                    $company["company_name"] ?? ''
-                )
-            );
+	public function researchCompany(
+		array $company
+	): array {
+		$companyName =
+			trim(
+				(string)(
+					$company["company_name"] ?? ''
+				)
+			);
 
-        if ($companyName === '') {
-            throw new \InvalidArgumentException(
-                "Company name is required for research."
-            );
-        }
-
-
-        $payload = [
-            "name" =>
-                $companyName,
-
-            "website" =>
-                $company["website"] ?? null,
-
-            "domain" =>
-                $company["domain"] ?? null,
-
-            "market" =>
-                $company["market"] ?? null,
-
-            "country" =>
-                $company["country"] ?? null,
-
-            "city" =>
-                $company["city"] ?? null,
-
-            "industry" =>
-                $company["industry"] ?? null,
-
-            "language" =>
-                $company["language"] ?? null
-        ];
+		if ($companyName === '') {
+			throw new \InvalidArgumentException(
+				"Company name is required for research."
+			);
+		}
 
 
-        $data =
-            $this->postJson(
-                $this->resolveEndpointUrl(
-                    "research-company"
-                ),
-                $payload,
-                120
-            );
+		$manuallyVerifiedFields =
+			$company["manually_verified_fields"]
+				?? [];
+
+		if (is_string($manuallyVerifiedFields)) {
+			$decoded =
+				json_decode(
+					$manuallyVerifiedFields,
+					true
+				);
+
+			$manuallyVerifiedFields =
+				is_array($decoded)
+					? $decoded
+					: [];
+		}
+
+		if (!is_array($manuallyVerifiedFields)) {
+			$manuallyVerifiedFields = [];
+		}
 
 
-        $summary =
-            trim(
-                (string)(
-                    $data["summary"] ?? ''
-                )
-            );
+		$payload = [
+			"name" =>
+				$companyName,
 
-        if ($summary === '') {
-            throw new \RuntimeException(
-                "AI Sales Agent returned an empty company research summary."
-            );
-        }
+			"website" =>
+				$company["website"] ?? null,
+
+			"domain" =>
+				$company["domain"] ?? null,
+
+			"market" =>
+				$company["market"] ?? null,
+
+			"country" =>
+				$company["country"] ?? null,
+
+			"country_code" =>
+				$company["country_code"] ?? null,
+
+			"city" =>
+				$company["city"] ?? null,
+
+			"industry" =>
+				$company["industry"] ?? null,
+
+			"language" =>
+				$company["language"] ?? null,
+
+			"verified_name" =>
+				$company["verified_name"] ?? null,
+
+			"business_activity" =>
+				$company["business_activity"] ?? null,
+
+			"identity_source" =>
+				$company["identity_source"] ?? null,
+
+			"manually_verified_fields" =>
+				array_values(
+					$manuallyVerifiedFields
+				)
+		];
 
 
-        $sources =
-            $data["sources"] ?? [];
+		$data =
+			$this->postJson(
+				$this->resolveEndpointUrl(
+					"research-company"
+				),
+				$payload,
+				120
+			);
 
-        if (!is_array($sources)) {
-            throw new \RuntimeException(
-                "AI Sales Agent returned invalid research sources."
-            );
-        }
+
+		return $this->validateResearchResponse(
+			$data
+		);
+	}
 
 
-        return [
-            "summary" =>
-                $summary,
+	/**
+	 * Validate and normalize a research-company response.
+	 *
+	 * Contract: status/outcome is COMPLETED or
+	 * INSUFFICIENT_EVIDENCE; summary is nullable (required only
+	 * for COMPLETED); identity fields are nullable strings;
+	 * sources, claims, unknowns and evidence are arrays. The
+	 * response is untrusted external data: unknown outcome
+	 * values and non-array collections are rejected, while
+	 * individual unsafe entries (non-http(s) URLs, empty
+	 * claims) are dropped instead of failing the research.
+	 */
+	private function validateResearchResponse(
+		array $data
+	): array {
+		$summary =
+			$this->researchNullableString(
+				$data,
+				"summary",
+				10000
+			);
 
-            "inventory_context" =>
-                $data["inventory_context"] ?? null,
 
-            "city" =>
-                $data["city"] ?? null,
+		$outcomeRaw =
+			$data["outcome"]
+			?? $data["status"]
+			?? null;
 
-            "industry" =>
-                $data["industry"] ?? null,
+		if ($outcomeRaw === null) {
+			// Legacy agent responses carry no outcome; a
+			// summary means the research completed.
+			if ($summary === null) {
+				throw new \RuntimeException(
+					"AI Sales Agent returned an empty company research summary."
+				);
+			}
 
-            "language" =>
-                $data["language"] ?? null,
+			$outcome = "COMPLETED";
 
-            "sources" =>
-                array_values(
-                    $sources
-                ),
+		} else {
+			if (!is_string($outcomeRaw)) {
+				throw new \RuntimeException(
+					"AI Sales Agent returned an invalid research outcome."
+				);
+			}
 
-            "model" =>
-                $data["model"] ?? null
-        ];
-    }
+			$outcome =
+				strtoupper(
+					trim(
+						$outcomeRaw
+					)
+				);
+
+			if ($outcome === "VERIFIED") {
+				$outcome = "COMPLETED";
+			}
+
+			if (
+				!in_array(
+					$outcome,
+					[
+						"COMPLETED",
+						"VERIFIED",
+						"INSUFFICIENT_EVIDENCE"
+					],
+					true
+				)
+			) {
+				throw new \RuntimeException(
+					"AI Sales Agent returned an invalid research outcome."
+				);
+			}
+		}
+
+
+		if (
+			$outcome === "COMPLETED" &&
+			$summary === null
+		) {
+			throw new \RuntimeException(
+				"AI Sales Agent returned an empty company research summary."
+			);
+		}
+
+
+		$countryCode =
+			$this->researchNullableString(
+				$data,
+				"country_code",
+				10
+			);
+
+		if ($countryCode !== null) {
+			$countryCode =
+				strtoupper(
+					$countryCode
+				);
+
+			if (
+				preg_match(
+					'/^[A-Z]{2,3}$/',
+					$countryCode
+				) !== 1
+			) {
+				$countryCode = null;
+			}
+		}
+
+
+		$language =
+			$this->researchNullableString(
+				$data,
+				"language",
+				10
+			);
+
+		if ($language !== null) {
+			$language =
+				strtolower(
+					$language
+				);
+		}
+
+
+		foreach (
+			[
+				"country" => "verified_country",
+				"country_code" => "verified_country_code",
+				"city" => "verified_city",
+				"business_activity" => "verified_activity"
+			] as $canonical => $alias
+		) {
+			if (
+				empty($data[$canonical]) &&
+				!empty($data[$alias])
+			) {
+				$data[$canonical] = $data[$alias];
+			}
+		}
+
+		return [
+			"status" =>
+				$outcome,
+
+			"outcome" =>
+				$outcome,
+
+			"summary" =>
+				$summary,
+
+			"description" =>
+				$this->researchNullableString(
+					$data,
+					"description",
+					10000
+				),
+
+			"verified_name" =>
+				$this->researchNullableString(
+					$data,
+					"verified_name",
+					255
+				),
+
+			"country" =>
+				$this->researchNullableString(
+					$data,
+					"country",
+					100
+				),
+
+			"country_code" =>
+				$countryCode,
+
+			"city" =>
+				$this->researchNullableString(
+					$data,
+					"city",
+					150
+				),
+
+			"industry" =>
+				$this->researchNullableString(
+					$data,
+					"industry",
+					150
+				),
+
+			"business_activity" =>
+				$this->researchNullableString(
+					$data,
+					"business_activity",
+					10000
+				),
+
+			"language" =>
+				$language,
+
+			"inventory_context" =>
+				$this->researchNullableString(
+					$data,
+					"inventory_context",
+					10000
+				),
+
+			"sources" =>
+				$this->researchSources(
+					$data
+				),
+
+			"claims" =>
+				$this->researchClaims(
+					$data
+				),
+
+			"unknowns" =>
+				$this->researchUnknowns(
+					$data
+				),
+
+			"evidence" =>
+				$this->researchEvidence(
+					$data
+				),
+
+			"model" =>
+				$this->researchNullableString(
+					$data,
+					"model",
+					255
+				)
+		];
+	}
+
+
+	private function researchNullableString(
+		array $data,
+		string $key,
+		int $maxLength
+	): ?string {
+		$value =
+			$data[$key] ?? null;
+
+		if ($value === null) {
+			return null;
+		}
+
+		if (!is_scalar($value)) {
+			throw new \RuntimeException(
+				"AI Sales Agent returned an invalid research field: " .
+				$key .
+				"."
+			);
+		}
+
+		$value =
+			trim(
+				(string)$value
+			);
+
+		if ($value === '') {
+			return null;
+		}
+
+		if (mb_strlen($value) > $maxLength) {
+			$value =
+				trim(
+					mb_substr(
+						$value,
+						0,
+						$maxLength
+					)
+				);
+		}
+
+		return $value !== ''
+			? $value
+			: null;
+	}
+
+
+	private function researchArrayField(
+		array $data,
+		string $key
+	): array {
+		$value =
+			$data[$key] ?? [];
+
+		if (!is_array($value)) {
+			throw new \RuntimeException(
+				"AI Sales Agent returned invalid research " .
+				$key .
+				"."
+			);
+		}
+
+		return array_values(
+			$value
+		);
+	}
+
+
+	private function researchSafeUrl(
+		mixed $value
+	): ?string {
+		if (!is_string($value)) {
+			return null;
+		}
+
+		$value =
+			trim(
+				$value
+			);
+
+		if ($value === '') {
+			return null;
+		}
+
+		$scheme =
+			strtolower(
+				(string)parse_url(
+					$value,
+					PHP_URL_SCHEME
+				)
+			);
+
+		$host =
+			parse_url(
+				$value,
+				PHP_URL_HOST
+			);
+
+		if (
+			!in_array(
+				$scheme,
+				[
+					"http",
+					"https"
+				],
+				true
+			) ||
+			!is_string($host) ||
+			trim($host) === ''
+		) {
+			return null;
+		}
+
+		return mb_substr(
+			$value,
+			0,
+			2000
+		);
+	}
+
+
+	private function researchSources(
+		array $data
+	): array {
+		$sources = [];
+
+		foreach (
+			$this->researchArrayField(
+				$data,
+				"sources"
+			) as $entry
+		) {
+			$url = null;
+
+			if (is_string($entry)) {
+				$url =
+					$this->researchSafeUrl(
+						$entry
+					);
+
+			} elseif (is_array($entry)) {
+				$url =
+					$this->researchSafeUrl(
+						$entry["url"]
+						?? $entry["source_url"]
+						?? null
+					);
+			}
+
+			if (
+				$url !== null &&
+				!in_array(
+					$url,
+					$sources,
+					true
+				)
+			) {
+				$sources[] = $url;
+			}
+
+			if (count($sources) >= 50) {
+				break;
+			}
+		}
+
+		return $sources;
+	}
+
+
+	private function researchClaimStatus(
+		mixed $value
+	): string {
+		if (!is_string($value)) {
+			return "inferred";
+		}
+
+		$status =
+			strtolower(
+				trim(
+					$value
+				)
+			);
+
+		if (
+			in_array(
+				$status,
+				[
+					"verified",
+					"confirmed"
+				],
+				true
+			)
+		) {
+			return "verified";
+		}
+
+		if (
+			in_array(
+				$status,
+				[
+					"unknown",
+					"uncertain",
+					"unverified"
+				],
+				true
+			)
+		) {
+			return "unknown";
+		}
+
+		return "inferred";
+	}
+
+
+	private function researchEntryString(
+		array $entry,
+		array $keys,
+		int $maxLength
+	): ?string {
+		foreach ($keys as $key) {
+			$value =
+				$entry[$key] ?? null;
+
+			if (
+				is_scalar($value) &&
+				trim((string)$value) !== ''
+			) {
+				return mb_substr(
+					trim(
+						(string)$value
+					),
+					0,
+					$maxLength
+				);
+			}
+		}
+
+		return null;
+	}
+
+
+	private function researchClaims(
+		array $data
+	): array {
+		$claims = [];
+
+		foreach (
+			$this->researchArrayField(
+				$data,
+				"claims"
+			) as $entry
+		) {
+			if (is_string($entry)) {
+				$entry = [
+					"text" =>
+						$entry
+				];
+			}
+
+			if (!is_array($entry)) {
+				continue;
+			}
+
+			$field =
+				$this->researchEntryString(
+					$entry,
+					[
+						"field",
+						"name",
+						"attribute"
+					],
+					100
+				);
+
+			$text =
+				$this->researchEntryString(
+					$entry,
+					[
+						"text",
+						"claim",
+						"value",
+						"statement"
+					],
+					2000
+				);
+
+			if (
+				$field === null &&
+				$text === null
+			) {
+				continue;
+			}
+
+			$sourceUrl =
+				$this->researchSafeUrl(
+					$entry["source_url"]
+					?? $entry["url"]
+					?? null
+				);
+
+			if (
+				$sourceUrl === null &&
+				isset($entry["source_urls"]) &&
+				is_array($entry["source_urls"])
+			) {
+				foreach (
+					$entry["source_urls"]
+					as $candidate
+				) {
+					$sourceUrl =
+						$this->researchSafeUrl(
+							$candidate
+						);
+
+					if ($sourceUrl !== null) {
+						break;
+					}
+				}
+			}
+
+			if (
+				$sourceUrl === null &&
+				isset($entry["source_indexes"]) &&
+				is_array($entry["source_indexes"])
+			) {
+				foreach ($entry["source_indexes"] as $idx) {
+					$evidenceEntry =
+						$data["evidence"][(int)$idx] ?? null;
+					$candidate = is_array($evidenceEntry)
+						? ($evidenceEntry["url"] ?? null)
+						: ($data["sources"][(int)$idx] ?? null);
+					$sourceUrl =
+						$this->researchSafeUrl($candidate);
+					if ($sourceUrl !== null) {
+						break;
+					}
+				}
+			}
+
+			$claims[] = [
+				"field" =>
+					$field,
+
+				"text" =>
+					$text,
+
+				"status" =>
+					$this->researchClaimStatus(
+						$entry["status"]
+						?? $entry["confidence"]
+						?? $entry["level"]
+						?? $entry["verification"]
+						?? null
+					),
+
+				"source_url" =>
+					$sourceUrl
+			];
+
+			if (count($claims) >= 100) {
+				break;
+			}
+		}
+
+		return $claims;
+	}
+
+
+	private function researchUnknowns(
+		array $data
+	): array {
+		$unknowns = [];
+
+		foreach (
+			$this->researchArrayField(
+				$data,
+				"unknowns"
+			) as $entry
+		) {
+			$text = null;
+
+			if (is_string($entry)) {
+				$text =
+					trim(
+						$entry
+					) !== ''
+						? mb_substr(
+							trim(
+								$entry
+							),
+							0,
+							500
+						)
+						: null;
+
+			} elseif (is_array($entry)) {
+				$text =
+					$this->researchEntryString(
+						$entry,
+						[
+							"text",
+							"field",
+							"name",
+							"claim"
+						],
+						500
+					);
+			}
+
+			if (
+				$text !== null &&
+				!in_array(
+					$text,
+					$unknowns,
+					true
+				)
+			) {
+				$unknowns[] = $text;
+			}
+
+			if (count($unknowns) >= 100) {
+				break;
+			}
+		}
+
+		return $unknowns;
+	}
+
+
+	private function researchEvidence(
+		array $data
+	): array {
+		$evidence = [];
+
+		foreach (
+			$this->researchArrayField(
+				$data,
+				"evidence"
+			) as $entry
+		) {
+			if (!is_array($entry)) {
+				continue;
+			}
+
+			$field =
+				$this->researchEntryString(
+					$entry,
+					[
+						"field",
+						"name",
+						"attribute"
+					],
+					100
+				);
+
+			$text =
+				$this->researchEntryString(
+					$entry,
+					[
+						"quote",
+						"snippet",
+						"text",
+						"evidence",
+						"claim"
+					],
+					2000
+				);
+
+			$sourceUrl =
+				$this->researchSafeUrl(
+					$entry["source_url"]
+					?? $entry["url"]
+					?? null
+				);
+
+			if (
+				$text === null &&
+				$sourceUrl === null
+			) {
+				continue;
+			}
+
+			$domain = null;
+
+			if ($sourceUrl !== null) {
+				$host =
+					parse_url(
+						$sourceUrl,
+						PHP_URL_HOST
+					);
+
+				if (is_string($host)) {
+					$domain =
+						strtolower(
+							trim(
+								$host
+							)
+						);
+				}
+			}
+
+			if ($domain === null) {
+				$providedDomain =
+					$this->researchEntryString(
+						$entry,
+						[
+							"domain"
+						],
+						255
+					);
+
+				if (
+					$providedDomain !== null &&
+					preg_match(
+						'/^[A-Za-z0-9.-]+$/',
+						$providedDomain
+					) === 1
+				) {
+					$domain =
+						strtolower(
+							$providedDomain
+						);
+				}
+			}
+
+			$evidence[] = [
+				"field" =>
+					$field,
+
+				"text" =>
+					$text,
+
+				"source_url" =>
+					$sourceUrl,
+
+				"domain" =>
+					$domain,
+
+				"source_type" =>
+					$this->researchEntryString(
+						$entry,
+						["source_type"],
+						50
+					),
+
+				"page_kind" =>
+					$this->researchEntryString(
+						$entry,
+						["page_kind"],
+						50
+					),
+
+				"title" =>
+					$this->researchEntryString(
+						$entry,
+						["title"],
+						500
+					)
+			];
+
+			if (count($evidence) >= 100) {
+				break;
+			}
+		}
+
+		return $evidence;
+	}
 
 
     public function qualifyCompany(

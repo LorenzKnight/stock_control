@@ -256,7 +256,10 @@ class SalesCompanyService
 	private function nullableString(
 		mixed $value
 	): ?string {
-		if ($value === null) {
+		if (
+			$value === null ||
+			!is_scalar($value)
+		) {
 			return null;
 		}
 
@@ -290,22 +293,85 @@ class SalesCompanyService
 	}
 
 
+	/**
+	 * Persist a research outcome.
+	 *
+	 * COMPLETED stores the verified identity, summary and
+	 * evidence, except that fields a human verified manually
+	 * (manually_verified_fields) and an already verified
+	 * identity facing weaker external data (no verified_name
+	 * in the new research) are never overwritten, and null
+	 * research values never erase existing data.
+	 *
+	 * INSUFFICIENT_EVIDENCE only records the outcome, the
+	 * evidence/unknowns and the model: the prior summary,
+	 * identity, qualification scores and contacts stay as
+	 * they were.
+	 */
 	public function completeResearch(
 		int $salesCompanyId,
 		array $company,
 		array $research
 	): void {
-		$summary =
-			trim(
-				(string)(
-					$research["summary"] ?? ''
-				)
+		$outcome =
+			$this->researchOutcome(
+				$research
 			);
 
-		if ($summary === '') {
+		$summary =
+			$this->nullableString(
+				$research["summary"] ?? null
+			);
+
+		if (
+			$outcome === "COMPLETED" &&
+			$summary === null
+		) {
 			throw new \InvalidArgumentException(
 				"Research summary is required."
 			);
+		}
+
+
+		$evidenceJson =
+			$this->researchEvidenceJson(
+				$company,
+				$research
+			);
+
+		$model =
+			$this->nullableString(
+				$research["model"] ?? null
+			) ??
+			$this->nullableString(
+				$company["research_model"] ?? null
+			);
+
+		$now =
+			date(
+				"Y-m-d H:i:s"
+			);
+
+
+		if ($outcome === "INSUFFICIENT_EVIDENCE") {
+			$this->repository->updateResearch(
+				$salesCompanyId,
+				[
+					"research_status" =>
+						"INSUFFICIENT_EVIDENCE",
+
+					"research_evidence" =>
+						$evidenceJson,
+
+					"research_model" =>
+						$model,
+
+					"updated_at" =>
+						$now
+				]
+			);
+
+			return;
 		}
 
 
@@ -316,52 +382,51 @@ class SalesCompanyService
 			$sources = [];
 		}
 
-
 		$encodedSources =
-			json_encode(
+			$this->encodeJson(
 				array_values(
 					$sources
 				),
-				JSON_UNESCAPED_UNICODE |
-				JSON_UNESCAPED_SLASHES
-			);
-
-		if ($encodedSources === false) {
-			throw new \RuntimeException(
 				"Could not encode company research sources."
 			);
-		}
 
 
-		$researchedAt =
-			date(
-				"Y-m-d H:i:s"
+		$identity =
+			$this->resolveResearchIdentity(
+				$company,
+				$research
 			);
 
 
 		$this->repository->updateResearch(
 			$salesCompanyId,
 			[
+				"verified_name" =>
+					$identity["verified_name"],
+
+				"country" =>
+					$identity["country"],
+
+				"country_code" =>
+					$identity["country_code"],
+
 				"city" =>
-					$this->nullableString(
-						$research["city"]
-							?? $company["city"]
-							?? null
-					),
+					$identity["city"],
 
 				"industry" =>
-					$this->nullableString(
-						$research["industry"]
-							?? $company["industry"]
-							?? null
-					),
+					$identity["industry"],
+
+				"business_activity" =>
+					$identity["business_activity"],
 
 				"language" =>
-					$this->nullableString(
-						$research["language"]
-							?? $company["language"]
-							?? null
-					),
+					$identity["language"],
+
+				"description" =>
+					$identity["description"],
+
+				"identity_source" =>
+					$identity["identity_source"],
 
 				"research_summary" =>
 					$summary,
@@ -370,10 +435,21 @@ class SalesCompanyService
 					$this->nullableString(
 						$research["inventory_context"]
 							?? null
+					) ??
+					$this->nullableString(
+						$company[
+							"research_inventory_context"
+						] ?? null
 					),
 
 				"research_sources" =>
 					$encodedSources,
+
+				"research_evidence" =>
+					$evidenceJson,
+
+				"research_model" =>
+					$model,
 
 				"research_status" =>
 					"COMPLETED",
@@ -382,12 +458,312 @@ class SalesCompanyService
 					true,
 
 				"researched_at" =>
-					$researchedAt,
+					$now,
 
 				"updated_at" =>
-					$researchedAt
+					$now
 			]
 		);
+	}
+
+
+	private function researchOutcome(
+		array $research
+	): string {
+		$outcome =
+			$research["outcome"]
+			?? $research["status"]
+			?? null;
+
+		if ($outcome === null) {
+			return "COMPLETED";
+		}
+
+		if (!is_string($outcome)) {
+			throw new \InvalidArgumentException(
+				"Invalid research outcome."
+			);
+		}
+
+		$outcome =
+			strtoupper(
+				trim(
+					$outcome
+				)
+			);
+
+		if ($outcome === "VERIFIED") {
+			$outcome = "COMPLETED";
+		}
+
+		if (
+			!in_array(
+				$outcome,
+				[
+					"COMPLETED",
+					"INSUFFICIENT_EVIDENCE"
+				],
+				true
+			)
+		) {
+			throw new \InvalidArgumentException(
+				"Invalid research outcome."
+			);
+		}
+
+		return $outcome;
+	}
+
+
+	private function manuallyVerifiedFields(
+		array $company
+	): array {
+		$fields =
+			$company["manually_verified_fields"]
+			?? [];
+
+		if (is_string($fields)) {
+			$decoded =
+				json_decode(
+					$fields,
+					true
+				);
+
+			$fields =
+				is_array($decoded)
+					? $decoded
+					: [];
+		}
+
+		if (!is_array($fields)) {
+			return [];
+		}
+
+		$normalized = [];
+
+		foreach ($fields as $field) {
+			if (is_string($field)) {
+				$field =
+					trim(
+						$field
+					);
+
+				if ($field !== '') {
+					$normalized[] = $field;
+				}
+			}
+		}
+
+		return $normalized;
+	}
+
+
+	private function resolveResearchIdentity(
+		array $company,
+		array $research
+	): array {
+		$manualFields =
+			$this->manuallyVerifiedFields(
+				$company
+			);
+
+		$existingVerifiedName =
+			$this->nullableString(
+				$company["verified_name"] ?? null
+			);
+
+		$incomingVerifiedName =
+			$this->nullableString(
+				$research["verified_name"] ?? null
+			);
+
+		// An identity already backed by a verified name is
+		// stronger than external research that could not
+		// verify a name: keep the existing identity fields.
+		$preserveVerifiedIdentity =
+			$existingVerifiedName !== null &&
+			$incomingVerifiedName === null;
+
+
+		$identityFields = [
+			"verified_name",
+			"country",
+			"country_code",
+			"city",
+			"industry",
+			"business_activity",
+			"language",
+			"description"
+		];
+
+		$identity = [];
+
+		foreach ($identityFields as $field) {
+			$existing =
+				$this->nullableString(
+					$company[$field] ?? null
+				);
+
+			if (
+				$preserveVerifiedIdentity ||
+				in_array(
+					$field,
+					$manualFields,
+					true
+				)
+			) {
+				$identity[$field] =
+					$existing;
+
+				continue;
+			}
+
+			$identity[$field] =
+				$this->nullableString(
+					$research[$field] ?? null
+				) ??
+				$existing;
+		}
+
+
+		$existingSource =
+			$this->nullableString(
+				$company["identity_source"] ?? null
+			);
+
+		if ($existingSource !== null) {
+			$existingSource =
+				strtoupper(
+					$existingSource
+				);
+		}
+
+		if (
+			$existingSource === "MANUAL" ||
+			!empty($manualFields)
+		) {
+			$identitySource = "MANUAL";
+
+		} elseif ($incomingVerifiedName !== null) {
+			$identitySource = "VERIFIED";
+
+		} elseif ($existingVerifiedName !== null) {
+			$identitySource =
+				$existingSource ?? "VERIFIED";
+
+		} else {
+			$identitySource = null;
+
+			foreach ($identityFields as $field) {
+				if ($identity[$field] !== null) {
+					$identitySource = "INFERRED";
+
+					break;
+				}
+			}
+		}
+
+		$identity["identity_source"] =
+			$identitySource;
+
+		return $identity;
+	}
+
+
+	private function researchEvidenceJson(
+		array $company,
+		array $research
+	): ?string {
+		$hasEvidenceData =
+			array_key_exists(
+				"claims",
+				$research
+			) ||
+			array_key_exists(
+				"unknowns",
+				$research
+			) ||
+			array_key_exists(
+				"evidence",
+				$research
+			);
+
+		if (!$hasEvidenceData) {
+			// Legacy research payloads carry no evidence;
+			// keep whatever evidence is already stored.
+			$existing =
+				$company["research_evidence"]
+				?? null;
+
+			if (is_string($existing)) {
+				return $existing;
+			}
+
+			if (is_array($existing)) {
+				return $this->encodeJson(
+					$existing,
+					"Could not encode company research evidence."
+				);
+			}
+
+			return null;
+		}
+
+		$claims =
+			$research["claims"] ?? [];
+
+		$unknowns =
+			$research["unknowns"] ?? [];
+
+		$evidence =
+			$research["evidence"] ?? [];
+
+		return $this->encodeJson(
+			[
+				"claims" =>
+					is_array($claims)
+						? array_values(
+							$claims
+						)
+						: [],
+
+				"unknowns" =>
+					is_array($unknowns)
+						? array_values(
+							$unknowns
+						)
+						: [],
+
+				"evidence" =>
+					is_array($evidence)
+						? array_values(
+							$evidence
+						)
+						: []
+			],
+			"Could not encode company research evidence."
+		);
+	}
+
+
+	private function encodeJson(
+		array $value,
+		string $errorMessage
+	): string {
+		$encoded =
+			json_encode(
+				$value,
+				JSON_UNESCAPED_UNICODE |
+				JSON_UNESCAPED_SLASHES
+			);
+
+		if ($encoded === false) {
+			throw new \RuntimeException(
+				$errorMessage
+			);
+		}
+
+		return $encoded;
 	}
 
 

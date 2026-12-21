@@ -1147,6 +1147,39 @@
 }
 
 
+.ai-sales-research-claims {
+	margin-top: 12px;
+	padding-top: 10px;
+
+	border-top:
+		1px solid
+		var(--gray-200);
+}
+
+
+.ai-sales-research-claim-group {
+	margin-bottom: 10px;
+}
+
+
+.ai-sales-research-claim-group > strong {
+	display: block;
+
+	margin-bottom: 5px;
+
+	font-size: 11px;
+}
+
+
+.ai-sales-research-claim-list {
+	margin: 0;
+	padding-left: 16px;
+
+	font-size: 10.5px;
+	line-height: 1.55;
+}
+
+
 .ai-sales-research-date {
 	margin:
 		10px 0 0;
