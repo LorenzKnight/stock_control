@@ -43,11 +43,11 @@ final class SalesResearchViewModelTest extends TestCase
 		$this->assertSame('verified', $fields['city']['state']);
 		$this->assertSame('Santo Domingo', $fields['city']['value']);
 
-		// Duplicate activity/country claims collapse to one,
-		// strongest state kept; unknown city claim pruned.
+		// Claims repeating identity field values fold into
+		// the grid (presentation dedupe); unknown pruned.
 		$texts = array_column($vm['claims']['verified'], 'text');
 		$this->assertSame(
-			1,
+			0,
 			count(array_filter(
 				$texts,
 				static fn ($t) => stripos($t, 'distribution of auto parts') !== false
@@ -128,7 +128,7 @@ final class SalesResearchViewModelTest extends TestCase
 		// successful latest attempt.
 		$this->assertSame(
 			'last_successful',
-			$vm['claims']['verified'][0]['attempt']
+			$vm['last_successful_research']['fields']['verified_name']['attempt']
 		);
 		$codes = array_column($vm['diagnostics'], 'code');
 		$this->assertContains('name_mismatch', $codes);
@@ -228,13 +228,10 @@ final class SalesResearchViewModelTest extends TestCase
 			'index.example.com',
 			$nameSource['url']
 		);
-		// Duplicate variants resolved to the same single id.
-		$countryClaims = array_values(array_filter(
-			$vm['claims']['verified'],
-			static fn ($c) => $c['field'] === 'country'
-		));
-		$this->assertNotEmpty($countryClaims);
-		$this->assertCount(1, $countryClaims[0]['source_ids']);
+		// Duplicate variants resolved to the same single id;
+		// the country claim folds into the country field and
+		// its source reference survives there.
+		$this->assertCount(1, $fields['country']['source_ids']);
 		// Latest index 0 is its own namespace, not historical.
 		$latestByField = [];
 		foreach ($vm['latest_attempt']['fields'] as $entry) {
@@ -309,6 +306,243 @@ final class SalesResearchViewModelTest extends TestCase
 		$this->assertSame(
 			'latest_attempt',
 			$vm['diagnostics'][0]['attempt']
+		);
+	}
+	public function testPresentationDedupeFoldsFieldClaimsAndNotice(): void
+	{
+		foreach (['rodasi', 'pro_american', 'onelux'] as $key) {
+			$vm = SalesResearchViewModel::fromCompany(
+				$this->fixture($key)
+			);
+			$fieldValues = [];
+			foreach ($vm['fields'] as $field) {
+				if ($field['value'] !== null) {
+					$fieldValues[] = strtolower($field['value']);
+				}
+			}
+			foreach ($vm['claims'] as $group) {
+				foreach ($group as $claim) {
+					$this->assertStringNotContainsString(
+						'could not be verified from the evidence and were removed',
+						$claim['text'],
+						$key . ': removed-claims notice is not an unknown'
+					);
+					if ($claim['status'] !== 'unknown') {
+						$this->assertNotContains(
+							strtolower(rtrim($claim['text'], '.')),
+							$fieldValues,
+							$key . ': claim repeats identity field: '
+								. $claim['text']
+						);
+					}
+				}
+			}
+			// Latest attempt never re-displays retained facts.
+			$shown = $fieldValues;
+			foreach ($vm['claims'] as $group) {
+				foreach ($group as $claim) {
+					$shown[] = strtolower($claim['text']);
+				}
+			}
+			foreach ($vm['latest_attempt']['claims'] ?? [] as $group) {
+				foreach ($group as $claim) {
+					$this->assertNotContains(
+						strtolower($claim['text']),
+						$shown,
+						$key . ': latest attempt repeats shown fact'
+					);
+				}
+			}
+			$this->assertSame(
+				count($vm['claims']['unknown']),
+				$vm['counts']['unknown']
+			);
+		}
+	}
+
+	public function testLatestAttemptDedupeUsesFieldValueAndStateNotPrefix(): void
+	{
+		$activity = 'Wholesale distribution of automotive LED lighting';
+		$vm = SalesResearchViewModel::fromCompany([
+			'company_name' => 'Oneluxcar',
+			'verified_name' => 'Oneluxcar',
+			'city' => 'Santo Domingo',
+			'business_activity' => $activity,
+			'research_status' => 'INSUFFICIENT_EVIDENCE',
+			'researched_at' => '2026-12-21 10:00:00',
+			'research_evidence' => [
+				'identity_fields' => [
+					[
+						'field' => 'verified_name',
+						'value' => 'Oneluxcar',
+						'state' => 'verified',
+						'strength' => 'official',
+						'source_urls' => ['https://hist-name.example.com/']
+					],
+					[
+						'field' => 'city',
+						'value' => 'Santo Domingo',
+						'state' => 'verified',
+						'strength' => 'official',
+						'source_urls' => ['https://hist-city.example.com/']
+					],
+					[
+						'field' => 'business_activity',
+						'value' => $activity,
+						'state' => 'verified',
+						'strength' => 'official',
+						'source_urls' => ['https://hist-activity.example.com/']
+					]
+				],
+				'claims' => [
+					[
+						'field' => 'city',
+						'text' => 'Santo Domingo',
+						'status' => 'verified',
+						'strength' => 'official',
+						'source_urls' => ['https://hist-city-claim.example.com/']
+					],
+					[
+						// Same words, different canonical field and
+						// weaker state: not provenance for the
+						// verified city field.
+						'field' => 'general',
+						'text' => 'Santo Domingo',
+						'status' => 'inferred',
+						'strength' => 'inferred',
+						'source_urls' => ['https://inferred-general.example.com/']
+					]
+				],
+				'unknowns' => [],
+				'latest_attempt' => [
+					'outcome' => 'INSUFFICIENT_EVIDENCE',
+					'attempted_at' => '2026-12-22 10:00:00',
+					'identity_fields' => [],
+					'claims' => [
+						[
+							'field' => 'verified_name',
+							'text' => 'Onelux',
+							'status' => 'verified',
+							'strength' => 'official',
+							'source_urls' => ['https://latest-onelux.example.com/']
+						],
+						[
+							'field' => 'verified_name',
+							'text' => 'Oneluxcar Accessories',
+							'status' => 'verified',
+							'strength' => 'official',
+							'source_urls' => ['https://latest-accessories.example.com/']
+						],
+						[
+							'field' => 'city',
+							'text' => 'Santo Domingo Este',
+							'status' => 'verified',
+							'strength' => 'official',
+							'source_urls' => ['https://latest-este.example.com/']
+						],
+						[
+							'field' => 'business_activity',
+							'text' => $activity . ' and accessories',
+							'status' => 'verified',
+							'strength' => 'official',
+							'source_urls' => ['https://latest-activity.example.com/']
+						],
+						[
+							// Same normalized value, different field.
+							'field' => 'country',
+							'text' => 'Santo Domingo',
+							'status' => 'verified',
+							'strength' => 'official',
+							'source_urls' => ['https://latest-country.example.com/']
+						],
+						[
+							// Exact canonical duplicate (labelled form):
+							// folded, but its evidence is preserved.
+							'field' => 'city',
+							'text' => 'Verified city: Santo Domingo',
+							'status' => 'verified',
+							'strength' => 'official',
+							'source_urls' => ['https://latest-city-exact.example.com/']
+						],
+						[
+							// Same field/value, weaker state: kept
+							// separate, provenance not merged upward.
+							'field' => 'city',
+							'text' => 'Santo Domingo',
+							'status' => 'inferred',
+							'strength' => 'inferred',
+							'source_urls' => ['https://latest-city-inferred.example.com/']
+						]
+					],
+					'unknowns' => [
+						'Oneluxcar Accessories registration could not be established.'
+					],
+					'diagnostics' => ['code' => 'name_mismatch']
+				]
+			]
+		]);
+
+		$sourceIdByHost = [];
+		foreach ($vm['sources'] as $source) {
+			$sourceIdByHost[parse_url($source['url'], PHP_URL_HOST)]
+				= $source['id'];
+		}
+		$fields = $this->fieldsByName($vm);
+		$citySourceIds = $fields['city']['source_ids'];
+
+		// Verified same-field claim folds and keeps evidence;
+		// inferred/other-field provenance does not merge in.
+		$this->assertContains(
+			$sourceIdByHost['hist-city-claim.example.com'],
+			$citySourceIds
+		);
+		$this->assertContains(
+			$sourceIdByHost['latest-city-exact.example.com'],
+			$citySourceIds
+		);
+		$this->assertNotContains(
+			$sourceIdByHost['inferred-general.example.com'],
+			$citySourceIds
+		);
+		$this->assertNotContains(
+			$sourceIdByHost['latest-city-inferred.example.com'],
+			$citySourceIds
+		);
+		$historicalInferred = array_column(
+			$vm['claims']['inferred'],
+			'text'
+		);
+		$this->assertContains('Santo Domingo', $historicalInferred);
+
+		$latestVerified = array_column(
+			$vm['latest_attempt']['claims']['verified'],
+			'text'
+		);
+		foreach ([
+			'Onelux',
+			'Oneluxcar Accessories',
+			'Santo Domingo Este',
+			$activity . ' and accessories',
+			'Santo Domingo'
+		] as $distinctFact) {
+			$this->assertContains(
+				$distinctFact,
+				$latestVerified,
+				'distinct fact suppressed: ' . $distinctFact
+			);
+		}
+		$this->assertNotContains(
+			'Verified city: Santo Domingo',
+			$latestVerified
+		);
+		$latestInferred = array_column(
+			$vm['latest_attempt']['claims']['inferred'],
+			'text'
+		);
+		$this->assertContains('Santo Domingo', $latestInferred);
+		$this->assertContains(
+			'Oneluxcar Accessories registration could not be established.',
+			$vm['latest_attempt']['unknowns']
 		);
 	}
 }

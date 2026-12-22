@@ -215,9 +215,10 @@ const occurrences = (haystack, needle) =>
 	);
 	assert.strictEqual(
 		occurrences(rodasi, 'ai-sales-research-source-chip'),
-		1,
-		'source chip shown once across claims'
+		0,
+		'no repeated source chips; numbered refs instead'
 	);
+	assert(rodasi.includes('ai-sales-research-source-ref'));
 	assert.strictEqual(
 		occurrences(rodasi, 'Contacto duplicate'),
 		0,

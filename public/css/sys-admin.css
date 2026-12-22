@@ -1751,25 +1751,26 @@
 	border-style: dashed;
 	color: var(--text-muted);
 }
-.ai-sales-research-source-icon {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	width: 24px;
-	height: 24px;
-	border: 1px solid var(--gray-300);
-	border-radius: 50%;
-	background: var(--clr-white);
+.ai-sales-research-source-ref {
+	margin-left: 3px;
+	font-size: 11px;
+	font-weight: 700;
+	line-height: 1;
+	white-space: nowrap;
+}
+.ai-sales-research-source-ref a {
 	color: var(--main-bg-dark-blue);
+	text-decoration: none;
 }
-.ai-sales-research-source-icon .ai-sales-research-icon {
-	width: 14px;
-	height: 14px;
+.ai-sales-research-source-ref a:hover,
+.ai-sales-research-source-ref a:focus-visible {
+	text-decoration: underline;
 }
-.ai-sales-research-source-icon:hover,
-.ai-sales-research-source-chip:hover {
-	border-color: var(--max-blue);
-	background: color-mix(in srgb, var(--alert-blue) 45%, var(--clr-white));
+.ai-sales-research-source-number {
+	flex: 0 0 auto;
+	font-size: 13px;
+	font-weight: 700;
+	color: var(--main-bg-dark-blue);
 }
 .ai-sales-research-claim-group {
 	margin-top: 14px;
@@ -1837,35 +1838,7 @@
 	text-transform: uppercase;
 	color: var(--text-muted);
 }
-.ai-sales-research-claim-sources {
-	display: flex;
-	flex-wrap: wrap;
-	gap: 6px;
-	margin-top: 7px;
-}
-.ai-sales-research-source-chip {
-	display: inline-flex;
-	align-items: center;
-	gap: 5px;
-	max-width: 100%;
-	padding: 4px 9px;
-	border: 1px solid var(--gray-300);
-	border-radius: 999px;
-	background: var(--clr-white);
-	color: var(--main-bg-dark-blue);
-	font-size: 11px;
-	font-weight: 600;
-	text-decoration: none;
-}
-.ai-sales-research-source-chip span {
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-}
-.ai-sales-research-source-chip .ai-sales-research-icon {
-	width: 14px;
-	height: 14px;
-}
+.ai-sales-research-claim-sources { display: inline; }
 .ai-sales-research-source-list {
 	display: grid;
 	grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -1889,9 +1862,6 @@
 }
 .ai-sales-research-evidence-link:hover {
 	border-color: var(--max-blue);
-}
-.ai-sales-research-evidence-link > .ai-sales-research-icon:first-child {
-	color: var(--max-blue);
 }
 .ai-sales-research-evidence-link > .ai-sales-research-icon:last-child {
 	width: 16px;
@@ -2337,4 +2307,99 @@
 .ai-sales-research-card .ai-sales-research-progress-text small,
 .ai-sales-research-card .ai-sales-research-identity-item dt {
 	color: var(--text-secondary, #475569);
+}
+
+
+/* Final UI polish (scoped to AI Sales + sys-admin nav):
+   company list uses fixed layout so country/market never
+   overlap; nav active/hover and badges meet WCAG AA. */
+#ai-sales-company-list {
+	table-layout: fixed;
+	width: 100%;
+}
+.ai-sales-company-row td {
+	box-sizing: border-box;
+	padding: 7px 6px;
+	vertical-align: middle;
+	overflow-wrap: anywhere;
+}
+.ai-sales-company-row td:nth-child(1) {
+	width: 48% !important;
+	padding-left: 10px;
+}
+.ai-sales-company-row td:nth-child(2) {
+	width: 32% !important;
+	padding-right: 8px;
+}
+.ai-sales-company-row td:nth-child(3) {
+	width: 20% !important;
+	text-align: center;
+	white-space: nowrap;
+}
+.ai-sales-company-row .mini-title {
+	margin: 2px 0 0;
+	color: var(--text-secondary, #4b5563);
+}
+.system-menu ul li:hover,
+.system-menu li.active {
+	color: var(--text-primary, #1f2937);
+}
+.system-menu li.active {
+	font-weight: 650;
+}
+.ai-sales-research-card .bubble-info,
+.ai-sales-qualification-card .bubble-info,
+.ai-sales-company-meta .bubble-info {
+	color: var(--main-bg-dark-blue, #013471);
+}
+.ai-sales-research-card .bubble-success,
+.ai-sales-qualification-card .bubble-success {
+	color: color-mix(in srgb, var(--agree-green) 70%, #000);
+}
+.ai-sales-research-card .bubble-warning,
+.ai-sales-qualification-card .bubble-warning {
+	color: color-mix(in srgb, var(--warning-orange) 62%, #000);
+}
+.ai-sales-read-more {
+	color: #0162a7;
+}
+.ai-sales-company-website,
+.ai-sales-prospect-links a {
+	color: #0162a7;
+}
+.ai-sales-research-card :focus-visible,
+.ai-sales-qualification-card :focus-visible {
+	outline-color: #0162a7;
+}
+.ai-sales-research-claim-body {
+	flex: 1 1 auto;
+	overflow-wrap: anywhere;
+}
+.ai-sales-research-source-ref a {
+	padding: 2px 1px;
+}
+.ai-sales-message-badges {
+	flex-wrap: wrap;
+	justify-content: flex-end;
+}
+.ai-sales-research-header {
+	flex-wrap: wrap;
+}
+@media (max-width: 900px) {
+	.ai-sales-research-identity-item.is-wide {
+		grid-column: span 1;
+	}
+}
+/* Muted AI Sales text: #5f6b7a is >=4.79:1 on white,
+   gray-100 and gray-200 (AA for small text). */
+.ai-sales-empty-state p,
+.ai-sales-info-row > span,
+.ai-sales-message-meta,
+.ai-sales-prospect-suggestion > p,
+.ai-sales-research-eyebrow,
+.ai-sales-research-block-title,
+.ai-sales-research-state.is-unknown,
+.ai-sales-research-claim-field,
+.ai-sales-research-evidence-text small {
+	color: #5f6b7a;
 }

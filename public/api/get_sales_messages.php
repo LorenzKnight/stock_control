@@ -72,7 +72,7 @@ try {
 			"confirm" => tr("confirm", "Confirm"),
 			"evidence_required" => tr("ai_sales_evidence_required", "Evidence required"),
 			"message_id_label" => tr("ai_sales_message_id", "Message-ID"),
-			"attempted_at" => tr("ai_sales_attempted_at", "Send attempted"),
+			"attempted_at" => tr("ai_sales_send_attempted_at", "Send attempted"),
 			"error_label" => tr("ai_sales_error", "Error"),
 			"previous_error" => tr("ai_sales_previous_error", "Previous error"),
 			"resolve" => tr("ai_sales_resolve", "Resolve"),

@@ -184,6 +184,84 @@ final class AiSalesResearchUiTranslationsTest extends TestCase
 				'unknown_verified_activity',
 				'unknown_claims_removed',
 				'unknown_research_timeout',
+				'market_label',
+				'market_latam',
+				'market_sweden',
+				'market_other',
+				'market_europe',
+				'language_automatic',
+				'language_english',
+				'language_spanish',
+				'language_swedish',
+				'language_en',
+				'language_es',
+				'language_sv',
+				'lead_stage_new',
+				'lead_stage_contacted',
+				'lead_stage_replied',
+				'lead_stage_interested',
+				'lead_stage_negotiation',
+				'lead_stage_demo',
+				'lead_stage_won',
+				'lead_stage_lost',
+				'lead_stage_closed',
+				'lead_stage_open',
+				'lead_stage_waiting_reply',
+				'lead_stage_qualified',
+				'lead_stage_pending',
+				'lead_source_discovery',
+				'lead_source_manual',
+				'lead_source_suggested',
+				'lead_source_ai_discovery',
+				'lead_source_web',
+				'lead_source_unknown',
+				'source_type_discovery',
+				'source_type_manual',
+				'source_type_suggested',
+				'source_type_ai_discovery',
+				'source_type_web',
+				'source_type_official_website',
+				'source_type_external',
+				'source_type_social',
+				'source_type_linkedin',
+				'source_type_unknown',
+				'contact_status_waiting',
+				'contact_status_searching',
+				'contact_status_failed',
+				'contact_status_not_found',
+				'contact_status_skipped',
+				'contact_status_pending',
+				'contact_status_completed',
+				'contact_status_found',
+				'conversation_status_open',
+				'conversation_status_closed',
+				'conversation_status_pending',
+				'conversation_status_waiting_reply',
+				'conversation_status_replied',
+				'conversation_status_new',
+				'channel_email',
+				'channel_web',
+				'channel_phone',
+				'channel_whatsapp',
+				'channel_linkedin',
+				'message_status_draft',
+				'message_status_pending_approval',
+				'message_status_approved',
+				'message_status_sent',
+				'message_status_delivered',
+				'message_status_received',
+				'message_status_failed',
+				'message_status_sending',
+				'message_status_send_uncertain',
+				'message_status_processing',
+				'message_status_pending',
+				'direction_inbound',
+				'direction_outbound',
+				'sender_type_ai',
+				'sender_type_contact',
+				'sender_type_system',
+				'sender_type_user',
+				'sender_type_unknown',
 			] as $dynamicKey
 		) {
 			$keys[] = $dynamicKey;
@@ -202,5 +280,36 @@ final class AiSalesResearchUiTranslationsTest extends TestCase
 				"{$key} must be delivered to the research card"
 			);
 		}
+	}
+
+	public function testSendAttemptedAtIsNotDuplicated(): void
+	{
+		$root = dirname(__DIR__, 2);
+		$switcher = file_get_contents(
+			$root . '/public/logic/mini_language_switcher.php'
+		);
+		$messages = file_get_contents(
+			$root . '/public/api/get_sales_messages.php'
+		);
+		$this->assertIsString($switcher);
+		$this->assertIsString($messages);
+		// One research "Attempted" and one send
+		// "Send attempted" per language (EN/ES/SV):
+		// no duplicate key silently overwriting.
+		$this->assertSame(
+			3,
+			substr_count($switcher, "'ai_sales_attempted_at'")
+		);
+		$this->assertSame(
+			3,
+			substr_count(
+				$switcher,
+				"'ai_sales_send_attempted_at'"
+			)
+		);
+		$this->assertStringContainsString(
+			'tr("ai_sales_send_attempted_at", "Send attempted")',
+			$messages
+		);
 	}
 }

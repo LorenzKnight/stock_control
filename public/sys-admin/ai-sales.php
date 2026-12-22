@@ -41,7 +41,7 @@
 <div class="ai-sales-details" id="ai-sales-details">
 	<div class="ai-sales-empty-state">
 		<h3>AI Sales</h3>
-		<p>
+		<p id="ai-sales-empty-hint">
 			Select a company to view its sales information.
 		</p>
 	</div>
