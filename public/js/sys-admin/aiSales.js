@@ -151,7 +151,7 @@ window.loadAiSales = async function () {
 
 				if (!response.ok) {
 					throw new Error(
-						'Could not load sales contacts.'
+						researchTr('could_not_load_contacts', 'Could not load sales contacts.')
 					);
 				}
 
@@ -163,7 +163,7 @@ window.loadAiSales = async function () {
 				) {
 					throw new Error(
 						data.message ||
-						'Invalid sales contacts response.'
+						researchTr('invalid_contacts_response', 'Invalid sales contacts response.')
 					);
 				}
 
@@ -255,14 +255,11 @@ window.loadAiSales = async function () {
 					<div>
 						<h2>${escapeHtml(researchTr('find_prospects', 'Find prospects'))}</h2>
 
-						<p>
-							Search for companies that could benefit
-							from AllStockControl.
-						</p>
+						<p>${escapeHtml(researchTr('prospect_intro', 'Search for companies that could benefit from AllStockControl.'))}</p>
 					</div>
 
 					<div class="bubble bubble-info">
-						AI Prospecting
+						${escapeHtml(researchTr('ai_prospecting', 'AI Prospecting'))}
 					</div>
 				</div>
 
@@ -275,7 +272,7 @@ window.loadAiSales = async function () {
 
 						<div class="ai-sales-prospect-field">
 							<label for="prospectMarket">
-								Market
+								${escapeHtml(researchTr('market_label', 'Market'))}
 							</label>
 
 							<select
@@ -283,15 +280,15 @@ window.loadAiSales = async function () {
 								class="form-input-style"
 							>
 								<option value="LATAM">
-									LATAM
+									${escapeHtml(researchTr('market_latam', 'LATAM'))}
 								</option>
 
 								<option value="SWEDEN">
-									SWEDEN
+									${escapeHtml(researchTr('market_sweden', 'SWEDEN'))}
 								</option>
 
 								<option value="OTHER">
-									OTHER
+									${escapeHtml(researchTr('market_other', 'OTHER'))}
 								</option>
 							</select>
 						</div>
@@ -299,14 +296,14 @@ window.loadAiSales = async function () {
 
 						<div class="ai-sales-prospect-field">
 							<label for="prospectCountry">
-								Country
+								${escapeHtml(researchTr('field_country', 'Country'))}
 							</label>
 
 							<input
 								type="text"
 								id="prospectCountry"
 								class="form-input-style"
-								placeholder="Dominican Republic"
+								placeholder="${escapeHtml(researchTr('country_placeholder', 'Dominican Republic'))}"
 								required
 							>
 						</div>
@@ -314,28 +311,28 @@ window.loadAiSales = async function () {
 
 						<div class="ai-sales-prospect-field">
 							<label for="prospectCity">
-								City
+								${escapeHtml(researchTr('field_city', 'City'))}
 							</label>
 
 							<input
 								type="text"
 								id="prospectCity"
 								class="form-input-style"
-								placeholder="Santo Domingo"
+								placeholder="${escapeHtml(researchTr('city_placeholder', 'Santo Domingo'))}"
 							>
 						</div>
 
 
 						<div class="ai-sales-prospect-field">
 							<label for="prospectIndustry">
-								Industry
+								${escapeHtml(researchTr('field_industry', 'Industry'))}
 							</label>
 
 							<input
 								type="text"
 								id="prospectIndustry"
 								class="form-input-style"
-								placeholder="Logistics"
+								placeholder="${escapeHtml(researchTr('industry_placeholder', 'Logistics'))}"
 								required
 							>
 						</div>
@@ -343,24 +340,24 @@ window.loadAiSales = async function () {
 
 						<div class="ai-sales-prospect-field">
 							<label for="prospectLanguage">
-								Language
+								${escapeHtml(researchTr('field_language', 'Language'))}
 							</label>
 
 							<select class="form-input-style" id="prospectLanguage">
 								<option value="">
-									Automatic
+									${escapeHtml(researchTr('language_automatic', 'Automatic'))}
 								</option>
 
 								<option value="en">
-									English
+									${escapeHtml(researchTr('language_english', 'English'))}
 								</option>
 
 								<option value="es">
-									Spanish
+									${escapeHtml(researchTr('language_spanish', 'Spanish'))}
 								</option>
 
 								<option value="sv">
-									Swedish
+									${escapeHtml(researchTr('language_swedish', 'Swedish'))}
 								</option>
 							</select>
 						</div>
@@ -368,7 +365,7 @@ window.loadAiSales = async function () {
 
 						<div class="ai-sales-prospect-field">
 							<label for="prospectLimit">
-								Results
+								${escapeHtml(researchTr('results_label', 'Results'))}
 							</label>
 
 							<select class="form-input-style" id="prospectLimit">
@@ -395,12 +392,11 @@ window.loadAiSales = async function () {
 
 					<div class="ai-sales-prospect-suggestion">
 						<h3>
-							Optional company suggestion
+							${escapeHtml(researchTr('optional_suggestion', 'Optional company suggestion'))}
 						</h3>
 
 						<p>
-							Suggest a company that should also be
-							checked independently.
+							${escapeHtml(researchTr('optional_suggestion_hint', 'Suggest a company that should also be checked independently.'))}
 						</p>
 
 
@@ -408,7 +404,7 @@ window.loadAiSales = async function () {
 
 							<div class="ai-sales-prospect-field">
 								<label for="prospectSuggestionName">
-									Company name
+									${escapeHtml(researchTr('company_name_label', 'Company name'))}
 								</label>
 
 								<input
@@ -422,7 +418,7 @@ window.loadAiSales = async function () {
 
 							<div class="ai-sales-prospect-field">
 								<label for="prospectSuggestionWebsite">
-									Website
+									${escapeHtml(researchTr('website_label', 'Website'))}
 								</label>
 
 								<input
@@ -436,14 +432,14 @@ window.loadAiSales = async function () {
 
 							<div class="ai-sales-prospect-field">
 								<label for="prospectSuggestionCountry">
-									Country
+									${escapeHtml(researchTr('field_country', 'Country'))}
 								</label>
 
 								<input
 									type="text"
 									id="prospectSuggestionCountry"
 									class="form-input-style"
-									placeholder="Dominican Republic"
+									placeholder="${escapeHtml(researchTr('country_placeholder', 'Dominican Republic'))}"
 								>
 							</div>
 
@@ -457,7 +453,7 @@ window.loadAiSales = async function () {
 							id="searchProspectsBtn"
 							class="button-style-agree"
 						>
-							Search prospects
+							${escapeHtml(researchTr('search_prospects', 'Search prospects'))}
 						</button>
 					</div>
 				</form>
@@ -564,14 +560,14 @@ window.loadAiSales = async function () {
 		if (resultsContainer) {
 			resultsContainer.innerHTML = `
 				<div class="ai-sales-prospect-error">
-					<strong>Could not search prospects.</strong>
+					<strong>${escapeHtml(researchTr('could_not_search_prospects', 'Could not search prospects.'))}</strong>
 					<p>${escapeHtml(message)}</p>
 				</div>
 			`;
 		}
 		if (button) {
 			button.disabled = false;
-			button.textContent = 'Search prospects';
+			button.textContent = researchTr('search_prospects', 'Search prospects');
 		}
 	}
 
@@ -590,7 +586,7 @@ window.loadAiSales = async function () {
 					discoveryElements();
 				if (button) {
 					button.disabled = true;
-					button.textContent = 'Searching...';
+					button.textContent = researchTr('searching', 'Searching...');
 				}
 				let result;
 				try {
@@ -611,8 +607,7 @@ window.loadAiSales = async function () {
 						resultsContainer.innerHTML = `
 							<div class="ai-sales-prospect-loading">
 								<div>
-									<p>Connection interrupted.
-									Retrying prospect search status...</p>
+									<p>${escapeHtml(researchTr('discovery_connection_retry', 'Connection interrupted. Retrying prospect search status...'))}</p>
 								</div>
 							</div>
 						`;
@@ -638,11 +633,9 @@ window.loadAiSales = async function () {
 					// resume after signing in again / reopening.
 					throw new Error(
 						response.status === 401
-							? 'Your session has expired. ' +
-								'Sign in again to resume ' +
-								'the prospect search.'
+							? researchTr('discovery_session_expired', 'Your session has expired. Sign in again to resume the prospect search.')
 							: data?.message ||
-								'Could not check prospect search.'
+								researchTr('discovery_status_failed', 'Could not check prospect search.')
 					);
 				}
 				temporaryErrors = 0;
@@ -650,7 +643,7 @@ window.loadAiSales = async function () {
 				if (job.status === 'COMPLETED') {
 					if (!Array.isArray(job.companies)) {
 						throw new Error(
-							'Invalid company discovery response.'
+							researchTr('discovery_invalid_response', 'Invalid company discovery response.')
 						);
 					}
 					const saved = readDiscoveryState() || {};
@@ -672,19 +665,17 @@ window.loadAiSales = async function () {
 					clearDiscoveryJob();
 					throw new Error(
 						job.error ||
-						'Prospect discovery failed. ' +
-						'Please try a new search.'
+						researchTr('discovery_failed', 'Prospect discovery failed. Please try a new search.')
 					);
 				}
 				if (resultsContainer) {
 					const message =
 						job.status === 'PROCESSING'
-							? 'AI is searching and analyzing ' +
-								'companies...'
-							: 'Prospect search queued...';
+							? researchTr('discovery_processing', 'AI is searching and analyzing companies...')
+							: researchTr('discovery_queued', 'Prospect search queued...');
 					resultsContainer.innerHTML = `
 						<div class="ai-sales-prospect-loading">
-							<div><p>${message}</p></div>
+							<div><p>${escapeHtml(message)}</p></div>
 						</div>
 					`;
 				}
@@ -697,14 +688,14 @@ window.loadAiSales = async function () {
 			await discoveryPollingPromise;
 		} catch (error) {
 			showDiscoveryError(
-				error.message || 'Unknown error.'
+				error.message || researchTr('unknown_error', 'Unknown error.')
 			);
 		} finally {
 			discoveryPollingPromise = null;
 			const { button } = discoveryElements();
 			if (button && !discoverySubmitting) {
 				button.disabled = false;
-				button.textContent = 'Search prospects';
+				button.textContent = researchTr('search_prospects', 'Search prospects');
 			}
 		}
 	}
@@ -732,9 +723,7 @@ window.loadAiSales = async function () {
 			);
 		} catch (networkError) {
 			throw new Error(
-				'Connection failed while queueing prospect ' +
-				'search. Submit again to safely resume ' +
-				'the same request.'
+researchTr('discovery_queue_connection_failed', 'Connection failed while queueing prospect search. Submit again to safely resume the same request.')
 			);
 		}
 		const { response, data } = result;
@@ -751,11 +740,8 @@ window.loadAiSales = async function () {
 				data?.success === false &&
 				response.status < 500
 					? data.message ||
-						'Could not queue prospect search.'
-					: 'Could not queue prospect search ' +
-						`(HTTP ${response.status}). ` +
-						'Submit again to safely resume ' +
-						'the same request.'
+						researchTr('discovery_queue_failed', 'Could not queue prospect search.')
+					: researchTr('discovery_queue_failed_http', 'Could not queue prospect search (HTTP {status}). Submit again to safely resume the same request.').replace('{status}', response.status)
 			);
 		}
 		state.jobId = data.data.job_id;
@@ -784,7 +770,7 @@ window.loadAiSales = async function () {
 			submitDiscoveryRequest(saved)
 				.catch(error => {
 					showDiscoveryError(
-						error.message || 'Unknown error.'
+						error.message || researchTr('unknown_error', 'Unknown error.')
 					);
 				})
 				.finally(() => {
@@ -886,7 +872,7 @@ window.loadAiSales = async function () {
 			industry === ''
 		) {
 			alert(
-				'Country and industry are required.'
+				researchTr('country_industry_required', 'Country and industry are required.')
 			);
 
 			return;
@@ -940,7 +926,7 @@ window.loadAiSales = async function () {
 
 		button.disabled = true;
 		button.textContent =
-			'Searching...';
+			researchTr('searching', 'Searching...');
 
 
 		resultsContainer.innerHTML = `
@@ -955,9 +941,7 @@ window.loadAiSales = async function () {
 				</div>
 
 				<div>
-					<p>
-						AI is searching and analyzing companies...
-					</p>
+					<p>${escapeHtml(researchTr('discovery_processing', 'AI is searching and analyzing companies...'))}</p>
 				</div>
 			</div>
 		`;
@@ -1016,14 +1000,12 @@ window.loadAiSales = async function () {
 
 			resultsContainer.innerHTML = `
 				<div class="ai-sales-prospect-error">
-					<strong>
-						Could not search prospects.
-					</strong>
+					<strong>${escapeHtml(researchTr('could_not_search_prospects', 'Could not search prospects.'))}</strong>
 
 					<p>
 						${escapeHtml(
 							error.message ||
-							'Unknown error.'
+							researchTr('unknown_error', 'Unknown error.')
 						)}
 					</p>
 				</div>
@@ -1053,12 +1035,9 @@ window.loadAiSales = async function () {
 		if (companies.length === 0) {
 			resultsContainer.innerHTML = `
 				<div class="ai-sales-prospect-empty">
-					<h3>No prospects found</h3>
+					<h3>${escapeHtml(researchTr('no_prospects_found', 'No prospects found'))}</h3>
 
-					<p>
-						Try changing the country,
-						city or industry.
-					</p>
+					<p>${escapeHtml(researchTr('no_prospects_hint', 'Try changing the country, city or industry.'))}</p>
 				</div>
 			`;
 
@@ -1070,17 +1049,14 @@ window.loadAiSales = async function () {
 			<div class="ai-sales-prospect-results-header">
 				<div>
 					<h3>
-						Prospects found
+						${escapeHtml(researchTr('prospects_found', 'Prospects found'))}
 					</h3>
 
-					<p>
-						${companies.length}
-						companies found.
-					</p>
+					<p>${escapeHtml(researchTr('companies_found', '{count} companies found.').replace('{count}', companies.length))}</p>
 				</div>
 
 				<div class="bubble bubble-success">
-					${companies.length} results
+					${escapeHtml(researchTr('results_count', '{count} results').replace('{count}', companies.length))}
 				</div>
 			</div>
 
@@ -1097,7 +1073,7 @@ window.loadAiSales = async function () {
 									<h3>
 										${escapeHtml(
 											company.name ||
-											'Unknown company'
+											researchTr('unknown_company', 'Unknown company')
 										)}
 									</h3>
 
@@ -1147,8 +1123,7 @@ window.loadAiSales = async function () {
 
 									<div class="bubble bubble-info">
 										${escapeHtml(
-											company.source_type ||
-											'DISCOVERY'
+											aiSalesEnumLabel('source_type_', company.source_type || 'DISCOVERY')
 										)}
 									</div>
 
@@ -1156,7 +1131,7 @@ window.loadAiSales = async function () {
 										company.suggested_by_user
 											? `
 												<div class="bubble bubble-warning">
-													Suggested
+													${escapeHtml(researchTr('suggested', 'Suggested'))}
 												</div>
 											`
 											: ''
@@ -1192,7 +1167,7 @@ window.loadAiSales = async function () {
 												target="_blank"
 												rel="noopener noreferrer"
 											>
-												Website
+												${escapeHtml(researchTr('website_label', 'Website'))}
 											</a>
 										`
 										: ''
@@ -1209,7 +1184,7 @@ window.loadAiSales = async function () {
 												target="_blank"
 												rel="noopener noreferrer"
 											>
-												Source
+												${escapeHtml(researchTr('source_label', 'Source'))}
 											</a>
 										`
 										: ''
@@ -1220,7 +1195,7 @@ window.loadAiSales = async function () {
 									class="button-style-agree ai-sales-add-prospect-btn"
 									data-prospect-index="${index}"
 								>
-									Add prospect
+									${escapeHtml(researchTr('add_prospect', 'Add prospect'))}
 								</button>
 
 							</div>
@@ -1308,7 +1283,7 @@ window.loadAiSales = async function () {
 
 		} catch (error) {
 			throw new Error(
-				`Server returned HTTP ${response.status} instead of JSON.`
+				researchTr('server_http_error', 'Server returned HTTP {status} instead of JSON.').replace('{status}', response.status)
 			);
 		}
 
@@ -1319,7 +1294,7 @@ window.loadAiSales = async function () {
 		) {
 			throw new Error(
 				data.message ||
-					'Could not search company contacts.'
+					researchTr('could_not_search_contacts', 'Could not search company contacts.')
 			);
 		}
 
@@ -1371,7 +1346,7 @@ window.loadAiSales = async function () {
 
 		} catch (error) {
 			throw new Error(
-				`Server returned HTTP ${response.status} instead of JSON.`
+				researchTr('server_http_error', 'Server returned HTTP {status} instead of JSON.').replace('{status}', response.status)
 			);
 		}
 
@@ -1382,7 +1357,7 @@ window.loadAiSales = async function () {
 		) {
 			throw new Error(
 				data.message ||
-					'Could not qualify company.'
+					researchTr('could_not_qualify_company', 'Could not qualify company.')
 			);
 		}
 
@@ -1438,7 +1413,7 @@ window.loadAiSales = async function () {
 
 		} catch (error) {
 			throw new Error(
-				`Server returned HTTP ${response.status} instead of JSON.`
+				researchTr('server_http_error', 'Server returned HTTP {status} instead of JSON.').replace('{status}', response.status)
 			);
 		}
 
@@ -1449,7 +1424,7 @@ window.loadAiSales = async function () {
 		) {
 			throw new Error(
 				data.message ||
-					'Could not research company.'
+					researchTr('could_not_research_company', 'Could not research company.')
 			);
 		}
 
@@ -2963,7 +2938,7 @@ window.loadAiSales = async function () {
 
 		button.disabled = true;
 		button.textContent =
-			'Adding...';
+			researchTr('adding', 'Adding...');
 
 
 		try {
@@ -3005,7 +2980,7 @@ window.loadAiSales = async function () {
 			if (!data.success) {
 				throw new Error(
 					data.message ||
-						'Could not add prospect.'
+						researchTr('could_not_add_prospect', 'Could not add prospect.')
 				);
 			}
 
@@ -3023,8 +2998,8 @@ window.loadAiSales = async function () {
 
 			button.textContent =
 				created
-					? 'Added'
-					: 'Already added';
+					? researchTr('added', 'Added')
+					: researchTr('already_added', 'Already added');
 
 			button.disabled =
 				true;
@@ -3042,7 +3017,7 @@ window.loadAiSales = async function () {
 
 
 			button.textContent =
-				'Researching...';
+				researchTr('researching', 'Researching...');
 
 
 			renderResearchProcessing();
@@ -3054,7 +3029,7 @@ window.loadAiSales = async function () {
 
 
 				button.textContent =
-					'Added';
+					researchTr('added', 'Added');
 
 
 				await fetchAndRenderCompanies();
@@ -3067,7 +3042,7 @@ window.loadAiSales = async function () {
 
 
 				button.textContent =
-					'Added · Research failed';
+					researchTr('added_research_failed', 'Added · Research failed');
 
 
 				await fetchAndRenderCompanies();
@@ -3081,7 +3056,7 @@ window.loadAiSales = async function () {
 
 			alert(
 				error.message ||
-					'Could not add prospect.'
+					researchTr('could_not_add_prospect', 'Could not add prospect.')
 			);
 
 			button.disabled =
@@ -3268,20 +3243,47 @@ window.loadAiSales = async function () {
 		return safeResearchSourceUrl(`https://${trimmed}`);
 	}
 
-	function renderResearchSourceLink(value, iconOnly = false) {
-		const safeUrl = safeResearchSourceUrl(value);
-		const domain = researchSourceDomain(value);
-		if (!safeUrl || !domain) {
-			return '';
+	// Compact numbered source references: each unique
+	// source is listed once in the Sources section and
+	// claims/fields cite it as [n] instead of repeating
+	// identical source chips/icons per row.
+	function renderResearchSourceRefs(company, entry) {
+		const sources = (researchViewModel(company).sources || [])
+			.filter(source => safeResearchSourceUrl(source.url));
+		const numberById = new Map(
+			sources.map((source, index) => [source.id, index + 1])
+		);
+		const numberByUrl = new Map(
+			sources.map((source, index) => [
+				safeResearchSourceUrl(source.url), index + 1
+			])
+		);
+		const numbers = [];
+		(entry.source_ids || []).forEach(id => {
+			const number = numberById.get(id);
+			if (number && !numbers.includes(number)) {
+				numbers.push(number);
+			}
+		});
+		if (numbers.length === 0) {
+			(entry.source_urls || []).forEach(url => {
+				const number = numberByUrl.get(
+					safeResearchSourceUrl(url)
+				);
+				if (number && !numbers.includes(number)) {
+					numbers.push(number);
+				}
+			});
 		}
-		const label = `${researchTr(
-			'open_source',
-			'Open source'
-		)}: ${domain}`;
-		if (iconOnly) {
-			return `<a class="ai-sales-research-source-icon" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" aria-label="${escapeHtml(label)}" title="${escapeHtml(domain)}">${researchIcon('external')}</a>`;
-		}
-		return `<a class="ai-sales-research-source-chip" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" aria-label="${escapeHtml(label)}" title="${escapeHtml(safeUrl)}">${researchIcon('link')}<span>${escapeHtml(domain)}</span>${researchIcon('external')}</a>`;
+		return numbers.map(number => {
+			const source = sources[number - 1];
+			const domain = researchSourceDomain(source.url);
+			const label = `${researchTr(
+				'open_source',
+				'Open source'
+			)} ${number}: ${domain}`;
+			return `<sup class="ai-sales-research-source-ref"><a href="${escapeHtml(safeResearchSourceUrl(source.url))}" target="_blank" rel="noopener noreferrer" aria-label="${escapeHtml(label)}" title="${escapeHtml(domain)}">[${number}]</a></sup>`;
+		}).join('');
 	}
 
 	function researchStateIndicator(state, strength) {
@@ -3361,19 +3363,9 @@ window.loadAiSales = async function () {
 		return key ? researchTr(key, text) : text;
 	}
 
-	// One claim row.  Source chips resolve through the
-	// canonical registry and each source is shown once
-	// across all claims (shownSourceIds).
-	function renderResearchClaimItem(company, claim, shownSourceIds) {
-		const sourceLinks = researchEntrySourceUrls(company, claim)
-			.filter(url => {
-				if (shownSourceIds.has(url)) return false;
-				shownSourceIds.add(url);
-				return true;
-			})
-			.map(url => renderResearchSourceLink(url))
-			.filter(Boolean)
-			.join('');
+	// One claim row with compact numbered source refs.
+	function renderResearchClaimItem(company, claim) {
+		const sourceLinks = renderResearchSourceRefs(company, claim);
 		const fieldLabel = RESEARCH_IDENTITY_FIELDS.includes(claim.field)
 			? researchIdentityFieldLabel(claim.field)
 			: '';
@@ -3396,13 +3388,12 @@ window.loadAiSales = async function () {
 			label: researchTr('state_' + status, status),
 			items: (vm.claims && vm.claims[status]) || []
 		}));
-		const shownSourceIds = new Set();
 		const sections = groups
 			.filter(group => group.items.length > 0)
 			.map(group => `
 					<div class="ai-sales-research-claim-group is-${group.status}">
 						<h4>${escapeHtml(group.label)}<span class="ai-sales-research-count">${group.items.length}</span></h4>
-						<ul class="ai-sales-research-claim-list">${group.items.map(claim => renderResearchClaimItem(company, claim, shownSourceIds)).join('')}</ul>
+						<ul class="ai-sales-research-claim-list">${group.items.map(claim => renderResearchClaimItem(company, claim)).join('')}</ul>
 					</div>`);
 		if (sections.length === 0) return '';
 		return `
@@ -3418,7 +3409,7 @@ window.loadAiSales = async function () {
 		const sources = (researchViewModel(company).sources || [])
 			.filter(source => safeResearchSourceUrl(source.url));
 		if (sources.length === 0) return '';
-		const items = sources.map(source => {
+		const items = sources.map((source, sourceIndex) => {
 			const meta = [
 				source.source_type ? researchTr(
 					'source_' + String(source.source_type).toLowerCase(),
@@ -3436,7 +3427,7 @@ window.loadAiSales = async function () {
 			return `
 					<li>
 						<a class="ai-sales-research-evidence-link" href="${escapeHtml(safeResearchSourceUrl(source.url))}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(source.url)}">
-							${researchIcon('link')}
+							<span class="ai-sales-research-source-number" aria-hidden="true">${sourceIndex + 1}.</span>
 							<span class="ai-sales-research-evidence-text">
 								<span class="ai-sales-research-evidence-title">${escapeHtml(title)}</span>
 								${meta.length > 0 ? `<small>${escapeHtml(meta.join(' · '))}</small>` : ''}
@@ -3456,6 +3447,50 @@ window.loadAiSales = async function () {
 		const translations =
 			window.__aiSalesResearchTranslations || {};
 		return translations[key] || fallback;
+	}
+
+	// Dynamic enum values (market, language, lead
+	// stage/source, contact/conversation/message
+	// status, channel, direction, sender, source
+	// type): localized label when known, original
+	// value otherwise so new server values stay
+	// visible instead of blank.
+	function aiSalesEnumLabel(prefix, value) {
+		const original = String(value ?? '').trim();
+		const normalized = original
+			.toLowerCase()
+			.replace(/[^a-z0-9]+/g, '_')
+			.replace(/^_+|_+$/g, '');
+		if (!normalized) return original;
+		return researchTr(
+			prefix + normalized,
+			original.replaceAll('_', ' ')
+		);
+	}
+
+	// Static sidebar / empty-state labels from
+	// ai-sales.php, set once translations arrive.
+	function applyAiSalesStaticLabels() {
+		if (searchCompanyField) {
+			searchCompanyField.placeholder =
+				researchTr('search_company', 'Search company') +
+				'...';
+			searchCompanyField.title =
+				researchTr('search_company', 'Search company');
+		}
+		if (openProspectSearchBtn) {
+			openProspectSearchBtn.textContent =
+				researchTr('find_prospects', 'Find prospects');
+		}
+		const emptyHint = document.getElementById(
+			'ai-sales-empty-hint'
+		);
+		if (emptyHint) {
+			emptyHint.textContent = researchTr(
+				'select_company_hint',
+				'Select a company to view its sales information.'
+			);
+		}
 	}
 
 	function rememberResearchTranslations(data) {
@@ -3517,10 +3552,7 @@ window.loadAiSales = async function () {
 					entry.field !== 'description'
 			)
 			.map(entry => {
-				const sourceLinks = researchEntrySourceUrls(company, entry)
-					.map(url => renderResearchSourceLink(url, true))
-					.filter(Boolean)
-					.join('');
+				const sourceLinks = renderResearchSourceRefs(company, entry);
 				const wide =
 					entry.field === 'business_activity'
 						? ' is-wide'
@@ -3557,13 +3589,12 @@ window.loadAiSales = async function () {
 		if (!attempt || !hasPreviousVerifiedResearch(company)) {
 			return '';
 		}
-		const shownSourceIds = new Set();
 		const findings = [
 			...((attempt.claims && attempt.claims.verified) || []),
 			...((attempt.claims && attempt.claims.inferred) || [])
 		];
 		const findingItems = findings
-			.map(claim => renderResearchClaimItem(company, claim, shownSourceIds))
+			.map(claim => renderResearchClaimItem(company, claim))
 			.join('');
 		const unknownItems = (attempt.unknowns || [])
 			.map(unknown => researchUnknownText(unknown))
@@ -3753,7 +3784,7 @@ window.loadAiSales = async function () {
 					data = JSON.parse(responseText);
 				} catch (error) {
 					throw new Error(
-						`Server returned HTTP ${response.status} instead of JSON.`
+						researchTr('server_http_error', 'Server returned HTTP {status} instead of JSON.').replace('{status}', response.status)
 					);
 				}
 				if (!response.ok || !data.success) {
@@ -4378,7 +4409,7 @@ window.loadAiSales = async function () {
 												color: var(--max-blue);
 											"
 										>
-											${escapeHtml(company.market)}
+											${escapeHtml(aiSalesEnumLabel('market_', company.market))}
 										</span>
 									`
 									: ''
@@ -4418,7 +4449,7 @@ window.loadAiSales = async function () {
 							${escapeHtml(
 								stripHtmlTags(
 									company.description ||
-									'No description available.'
+								researchTr('no_description', 'No description available.')
 								)
 							)}
 						</p>
@@ -4454,17 +4485,19 @@ window.loadAiSales = async function () {
 						</h3>
 
 						<div class="ai-sales-info-row">
-							<span>Market</span>
+							<span>${escapeHtml(researchTr('market_label', 'Market'))}</span>
 
 							<strong>
 								${escapeHtml(
-									company.market || '-'
+									company.market
+										? aiSalesEnumLabel('market_', company.market)
+										: '-'
 								)}
 							</strong>
 						</div>
 
 						<div class="ai-sales-info-row">
-							<span>Country</span>
+							<span>${escapeHtml(researchTr('field_country', 'Country'))}</span>
 
 							<strong>
 								${escapeHtml(
@@ -4474,7 +4507,7 @@ window.loadAiSales = async function () {
 						</div>
 
 						<div class="ai-sales-info-row">
-							<span>City</span>
+							<span>${escapeHtml(researchTr('field_city', 'City'))}</span>
 
 							<strong>
 								${escapeHtml(
@@ -4484,7 +4517,7 @@ window.loadAiSales = async function () {
 						</div>
 
 						<div class="ai-sales-info-row">
-							<span>Industry</span>
+							<span>${escapeHtml(researchTr('field_industry', 'Industry'))}</span>
 
 							<strong>
 								${escapeHtml(
@@ -4494,21 +4527,25 @@ window.loadAiSales = async function () {
 						</div>
 
 						<div class="ai-sales-info-row">
-							<span>Language</span>
+							<span>${escapeHtml(researchTr('field_language', 'Language'))}</span>
 
 							<strong>
 								${escapeHtml(
-									company.language || '-'
+									company.language
+										? aiSalesEnumLabel('language_', company.language)
+										: '-'
 								)}
 							</strong>
 						</div>
 
 						<div class="ai-sales-info-row">
-							<span>Source</span>
+							<span>${escapeHtml(researchTr('source_label', 'Source'))}</span>
 
 							<strong>
 								${escapeHtml(
-									company.source || '-'
+									company.source
+										? aiSalesEnumLabel('source_type_', company.source)
+										: '-'
 								)}
 							</strong>
 						</div>
@@ -4521,7 +4558,7 @@ window.loadAiSales = async function () {
 						id="ai-sales-contacts"
 					>
 						<p>
-							Loading contacts...
+							${escapeHtml(researchTr('loading_contacts', 'Loading contacts...'))}
 						</p>
 					</section>
 
@@ -4531,7 +4568,7 @@ window.loadAiSales = async function () {
 						id="ai-sales-leads"
 					>
 						<p>
-							Loading sales opportunity...
+							${escapeHtml(researchTr('loading_opportunity', 'Loading sales opportunity...'))}
 						</p>
 					</section>
 
@@ -4650,9 +4687,7 @@ window.loadAiSales = async function () {
 						researchResult.deferred_stages.length > 0
 					) {
 						alert(
-							'Research completed, but these stages were deferred to stay within the time budget: ' +
-							researchResult.deferred_stages.join(', ') +
-							'. They were not marked failed and can be retried from their cards.'
+							researchTr('research_deferred', 'Research completed, but these stages were deferred to stay within the time budget: {stages}. They were not marked failed and can be retried from their cards.').replace('{stages}', researchResult.deferred_stages.join(', '))
 						);
 					}
 
@@ -4721,7 +4756,7 @@ window.loadAiSales = async function () {
 					true;
 
 				qualificationButton.textContent =
-					'Qualifying...';
+					researchTr('qualifying', 'Qualifying...');
 
 
 				const qualificationContainer =
@@ -4735,19 +4770,14 @@ window.loadAiSales = async function () {
 						<div class="ai-sales-processing">
 							<img
 								src="images/sys-img/loading2.gif"
-								alt="Processing"
+								alt="${escapeHtml(researchTr('processing_alt', 'Processing'))}"
 								class="ai-sales-processing-gif"
 							>
 
 							<div>
-								<strong>
-									Qualifying company...
-								</strong>
+								<strong>${escapeHtml(researchTr('qualifying_company', 'Qualifying company...'))}</strong>
 
-								<p>
-									AI is evaluating the company as
-									a potential AllStockControl prospect.
-								</p>
+							<p>${escapeHtml(researchTr('qualifying_text', 'AI is evaluating the company as a potential AllStockControl prospect.'))}</p>
 							</div>
 						</div>
 					`;
@@ -4843,7 +4873,7 @@ window.loadAiSales = async function () {
 		}
 
 		leadsContainer.innerHTML = `
-			<p>Loading sales opportunity...</p>
+			<p>${escapeHtml(researchTr('loading_opportunity', 'Loading sales opportunity...'))}</p>
 		`;
 
 		try {
@@ -4887,7 +4917,7 @@ window.loadAiSales = async function () {
 						</span>
 					</h3>
 
-					<p>No sales opportunity found.</p>
+					<p>${escapeHtml(researchTr('no_opportunity', 'No sales opportunity found.'))}</p>
 				`;
 
 				return;
@@ -4919,7 +4949,7 @@ window.loadAiSales = async function () {
 				${data.data.map(lead => `
 					<div class="ai-sales-lead">
 						<div class="ai-sales-info-row">
-							<span>Stage</span>
+							<span>${escapeHtml(researchTr('stage_label', 'Stage'))}</span>
 
 							<div
 								class="${getBubbleClass(
@@ -4927,13 +4957,16 @@ window.loadAiSales = async function () {
 								)}"
 							>
 								${escapeHtml(
-									lead.stage || 'NEW'
+									aiSalesEnumLabel(
+										'lead_stage_',
+										lead.stage || 'NEW'
+									)
 								)}
 							</div>
 						</div>
 
 						<div class="ai-sales-info-row">
-							<span>Score</span>
+							<span>${escapeHtml(researchTr('qualification_score', 'Score'))}</span>
 
 							<strong>
 								${Number(
@@ -4943,17 +4976,19 @@ window.loadAiSales = async function () {
 						</div>
 
 						<div class="ai-sales-info-row">
-							<span>Source</span>
+							<span>${escapeHtml(researchTr('source_label', 'Source'))}</span>
 
 							<strong>
 								${escapeHtml(
-									lead.source || '-'
+									lead.source
+										? aiSalesEnumLabel('lead_source_', lead.source)
+										: '-'
 								)}
 							</strong>
 						</div>
 
 						<div class="ai-sales-info-row">
-							<span>Next action</span>
+							<span>${escapeHtml(researchTr('next_action', 'Next action'))}</span>
 
 							<div class="ai-sales-info-value">
 								${escapeHtml(
@@ -4963,7 +4998,7 @@ window.loadAiSales = async function () {
 						</div>
 
 						<div class="ai-sales-info-row">
-							<span>Last contact</span>
+							<span>${escapeHtml(researchTr('last_contact', 'Last contact'))}</span>
 
 							<div class="ai-sales-info-value">
 								${escapeHtml(
@@ -4976,7 +5011,7 @@ window.loadAiSales = async function () {
 							lead.score_reason
 								? `
 									<div class="ai-sales-info-row">
-										<span>Score reason</span>
+										<span>${escapeHtml(researchTr('score_reason', 'Score reason'))}</span>
 
 										<div class="ai-sales-info-value">
 											${escapeHtml(
@@ -4992,7 +5027,7 @@ window.loadAiSales = async function () {
 							lead.ai_summary
 								? `
 									<div class="ai-sales-info-row">
-										<span>AI Summary</span>
+										<span>${escapeHtml(researchTr('ai_summary', 'AI Summary'))}</span>
 
 										<div class="ai-sales-info-value">
 											${escapeHtml(
@@ -5054,7 +5089,7 @@ window.loadAiSales = async function () {
 				</h3>
 
 				<p style="color:red;">
-					Error loading sales opportunity.
+					${escapeHtml(researchTr('error_loading_opportunity', 'Error loading sales opportunity.'))}
 				</p>
 			`;
 		}
@@ -5075,7 +5110,7 @@ window.loadAiSales = async function () {
 		}
 
 		conversationsContainer.innerHTML = `
-			<p>Loading conversations...</p>
+			<p>${escapeHtml(researchTr('loading_conversations', 'Loading conversations...'))}</p>
 		`;
 
 		try {
@@ -5112,13 +5147,11 @@ window.loadAiSales = async function () {
 								<path d="M14 9h3a3 3 0 0 1 3 3v2.5a3 3 0 0 1-3 3h-1l-3 2v-2"></path>
 								<path d="M8 9.5h5"></path>
 							</svg>
-							Conversations
-						</span>
+							${escapeHtml(researchTr('conversations', 'Conversations'))}
+</span>
 					</h3>
 
-					<p>
-						No conversations found.
-					</p>
+					<p>${escapeHtml(researchTr('no_conversations', 'No conversations found.'))}</p>
 				`;
 
 				return;
@@ -5144,8 +5177,8 @@ window.loadAiSales = async function () {
 
 							<path d="M17 9h1a3 3 0 0 1 3 3v3a3 3 0 0 1-3 3h-1v2l-3-2"></path>
 						</svg>
-						Conversations
-					</span>
+						${escapeHtml(researchTr('conversations', 'Conversations'))}
+</span>
 				</h3>
 
 				${data.data.map(conversation => `
@@ -5176,8 +5209,10 @@ window.loadAiSales = async function () {
 										)}"
 									>
 										${escapeHtml(
-											conversation.status || '-'
-										)}
+										conversation.status
+											? aiSalesEnumLabel('conversation_status_', conversation.status)
+											: '-'
+									)}
 									</div>
 								</div>
 								<div class="inline-group">
@@ -5186,8 +5221,10 @@ window.loadAiSales = async function () {
 										)}"
 									>
 										${escapeHtml(
-											conversation.channel || '-'
-										)}
+										conversation.channel
+											? aiSalesEnumLabel('channel_', conversation.channel)
+											: '-'
+									)}
 									</div>
 								
 									<small>
@@ -5205,7 +5242,7 @@ window.loadAiSales = async function () {
 												<path d="M16 3.5v3"></path>
 												<path d="M4 9.5h16"></path>
 											</svg>
-											Started: 
+											${escapeHtml(researchTr('started_label', 'Started'))}:
 											${escapeHtml(
 												conversation.started_at || '-'
 											)}
@@ -5220,7 +5257,7 @@ window.loadAiSales = async function () {
 									data-conversation-id="${Number(conversation.conversation_id)}"
 									style="display: none;"
 								>
-									Mark as unread
+									${escapeHtml(researchTr('mark_as_unread', 'Mark as unread'))}
 								</button>
 							</div>
 						</div>
@@ -5265,7 +5302,7 @@ window.loadAiSales = async function () {
 
 							if (!response.ok || !result.success) {
 								throw new Error(
-									result.message || 'Read update failed.'
+									result.message || researchTr('read_update_failed', 'Read update failed.')
 								);
 							}
 
@@ -5303,10 +5340,10 @@ window.loadAiSales = async function () {
 			);
 
 			conversationsContainer.innerHTML = `
-				<h3>Conversations</h3>
+				<h3>${escapeHtml(researchTr('conversations', 'Conversations'))}</h3>
 
 				<p style="color:red;">
-					Error loading conversations.
+					${escapeHtml(researchTr('error_loading_conversations', 'Error loading conversations.'))}
 				</p>
 			`;
 		}
@@ -5352,7 +5389,7 @@ window.loadAiSales = async function () {
 		) + 1;
 		window.__aiSalesLoadSeq[conversationId] = loadSeq;
 
-		if (!messagesContainer.children.length) messagesContainer.innerHTML = '<p>Loading messages...</p>';
+		if (!messagesContainer.children.length) messagesContainer.innerHTML = `<p>${escapeHtml(researchTr('loading_messages', 'Loading messages...'))}</p>`;
 
 		try {
 			const response = await fetch(
@@ -5395,11 +5432,9 @@ window.loadAiSales = async function () {
 			) {
 				if (!messagesContainer.isConnected || document.getElementById(`ai-sales-messages-${conversationId}`) !== messagesContainer) return;
 				messagesContainer.innerHTML = `
-					<h4>Messages</h4>
+					<h4>${escapeHtml(researchTr('messages', 'Messages'))}</h4>
 
-					<p>
-						No messages found.
-					</p>
+					<p>${escapeHtml(researchTr('no_messages', 'No messages found.'))}</p>
 				`;
 
 				return;
@@ -5415,7 +5450,7 @@ window.loadAiSales = async function () {
 				latestMessage.direction === 'INBOUND' &&
 				latestMessage.status === 'RECEIVED';
 
-			let contactName = 'CONTACT';
+			let contactName = researchTr('contact_label', 'CONTACT');
 
 			if (Number(salesContactId) > 0) {
 				try {
@@ -5444,7 +5479,7 @@ window.loadAiSales = async function () {
 			if (window.__aiSalesLoadSeq?.[conversationId] !== loadSeq || !messagesContainer.isConnected) return;
 			if (messagesContainer.querySelector('.ai-sales-draft-editor') || window.__aiSalesActiveRegen?.has(Number(conversationId))) { window.__aiSalesPendingRefresh = window.__aiSalesPendingRefresh || new Set(); window.__aiSalesPendingRefresh.add(Number(conversationId)); return; }
 			messagesContainer.innerHTML = `
-				<h4>Messages</h4>
+				<h4>${escapeHtml(researchTr('messages', 'Messages'))}</h4>
 
 				${data.data.map((message, index) => `
 					<div
@@ -5506,17 +5541,19 @@ window.loadAiSales = async function () {
 									${escapeHtml(
 										message.sender_type === 'CONTACT'
 											? contactName
-											: (message.sender_type || 'Unknown')
+											: (message.sender_type
+											? aiSalesEnumLabel('sender_type_', message.sender_type)
+											: researchTr('unknown_sender', 'Unknown'))
 									)}
 								</strong>
 
 								<div class="ai-sales-message-badges">
 									<span class="${getBubbleClass(message.direction)}">
-										${escapeHtml(message.direction || '-')}
+										${escapeHtml(message.direction ? aiSalesEnumLabel('direction_', message.direction) : '-')}
 									</span>
 
 									<span class="${getBubbleClass(message.status)}">
-										${escapeHtml(message.status || 'DRAFT')}
+										${escapeHtml(aiSalesEnumLabel('message_status_', message.status || 'DRAFT'))}
 									</span>
 								</div>
 
@@ -5552,7 +5589,7 @@ window.loadAiSales = async function () {
 													<path d="M18 12l.7 2.1L21 15l-2.3.9L18 18l-.7-2.1L15 15l2.3-.9L18 12z"></path>
 													<path d="M6 13l.6 1.8L8.5 15.5l-1.9.7L6 18l-.6-1.8-1.9-.7 1.9-.7L6 13z"></path>
 												</svg>
-												AI generated
+												${escapeHtml(researchTr('ai_generated', 'AI generated'))}
 											</span>
 										`
 										: ''
@@ -5572,7 +5609,7 @@ window.loadAiSales = async function () {
 												>
 													<path d="M5 12l4 4L19 6"></path>
 												</svg>
-												Message sent
+												${escapeHtml(researchTr('message_sent', 'Message sent'))}
 											</span>
 										`
 										: ''
@@ -5665,7 +5702,7 @@ window.loadAiSales = async function () {
 												class="button-style-agree generate-ai-sales-reply-btn"
 												data-conversation-id="${conversationId}"
 											>
-												Generate AI reply
+												${escapeHtml(researchTr('generate_ai_reply', 'Generate AI reply'))}
 											</button>
 										</div>
 									`
@@ -5815,10 +5852,10 @@ window.loadAiSales = async function () {
 
 			if (window.__aiSalesLoadSeq?.[conversationId] !== loadSeq || !messagesContainer.isConnected || document.getElementById(`ai-sales-messages-${conversationId}`) !== messagesContainer || messagesContainer.querySelector('.ai-sales-draft-editor')) return;
 			messagesContainer.innerHTML = `
-				<h4>Messages</h4>
+				<h4>${escapeHtml(researchTr('messages', 'Messages'))}</h4>
 
 				<p style="color:red;">
-					Error loading messages.
+					${escapeHtml(researchTr('error_loading_messages', 'Error loading messages.'))}
 				</p>
 			`;
 		}
@@ -5835,7 +5872,7 @@ window.loadAiSales = async function () {
 
 		button.disabled = true;
 		button.textContent =
-			'Generating...';
+			researchTr('generating', 'Generating...');
 
 		try {
 			const formData =
@@ -5868,7 +5905,7 @@ window.loadAiSales = async function () {
 			if (!data.success) {
 				throw new Error(
 					data.message ||
-					'Could not generate AI sales reply.'
+					researchTr('could_not_generate_reply', 'Could not generate AI sales reply.')
 				);
 			}
 
@@ -5887,7 +5924,7 @@ window.loadAiSales = async function () {
 
 			alert(
 				error.message ||
-				'Error generating AI sales reply.'
+				researchTr('error_generating_reply', 'Error generating AI sales reply.')
 			);
 
 			button.disabled = false;
@@ -5907,7 +5944,7 @@ window.loadAiSales = async function () {
 			button.textContent;
 
 		button.disabled = true;
-		button.textContent = 'Approving...';
+		button.textContent = researchTr('approving', 'Approving...');
 
 		try {
 			const formData =
@@ -5939,7 +5976,7 @@ window.loadAiSales = async function () {
 			if (!data.success) {
 				throw new Error(
 					data.message ||
-					'Could not approve message.'
+					researchTr('could_not_approve', 'Could not approve message.')
 				);
 			}
 
@@ -5957,7 +5994,7 @@ window.loadAiSales = async function () {
 
 			alert(
 				error.message ||
-				'Error approving sales message.'
+				researchTr('error_approving', 'Error approving sales message.')
 			);
 
 			button.disabled = false;
@@ -5975,7 +6012,7 @@ window.loadAiSales = async function () {
 			button.textContent;
 
 		button.disabled = true;
-		button.textContent = 'Sending...';
+		button.textContent = researchTr('sending_label', 'Sending...');
 
 		try {
 			const formData =
@@ -6007,7 +6044,7 @@ window.loadAiSales = async function () {
 			if (!data.success) {
 				throw new Error(
 					data.message ||
-					'Could not send message.'
+					researchTr('could_not_send', 'Could not send message.')
 				);
 			}
 
@@ -6023,7 +6060,7 @@ window.loadAiSales = async function () {
 
 			alert(
 				error.message ||
-				'Error sending sales message.'
+				researchTr('error_sending', 'Error sending sales message.')
 			);
 
 			button.disabled = false;
@@ -6119,7 +6156,7 @@ window.loadAiSales = async function () {
 			</h3>
 
 			<p>
-				Loading contacts...
+				${escapeHtml(researchTr('loading_contacts', 'Loading contacts...'))}
 			</p>
 		`;
 
@@ -6176,9 +6213,9 @@ window.loadAiSales = async function () {
 										)}"
 									>
 										${escapeHtml(
-											contactSearchStatus.replace(
-												'_',
-												' '
+											aiSalesEnumLabel(
+												'contact_status_',
+												contactSearchStatus
 											)
 										)}
 									</span>
@@ -6194,7 +6231,7 @@ window.loadAiSales = async function () {
 							? `
 								<div class="ai-sales-contact-search-inline">
 									<strong>
-										Searching for additional contacts...
+										${escapeHtml(researchTr('searching_additional_contacts', 'Searching for additional contacts...'))}
 									</strong>
 								</div>
 							`
@@ -6208,7 +6245,7 @@ window.loadAiSales = async function () {
 							<strong class="ai-sales-contact-name">
 								${escapeHtml(
 									contact.full_name ||
-									'Unknown contact'
+									researchTr('unknown_contact', 'Unknown contact')
 								)}
 							</strong>
 
@@ -6295,7 +6332,7 @@ window.loadAiSales = async function () {
 								contact.source_url
 									? `
 										<p class="ai-sales-contact-source">
-											Source:
+											${escapeHtml(researchTr('source_label', 'Source'))}:
 
 											<a
 												href="${escapeHtml(
@@ -6305,8 +6342,7 @@ window.loadAiSales = async function () {
 												rel="noopener noreferrer"
 											>
 												${escapeHtml(
-													contact.source_type ||
-													'WEB'
+													aiSalesEnumLabel('source_type_', contact.source_type || 'WEB')
 												)}
 											</a>
 										</p>
@@ -6319,7 +6355,7 @@ window.loadAiSales = async function () {
 								contact.is_primary
 									? `
 										<div class="bubble bubble-success">
-											Primary contact
+											${escapeHtml(researchTr('primary_contact', 'Primary contact'))}
 										</div>
 									`
 									: ''
@@ -6349,12 +6385,12 @@ window.loadAiSales = async function () {
 						</span>
 
 						<span class="bubble bubble-neutral">
-							WAITING
+							${escapeHtml(researchTr('contact_status_waiting', 'WAITING'))}
 						</span>
 					</div>
 
 					<p class="ai-sales-contact-search-message">
-						Company qualification must be completed first.
+						${escapeHtml(researchTr('contact_qualification_first', 'Company qualification must be completed first.'))}
 					</p>
 				`;
 
@@ -6377,7 +6413,7 @@ window.loadAiSales = async function () {
 								contactSearchStatus
 							)}"
 						>
-							SEARCHING
+							${escapeHtml(researchTr('contact_status_searching', 'SEARCHING'))}
 						</span>
 					</div>
 
@@ -6385,19 +6421,14 @@ window.loadAiSales = async function () {
 					<div class="ai-sales-processing">
 						<img
 							src="images/sys-img/loading2.gif"
-							alt="Processing"
+							alt="${escapeHtml(researchTr('processing_alt', 'Processing'))}"
 							class="ai-sales-processing-gif"
 						>
 
 						<div>
-							<strong>
-								Searching for contacts...
-							</strong>
+							<strong>${escapeHtml(researchTr('searching_contacts', 'Searching for contacts...'))}</strong>
 
-							<p>
-								AI is looking for relevant
-								company contacts.
-							</p>
+							<p>${escapeHtml(researchTr('searching_contacts_hint', 'AI is looking for relevant company contacts.'))}</p>
 						</div>
 					</div>
 				`;
@@ -6421,13 +6452,13 @@ window.loadAiSales = async function () {
 								contactSearchStatus
 							)}"
 						>
-							FAILED
+							${escapeHtml(researchTr('contact_status_failed', 'FAILED'))}
 						</span>
 					</div>
 
 
 					<p class="ai-sales-contact-search-message">
-						Contact search could not be completed.
+						${escapeHtml(researchTr('contact_search_failed', 'Contact search could not be completed.'))}
 					</p>
 
 
@@ -6436,7 +6467,7 @@ window.loadAiSales = async function () {
 						class="button-style-agree"
 						data-find-contacts-company-id="${salesCompanyId}"
 					>
-						Retry contact search
+						${escapeHtml(researchTr('retry_contact_search', 'Retry contact search'))}
 					</button>
 				`;
 
@@ -6454,7 +6485,7 @@ window.loadAiSales = async function () {
 							true;
 
 						retryButton.textContent =
-							'Searching...';
+							researchTr('searching', 'Searching...');
 
 
 						try {
@@ -6520,13 +6551,13 @@ window.loadAiSales = async function () {
 								contactSearchStatus
 							)}"
 						>
-							NOT FOUND
+							${escapeHtml(researchTr('contact_status_not_found', 'NOT FOUND'))}
 						</span>
 					</div>
 
 
 					<p class="ai-sales-contact-search-message">
-						No verified relevant contacts were found.
+						${escapeHtml(researchTr('no_contacts_found_msg', 'No verified relevant contacts were found.'))}
 					</p>
 
 
@@ -6534,7 +6565,7 @@ window.loadAiSales = async function () {
 						company.contact_searched_at
 							? `
 								<p class="ai-sales-contact-search-date">
-									Searched:
+									${escapeHtml(researchTr('searched_label', 'Searched'))}:
 									${escapeHtml(
 										company.contact_searched_at
 									)}
@@ -6577,15 +6608,13 @@ window.loadAiSales = async function () {
 								contactSearchStatus
 							)}"
 						>
-							SKIPPED
+							${escapeHtml(researchTr('contact_status_skipped', 'SKIPPED'))}
 						</span>
 					</div>
 
 
 					<p class="ai-sales-contact-search-message">
-						Automatic contact search was skipped
-						because the company received a LOW
-						qualification.
+						${escapeHtml(researchTr('contact_skipped_low', 'Automatic contact search was skipped because the company received a LOW qualification.'))}
 					</p>
 				`;
 
@@ -6618,13 +6647,13 @@ window.loadAiSales = async function () {
 							contactSearchStatus
 						)}"
 					>
-						PENDING
-					</span>
+						${escapeHtml(researchTr('contact_status_pending', 'PENDING'))}
+</span>
 				</div>
 
 
 				<p class="ai-sales-contact-search-message">
-					Waiting for automatic contact search.
+					${escapeHtml(researchTr('waiting_contact_search', 'Waiting for automatic contact search.'))}
 				</p>
 			`;
 
@@ -6641,7 +6670,7 @@ window.loadAiSales = async function () {
 				</h3>
 
 				<p style="color:red;">
-					Error loading contacts.
+					${escapeHtml(researchTr('error_loading_contacts', 'Error loading contacts.'))}
 				</p>
 			`;
 		}
@@ -6677,6 +6706,7 @@ window.loadAiSales = async function () {
 			rememberResearchTranslations(
 				data
 			);
+			applyAiSalesStaticLabels();
 
 			companyContainer.innerHTML = '';
 
@@ -6699,7 +6729,7 @@ window.loadAiSales = async function () {
 							</strong>
 
 							<p class="mini-title">
-								${escapeHtml(company.industry || 'Unknown industry')}
+								${escapeHtml(company.industry || researchTr('unknown_industry', 'Unknown industry'))}
 							</p>
 						</td>
 
@@ -6708,7 +6738,7 @@ window.loadAiSales = async function () {
 						</td>
 
 						<td align="center" style="width: calc(20% - 10px); padding-right: 10px;">
-							${escapeHtml(company.market || '-')}
+							${escapeHtml(company.market ? aiSalesEnumLabel('market_', company.market) : '-')}
 						</td>
 					`;
 					
@@ -6742,7 +6772,7 @@ window.loadAiSales = async function () {
 
 							if (!response.ok || !result.success) {
 								throw new Error(
-									result.message || 'Could not mark company as read.'
+									result.message || researchTr('could_not_mark_read', 'Could not mark company as read.')
 								);
 							}
 
@@ -6767,7 +6797,7 @@ window.loadAiSales = async function () {
 						text-align: center;
 						padding: 20px;
 					">
-						No sales companies found.
+						${escapeHtml(researchTr('no_sales_companies', 'No sales companies found.'))}
 					</p>
 				`;
 			}
@@ -6784,7 +6814,7 @@ window.loadAiSales = async function () {
 					color:red;
 					padding:20px;
 				">
-					Error loading sales companies.
+					${escapeHtml(researchTr('error_loading_companies', 'Error loading sales companies.'))}
 				</p>
 			`;
 		}

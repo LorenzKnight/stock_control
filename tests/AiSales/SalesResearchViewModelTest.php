@@ -43,11 +43,11 @@ final class SalesResearchViewModelTest extends TestCase
 		$this->assertSame('verified', $fields['city']['state']);
 		$this->assertSame('Santo Domingo', $fields['city']['value']);
 
-		// Duplicate activity/country claims collapse to one,
-		// strongest state kept; unknown city claim pruned.
+		// Claims repeating identity field values fold into
+		// the grid (presentation dedupe); unknown pruned.
 		$texts = array_column($vm['claims']['verified'], 'text');
 		$this->assertSame(
-			1,
+			0,
 			count(array_filter(
 				$texts,
 				static fn ($t) => stripos($t, 'distribution of auto parts') !== false
@@ -128,7 +128,7 @@ final class SalesResearchViewModelTest extends TestCase
 		// successful latest attempt.
 		$this->assertSame(
 			'last_successful',
-			$vm['claims']['verified'][0]['attempt']
+			$vm['last_successful_research']['fields']['verified_name']['attempt']
 		);
 		$codes = array_column($vm['diagnostics'], 'code');
 		$this->assertContains('name_mismatch', $codes);
@@ -228,13 +228,10 @@ final class SalesResearchViewModelTest extends TestCase
 			'index.example.com',
 			$nameSource['url']
 		);
-		// Duplicate variants resolved to the same single id.
-		$countryClaims = array_values(array_filter(
-			$vm['claims']['verified'],
-			static fn ($c) => $c['field'] === 'country'
-		));
-		$this->assertNotEmpty($countryClaims);
-		$this->assertCount(1, $countryClaims[0]['source_ids']);
+		// Duplicate variants resolved to the same single id;
+		// the country claim folds into the country field and
+		// its source reference survives there.
+		$this->assertCount(1, $fields['country']['source_ids']);
 		// Latest index 0 is its own namespace, not historical.
 		$latestByField = [];
 		foreach ($vm['latest_attempt']['fields'] as $entry) {
@@ -310,5 +307,56 @@ final class SalesResearchViewModelTest extends TestCase
 			'latest_attempt',
 			$vm['diagnostics'][0]['attempt']
 		);
+	}
+	public function testPresentationDedupeFoldsFieldClaimsAndNotice(): void
+	{
+		foreach (['rodasi', 'pro_american', 'onelux'] as $key) {
+			$vm = SalesResearchViewModel::fromCompany(
+				$this->fixture($key)
+			);
+			$fieldValues = [];
+			foreach ($vm['fields'] as $field) {
+				if ($field['value'] !== null) {
+					$fieldValues[] = strtolower($field['value']);
+				}
+			}
+			foreach ($vm['claims'] as $group) {
+				foreach ($group as $claim) {
+					$this->assertStringNotContainsString(
+						'could not be verified from the evidence and were removed',
+						$claim['text'],
+						$key . ': removed-claims notice is not an unknown'
+					);
+					if ($claim['status'] !== 'unknown') {
+						$this->assertNotContains(
+							strtolower(rtrim($claim['text'], '.')),
+							$fieldValues,
+							$key . ': claim repeats identity field: '
+								. $claim['text']
+						);
+					}
+				}
+			}
+			// Latest attempt never re-displays retained facts.
+			$shown = $fieldValues;
+			foreach ($vm['claims'] as $group) {
+				foreach ($group as $claim) {
+					$shown[] = strtolower($claim['text']);
+				}
+			}
+			foreach ($vm['latest_attempt']['claims'] ?? [] as $group) {
+				foreach ($group as $claim) {
+					$this->assertNotContains(
+						strtolower($claim['text']),
+						$shown,
+						$key . ': latest attempt repeats shown fact'
+					);
+				}
+			}
+			$this->assertSame(
+				count($vm['claims']['unknown']),
+				$vm['counts']['unknown']
+			);
+		}
 	}
 }

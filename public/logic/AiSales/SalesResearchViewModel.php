@@ -146,6 +146,16 @@ final class SalesResearchViewModel
 			$historicalIndexUrls
 		);
 
+		// Presentation de-duplication only: claims that merely
+		// repeat an identity field value (already shown in the
+		// grid/header) are folded into that field, keeping
+		// their source references; the generic removed-claims
+		// notice is not an unknown fact and leaves the count.
+		[$fields, $claims] = self::dedupePresentationClaims(
+			$fields,
+			$claims
+		);
+
 		$attempt = is_array($reconciled['latest_attempt'] ?? null)
 			? $reconciled['latest_attempt']
 			: null;
@@ -155,6 +165,13 @@ final class SalesResearchViewModel
 			$registerSource,
 			$latestIndexUrls
 		);
+		if ($latestAttempt !== null) {
+			$latestAttempt = self::dedupeLatestAttempt(
+				$latestAttempt,
+				$fields,
+				$claims
+			);
+		}
 		$diagnostics = self::shapeDiagnostics(
 			$reconciled,
 			$attempt
@@ -343,6 +360,139 @@ final class SalesResearchViewModel
 			$grouped[$claim['status']][] = $claim;
 		}
 		return $grouped;
+	}
+
+	private const REMOVED_CLAIMS_NOTICE =
+		'Some proposed claims could not be verified from the evidence and were removed.';
+
+	/**
+	 * Fold display-redundant claims into the identity field
+	 * they repeat.  Distinct facts are preserved; only the
+	 * presentation list shrinks, source ids merge into the
+	 * field so claim-to-source relationships survive.
+	 */
+	private static function dedupePresentationClaims(
+		array $fields,
+		array $claims
+	): array {
+		$fieldIndexByKey = [];
+		foreach ($fields as $index => $field) {
+			if (($field['value'] ?? null) !== null) {
+				$fieldIndexByKey[SalesResearchIdentity::dedupeKey(
+					(string)$field['value']
+				)] = $index;
+			}
+		}
+		foreach (['verified', 'inferred', 'unknown'] as $status) {
+			$kept = [];
+			foreach ($claims[$status] ?? [] as $claim) {
+				if ($claim['text'] === self::REMOVED_CLAIMS_NOTICE) {
+					continue;
+				}
+				$textKey = SalesResearchIdentity::dedupeKey(
+					$claim['text']
+				);
+				// "Verified city: Santo Domingo" repeats the
+				// city field value after its label.
+				$bareKey = preg_replace(
+					'/^verified [a-z ]+ /',
+					'',
+					$textKey
+				);
+				$match = $fieldIndexByKey[$textKey]
+					?? $fieldIndexByKey[$bareKey]
+					?? null;
+				if ($match !== null && $status !== 'unknown') {
+					$fields[$match]['source_ids'] = array_values(
+						array_unique(array_merge(
+							$fields[$match]['source_ids'],
+							$claim['source_ids']
+						))
+					);
+					continue;
+				}
+				$kept[] = $claim;
+			}
+			$claims[$status] = $kept;
+		}
+		return [$fields, $claims];
+	}
+
+	/**
+	 * The latest attempt must not re-display facts already
+	 * shown in the retained research above it; only what the
+	 * attempt adds (or still cannot confirm) is listed.
+	 */
+	private static function dedupeLatestAttempt(
+		array $latestAttempt,
+		array $fields,
+		array $claims
+	): array {
+		$shown = [];
+		foreach ($fields as $field) {
+			if (($field['value'] ?? null) !== null) {
+				$shown[SalesResearchIdentity::dedupeKey(
+					(string)$field['value']
+				)] = true;
+			}
+		}
+		foreach ($claims as $group) {
+			foreach ($group as $claim) {
+				$shown[SalesResearchIdentity::dedupeKey(
+					$claim['text']
+				)] = true;
+			}
+		}
+		foreach (['verified', 'inferred', 'unknown'] as $status) {
+			$latestAttempt['claims'][$status] = array_values(
+				array_filter(
+					$latestAttempt['claims'][$status] ?? [],
+					static function ($claim) use ($shown) {
+						if ($claim['text']
+							=== self::REMOVED_CLAIMS_NOTICE) {
+							return false;
+						}
+						$key = SalesResearchIdentity::dedupeKey(
+							$claim['text']
+						);
+						$bare = preg_replace(
+							'/^verified [a-z ]+ /',
+							'',
+							$key
+						);
+						if (isset($shown[$key])
+							|| isset($shown[$bare])) {
+							return false;
+						}
+						// Trading-name alias of the shown
+						// verified name (Onelux vs Oneluxcar)
+						// adds no new fact.
+						foreach (array_keys($shown) as $shownKey) {
+							if ($bare !== ''
+								&& (str_starts_with($shownKey, $bare)
+									|| str_starts_with($bare, $shownKey))
+								&& min(strlen($bare), strlen($shownKey)) >= 4) {
+								return false;
+							}
+						}
+						return true;
+					}
+				)
+			);
+		}
+		$latestAttempt['unknowns'] = array_values(array_filter(
+			$latestAttempt['unknowns'] ?? [],
+			static function ($unknown) use ($shown) {
+				$text = is_array($unknown)
+					? (string)($unknown['text'] ?? '')
+					: (string)$unknown;
+				return $text !== self::REMOVED_CLAIMS_NOTICE
+					&& !isset($shown[
+						SalesResearchIdentity::dedupeKey($text)
+					]);
+			}
+		));
+		return $latestAttempt;
 	}
 
 	private static function shapeLatestAttempt(
