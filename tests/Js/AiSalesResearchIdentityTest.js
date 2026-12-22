@@ -125,6 +125,22 @@ vm.runInContext(
 		city: 'Santiago',
 		identity_source: 'VERIFIED',
 		manually_verified_fields: '["city"]',
+		research_view_model: {
+			fields: [
+				{field:'verified_name',value:'ProAmerican, S.R.L.',state:'verified',strength:'official',source_ids:['src-1']},
+				{field:'country',value:'Dominican Republic',state:'verified',strength:'external',source_ids:[]},
+				{field:'city',value:'Santiago',state:'verified',strength:'manual',source_ids:[]},
+				{field:'industry',value:null,state:'unknown',strength:'unknown',source_ids:[]}
+			],
+			claims:{verified:[{field:'verified_name',text:'ProAmerican, S.R.L.',status:'verified',strength:'official',source_ids:['src-1','src-2'],attempt:'last_successful'}],inferred:[],unknown:[]},
+			sources:[
+				{id:'src-1',url:'https://official.example.com/proamerican',title:'Official profile',source_type:'official',page_kind:'about',corroborated:true},
+				{id:'src-2',url:'https://registry.example.com/proamerican',title:null,source_type:null,page_kind:null,corroborated:null}
+			],
+			latest_attempt:{status:'INSUFFICIENT_EVIDENCE',succeeded:false,attempted_at:'2026-12-21 12:00:00',fields:[],claims:{verified:[],inferred:[],unknown:[]},unknowns:['Legal identity not reconfirmed']},
+			qualification:{score:null,stale:false,latest_research_at:null},
+			diagnostics:[]
+		},
 		research_sources: JSON.stringify([
 			'https://official.example.com/proamerican'
 		]),
@@ -294,6 +310,17 @@ vm.runInContext(
 		country: 'Dominican Republic',
 		city: 'Santiago',
 		manually_verified_fields: '[]',
+		research_view_model: {
+			fields:[{field:'country',value:'Dominican Republic',state:'verified',strength:'official',source_ids:['src-2']}],
+			claims:{verified:[{field:'country',text:'Country: Dominican Republic',status:'verified',strength:'official',source_ids:['src-2'],attempt:'last_successful'}],inferred:[],unknown:[]},
+			sources:[
+				{id:'src-1',url:'https://directory.example.com/x',title:'Directory X',source_type:'external_search_result',page_kind:'search_result',corroborated:false},
+				{id:'src-2',url:'https://official.example.com/about',title:'About X',source_type:'official_website',page_kind:'about',corroborated:true}
+			],
+			latest_attempt:null,
+			qualification:{score:null,stale:false,latest_research_at:null},
+			diagnostics:[]
+		},
 		research_sources: JSON.stringify([
 			'https://directory.example.com/x',
 			'https://official.example.com/about'

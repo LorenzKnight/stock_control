@@ -1,0 +1,103 @@
+{
+  "_comment": "Sanitized production-derived shapes (PR #25 validation): duplicate claims/sources, contradictory unknowns, historical verified + insufficient latest attempt. Example domains only.",
+  "rodasi": {
+    "sales_company_id": 101, "company_name": "Rodasi", "website": "https://rodasi.example.com",
+    "research_status": "COMPLETED", "researched_at": "2026-12-22 09:09:36",
+    "verified_name": "Rodasi S.R.L.", "country": "Dominican Republic", "country_code": "DO",
+    "city": "Santo Domingo", "industry": "Automotive Parts Wholesale",
+    "business_activity": "distribution of auto parts", "language": "es",
+    "identity_source": "VERIFIED", "manually_verified_fields": "[]",
+    "qualification_score": 73, "qualification_level": "HIGH", "qualified_at": "2026-12-21 12:09:17",
+    "research_sources": "[\"https://www.rodasi.example.com/contacto/\", \"https://rodasi.example.com/contacto\"]",
+    "research_evidence": {
+      "identity_fields": [
+        {"field": "verified_name", "value": "Rodasi S.R.L.", "state": "verified", "strength": "official", "source_urls": ["https://rodasi.example.com/"]},
+        {"field": "country", "value": "Dominican Republic", "state": "verified", "strength": "official", "source_urls": ["https://rodasi.example.com/"]},
+        {"field": "city", "value": null, "state": "unknown", "strength": "none", "source_urls": []},
+        {"field": "business_activity", "value": "distribution of auto parts", "state": "verified", "strength": "official", "source_urls": ["https://rodasi.example.com/"]}
+      ],
+      "claims": [
+        {"field": "location", "text": "Verified city: Santo Domingo", "status": "verified", "strength": "official", "source_urls": ["https://www.rodasi.example.com/contacto/", "https://rodasi.example.com/contacto"]},
+        {"field": "business_activity", "text": "distribution of auto parts", "status": "verified", "strength": "official", "source_urls": ["https://rodasi.example.com/"]},
+        {"field": "business_activity", "text": "Distribution of auto parts.", "status": "verified", "strength": "official", "source_urls": ["https://www.rodasi.example.com/"]},
+        {"field": "country", "text": "Dominican Republic", "status": "verified", "strength": "official", "source_urls": ["https://rodasi.example.com/"]},
+        {"field": "country", "text": "Dominican Republic", "status": "inferred", "strength": "inferred", "source_urls": []},
+        {"field": "city", "text": "Verified city could not be established from the evidence.", "status": "unknown", "source_urls": []}
+      ],
+      "unknowns": ["Verified city could not be established from the evidence.", "Founding year could not be established.", "Founding year could not be established"],
+      "evidence": [
+        {"url": "https://rodasi.example.com/", "title": "Rodasi", "source_type": "official_website", "page_kind": "homepage"},
+        {"url": "https://www.rodasi.example.com/", "title": "Rodasi", "source_type": "official_website", "page_kind": "homepage"},
+        {"url": "https://rodasi.example.com/contacto", "title": "Contacto", "source_type": "official_website", "page_kind": "contact"}
+      ],
+      "diagnostics": {"gate_code": "research_completed", "ai_started": true, "ai_status": "completed"}
+    }
+  },
+  "pro_american": {
+    "sales_company_id": 102, "company_name": "Pro American", "website": "https://proamerican.example.com",
+    "research_status": "COMPLETED", "researched_at": "2026-12-22 09:14:43",
+    "verified_name": "Pro American VD SRL", "country": "Dominican Republic", "country_code": null,
+    "city": "Santo Domingo", "industry": "Automotive Parts Wholesale and Distribution",
+    "business_activity": "automotive parts distribution", "language": "es",
+    "identity_source": "VERIFIED", "manually_verified_fields": "[]",
+    "qualification_score": 88, "qualification_level": "HIGH", "qualified_at": "2026-12-21 12:09:23",
+    "research_sources": "[\"https://proamerican.example.com/\", \"https://proamerican.example.com/contacto/\"]",
+    "research_evidence": {
+      "identity_fields": [
+        {"field": "verified_name", "value": "Pro American VD SRL", "state": "verified", "strength": "official", "source_urls": ["https://proamerican.example.com/"]},
+        {"field": "country", "value": null, "state": "unknown", "strength": "none", "source_urls": []},
+        {"field": "city", "value": "Santo Domingo", "state": "inferred", "strength": "inferred", "source_urls": []}
+      ],
+      "claims": [
+        {"field": "verified_country", "text": "Verified country: Dominican Republic", "status": "verified", "strength": "official", "source_urls": ["https://proamerican.example.com/contacto/"]},
+        {"field": "verified_city", "text": "Verified city: Santo Domingo", "status": "verified", "strength": "official", "source_urls": ["https://proamerican.example.com/contacto/"]},
+        {"field": "industry", "text": "Automotive Parts Wholesale and Distribution", "status": "verified", "strength": "official", "source_urls": ["https://proamerican.example.com/"]},
+        {"field": "industry", "text": "Automotive Parts Wholesale and Distribution", "status": "inferred", "strength": "inferred", "source_urls": []}
+      ],
+      "unknowns": ["Verified country could not be established from the evidence.", "Verified city could not be established from the evidence.", "Exact address could not be established.", "La dirección exacta no se pudo establecer."],
+      "evidence": [
+        {"url": "https://proamerican.example.com/", "title": "Pro American", "source_type": "official_website", "page_kind": "homepage"},
+        {"url": "https://proamerican.example.com/contacto/", "title": "Contacto", "source_type": "official_website", "page_kind": "contact"}
+      ],
+      "diagnostics": {"gate_code": "research_completed", "ai_started": true, "ai_status": "completed"}
+    }
+  },
+  "onelux": {
+    "sales_company_id": 103, "company_name": "Onelux", "website": "https://onelux.example.com",
+    "research_status": "INSUFFICIENT_EVIDENCE", "researched_at": "2026-12-21 12:12:33",
+    "verified_name": "Oneluxcar", "country": "Dominican Republic", "country_code": "DO",
+    "city": "Santo Domingo", "industry": "Automotive Lighting / LED Headlights",
+    "business_activity": "automotive LED lighting distribution", "language": "es",
+    "identity_source": "VERIFIED", "manually_verified_fields": "[\"city\"]",
+    "qualification_score": 82, "qualification_level": "HIGH", "qualified_at": "2026-12-21 12:12:03",
+    "research_sources": "[\"https://onelux.example.com/\", \"https://onelux.example.com/contactos/\"]",
+    "research_evidence": {
+      "identity_fields": [
+        {"field": "verified_name", "value": "Oneluxcar", "state": "verified", "strength": "official", "source_urls": ["https://onelux.example.com/"]},
+        {"field": "country", "value": "Dominican Republic", "state": "verified", "strength": "official", "source_urls": ["https://onelux.example.com/"]},
+        {"field": "business_activity", "value": "automotive LED lighting distribution", "state": "verified", "strength": "official", "source_urls": ["https://onelux.example.com/"]}
+      ],
+      "claims": [
+        {"field": "verified_name", "text": "Oneluxcar", "status": "verified", "strength": "official", "source_urls": ["https://onelux.example.com/", "https://www.onelux.example.com/"]},
+        {"field": "business_activity", "text": "automotive LED lighting distribution", "status": "verified", "strength": "official", "source_urls": ["https://onelux.example.com/"]}
+      ],
+      "unknowns": ["Employee count could not be established."],
+      "evidence": [
+        {"url": "https://onelux.example.com/", "title": "Onelux", "source_type": "official_website", "page_kind": "homepage"},
+        {"url": "https://onelux.example.com/contactos/", "title": "Contactos", "source_type": "official_website", "page_kind": "contact"}
+      ],
+      "latest_attempt": {
+        "status": "INSUFFICIENT_EVIDENCE", "attempted_at": "2026-12-22 09:18:27",
+        "identity_fields": [
+          {"field": "verified_name", "value": "Onelux", "state": "verified", "strength": "official", "source_urls": ["https://onelux.example.com/"]}
+        ],
+        "claims": [
+          {"field": "verified_name", "text": "Onelux", "status": "verified", "strength": "official", "source_urls": ["https://onelux.example.com/"]}
+        ],
+        "unknowns": ["Verified company name could not be established from the evidence.", "Legal name could not be established."],
+        "evidence": [{"url": "https://onelux.example.com/", "title": "Onelux", "source_type": "official_website"}],
+        "diagnostics": {"gate_code": "insufficient_evidence", "failure_code": "name_mismatch", "ai_started": true, "ai_status": "completed"}
+      }
+    }
+  }
+}
