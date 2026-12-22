@@ -16,9 +16,23 @@ from app.schemas import (
     CompanyContactCandidate,
     CompanyContactSearchRequest,
 )
+from app.official_website import (
+    RetrievalResult,
+)
 from app.search.base import (
     SearchResult,
 )
+
+
+class EmptyRetriever:
+    """No official pages: external-route tests stay
+    deterministic and never touch the network."""
+
+    async def retrieve(self, **kwargs):
+        return RetrievalResult(start_url=None)
+
+    async def retrieve_url(self, url, **kwargs):
+        return RetrievalResult(start_url=url)
 
 
 class CompanyContactServiceTest(
@@ -30,7 +44,7 @@ class CompanyContactServiceTest(
     ) -> None:
 
         service = (
-            CompanyContactService()
+            CompanyContactService(retriever=EmptyRetriever())
         )
 
 
@@ -186,7 +200,7 @@ class CompanyContactServiceTest(
             return_value=ai_provider,
         ):
             service = (
-                CompanyContactService()
+                CompanyContactService(retriever=EmptyRetriever())
             )
 
             response = (
@@ -262,7 +276,9 @@ class CompanyContactServiceTest(
             95,
         )
 
-        self.assertTrue(
+        # Verified name/title/LinkedIn alone, with no
+        # actionable channel, is never automatic primary.
+        self.assertFalse(
             primary_contact.is_primary
         )
 
@@ -344,7 +360,7 @@ class CompanyContactServiceTest(
             return_value=ai_provider,
         ):
             service = (
-                CompanyContactService()
+                CompanyContactService(retriever=EmptyRetriever())
             )
 
             response = (
@@ -442,7 +458,7 @@ class CompanyContactServiceTest(
             return_value=ai_provider,
         ):
             service = (
-                CompanyContactService()
+                CompanyContactService(retriever=EmptyRetriever())
             )
 
             response = (
@@ -464,7 +480,7 @@ class CompanyContactServiceTest(
             "Anna",
         )
 
-        self.assertTrue(
+        self.assertFalse(
             response.contacts[0].is_primary
         )
 
@@ -478,24 +494,24 @@ class CompanyContactServiceTest(
         search_provider.search_companies.side_effect = [
             [
                 SearchResult(
-                    title="Contact 1",
+                    title="Contact One - Operations Director",
                     url="https://example.com/contact-1",
-                    snippet="Operations Director.",
+                    snippet="Contact One, Operations Director at Example Company.",
                 ),
                 SearchResult(
-                    title="Contact 2",
+                    title="Contact Two - Warehouse Manager",
                     url="https://example.com/contact-2",
-                    snippet="Warehouse Manager.",
+                    snippet="Contact Two, Warehouse Manager at Example Company.",
                 ),
                 SearchResult(
-                    title="Contact 3",
+                    title="Contact Three - Supply Chain Manager",
                     url="https://example.com/contact-3",
-                    snippet="Supply Chain Manager.",
+                    snippet="Contact Three, Supply Chain Manager at Example Company.",
                 ),
                 SearchResult(
-                    title="Contact 4",
+                    title="Contact Four - CEO",
                     url="https://example.com/contact-4",
-                    snippet="CEO.",
+                    snippet="Contact Four, CEO at Example Company.",
                 ),
             ],
             [],
@@ -571,7 +587,7 @@ class CompanyContactServiceTest(
             return_value=ai_provider,
         ):
             service = (
-                CompanyContactService()
+                CompanyContactService(retriever=EmptyRetriever())
             )
 
             response = (
@@ -593,7 +609,7 @@ class CompanyContactServiceTest(
             95,
         )
 
-        self.assertTrue(
+        self.assertFalse(
             response.contacts[0].is_primary
         )
 

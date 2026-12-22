@@ -2403,3 +2403,389 @@
 .ai-sales-research-evidence-text small {
 	color: #5f6b7a;
 }
+
+/* Phase 2 UI: Company Qualification screenshot card +
+   verified Contacts.  Scoped to the two cards; badge
+   text/background pairs are chosen for WCAG AA
+   (>= 4.5:1) at small sizes:
+   green #166534/#dcfce7, amber #92400e/#fef3c7,
+   blue #1e40af/#dbeafe, red #991b1b/#fee2e2,
+   neutral #374151/#e5e7eb, purple #5b21b6/#ede9fe,
+   muted #526173 on white / #f8fafc. */
+.ai-sales-qualification-card {
+	background: #fff;
+	border: 1px solid var(--gray-200, #e5e7eb);
+	border-radius: 16px;
+	padding: 18px;
+	box-shadow: 0 5px 30px var(--shadow-color, rgba(15, 23, 42, .06));
+}
+.ai-sales-qualification-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 8px 12px;
+	margin-bottom: 14px;
+	padding-bottom: 12px;
+	border-bottom: 1px solid var(--gray-200, #e5e7eb);
+}
+.ai-sales-qualification-header h3 {
+	margin: 0;
+	font-size: 14px;
+	font-weight: 700;
+	color: var(--text-primary, #111827);
+}
+.ai-sales-qualification-status,
+.ai-sales-qualification-level-badge,
+.ai-sales-contact-status,
+.ai-sales-contact-verification,
+.ai-sales-contact-primary {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	padding: 3px 9px;
+	border-radius: 999px;
+	font-size: 10.5px;
+	font-weight: 700;
+	line-height: 1.35;
+	letter-spacing: .02em;
+	white-space: nowrap;
+}
+.ai-sales-qualification-status--completed,
+.ai-sales-contact-status--completed,
+.ai-sales-contact-verification--official_published,
+.ai-sales-contact-verification--verified,
+.ai-sales-contact-primary {
+	background: #dcfce7;
+	color: #166534;
+}
+.ai-sales-qualification-status--stale,
+.ai-sales-qualification-level-badge--medium,
+.ai-sales-contact-status--no-contacts,
+.ai-sales-contact-verification--unverified {
+	background: #fef3c7;
+	color: #92400e;
+}
+.ai-sales-qualification-status--processing,
+.ai-sales-qualification-level-badge--high,
+.ai-sales-contact-status--queued,
+.ai-sales-contact-status--processing,
+.ai-sales-contact-status--retrying,
+.ai-sales-contact-verification--externally_corroborated {
+	background: #dbeafe;
+	color: #1e40af;
+}
+.ai-sales-qualification-status--failed,
+.ai-sales-qualification-level-badge--low,
+.ai-sales-contact-status--failed {
+	background: #fee2e2;
+	color: #991b1b;
+}
+.ai-sales-qualification-status--pending,
+.ai-sales-qualification-status--waiting,
+.ai-sales-qualification-level-badge--unknown,
+.ai-sales-contact-status--pending,
+.ai-sales-contact-status--waiting,
+.ai-sales-contact-status--skipped {
+	background: #e5e7eb;
+	color: #374151;
+}
+.ai-sales-contact-verification--manual {
+	background: #ede9fe;
+	color: #5b21b6;
+}
+.ai-sales-qualification-summary {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 12px;
+	margin-bottom: 12px;
+}
+.ai-sales-qualification-score,
+.ai-sales-qualification-level {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	justify-content: center;
+	gap: 7px;
+	min-width: 0;
+	padding: 14px;
+	background: #f8fafc;
+	border: 1px solid #e2e8f0;
+	border-radius: 12px;
+	box-sizing: border-box;
+}
+.ai-sales-qualification-summary--stale
+	.ai-sales-qualification-score,
+.ai-sales-qualification-summary--stale
+	.ai-sales-qualification-level {
+	border-style: dashed;
+	border-color: #f59e0b;
+}
+.ai-sales-qualification-score > span,
+.ai-sales-qualification-level > span {
+	font-size: 10.5px;
+	font-weight: 700;
+	letter-spacing: .06em;
+	text-transform: uppercase;
+	color: #526173;
+	overflow-wrap: anywhere;
+}
+.ai-sales-qualification-score strong {
+	font-size: 32px;
+	font-weight: 750;
+	line-height: 1;
+	color: var(--text-primary, #111827);
+}
+.ai-sales-qualification-summary--stale
+	.ai-sales-qualification-score strong {
+	color: #475569;
+}
+.ai-sales-qualification-score small {
+	font-size: 12px;
+	font-weight: 600;
+	color: #526173;
+}
+.ai-sales-qualification-reason {
+	padding: 14px;
+	background: #f8fafc;
+	border: 1px solid #e2e8f0;
+	border-radius: 12px;
+}
+.ai-sales-qualification-reason strong {
+	display: block;
+	margin-bottom: 6px;
+	font-size: 12px;
+	font-weight: 700;
+	color: var(--text-primary, #111827);
+}
+.ai-sales-qualification-reason p {
+	margin: 0;
+	font-size: 13px;
+	line-height: 1.55;
+	color: #334155;
+	overflow-wrap: anywhere;
+}
+.ai-sales-qualification-card .ai-sales-qualification-date {
+	margin: 10px 0 0;
+	font-size: 11.5px;
+	color: #5f6b7a;
+}
+.ai-sales-qualification-progress {
+	margin-bottom: 12px;
+}
+
+/* Contacts card */
+.ai-sales-contacts-card {
+	font-size: 12.5px;
+	color: var(--text-primary, #111827);
+}
+.ai-sales-contacts-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+.ai-sales-contacts-title {
+	margin: 0;
+	font-size: 13px;
+}
+.ai-sales-contacts-count {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 18px;
+	padding: 1px 6px;
+	border-radius: 999px;
+	background: #e5e7eb;
+	color: #374151;
+	font-size: 10.5px;
+	font-weight: 700;
+}
+.ai-sales-contact-actions {
+	display: flex;
+	flex-wrap: wrap;
+	margin: 0 0 12px;
+}
+.ai-sales-contacts-card .ai-sales-contact-discovery-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 8px;
+	width: auto;
+	max-width: 100%;
+	min-height: 36px;
+	margin: 0;
+	padding: 8px 14px;
+	border-radius: 10px;
+	font-size: 12.5px;
+	font-weight: 650;
+	line-height: 1.2;
+	cursor: pointer;
+	box-shadow: none;
+}
+.ai-sales-contacts-card
+	.ai-sales-contact-discovery-btn[disabled] {
+	opacity: .55;
+	cursor: not-allowed;
+	filter: grayscale(.25);
+}
+.ai-sales-contacts-card
+	.ai-sales-contact-discovery-btn.is-busy
+	.ai-sales-research-icon {
+	animation: aiSalesResearchSpin 1.1s linear infinite;
+}
+.ai-sales-contact-discovery-status:empty {
+	display: none;
+}
+.ai-sales-contact-discovery-status {
+	margin-bottom: 12px;
+}
+.ai-sales-contact-discovery-status .ai-sales-contact-alert,
+.ai-sales-contacts-card > .ai-sales-contact-alert {
+	margin-bottom: 0;
+}
+.ai-sales-contact-alert--completed {
+	background: #f0fdf4;
+	border: 1px solid #86efac;
+	color: #166534;
+}
+.ai-sales-contact-list {
+	display: grid;
+	gap: 10px;
+}
+.ai-sales-contacts-card .ai-sales-contact {
+	padding: 12px;
+	background: #f8fafc;
+	border: 1px solid #e2e8f0;
+	border-radius: 12px;
+	box-sizing: border-box;
+	min-width: 0;
+}
+.ai-sales-contact-badges {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-bottom: 8px;
+}
+.ai-sales-contact-type {
+	display: inline-flex;
+	align-items: center;
+	padding: 2px 8px;
+	border: 1px solid #cbd5e1;
+	border-radius: 999px;
+	background: #fff;
+	color: #334155;
+	font-size: 10.5px;
+	font-weight: 650;
+	line-height: 1.35;
+	white-space: nowrap;
+}
+.ai-sales-contacts-card .ai-sales-contact-name {
+	display: block;
+	margin: 0 0 3px;
+	font-size: 13.5px;
+	font-weight: 700;
+	overflow-wrap: anywhere;
+}
+.ai-sales-contact-subtitle {
+	margin: 0 0 8px;
+	font-size: 12px;
+	color: #526173;
+	overflow-wrap: anywhere;
+}
+.ai-sales-contacts-card .ai-sales-contact-channel {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px 8px;
+	margin: 5px 0;
+	font-size: 12.5px;
+	overflow-wrap: anywhere;
+}
+.ai-sales-contact-channel-label {
+	flex: 0 0 76px;
+	font-weight: 650;
+	color: #526173;
+}
+.ai-sales-contact-link {
+	color: #0162a7;
+	overflow-wrap: anywhere;
+}
+.ai-sales-contact-scores {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px 14px;
+	margin: 9px 0 0;
+	font-size: 12px;
+	color: #334155;
+}
+.ai-sales-contact-score span {
+	color: #526173;
+}
+.ai-sales-contact-evidence {
+	margin: 9px 0 0;
+	font-size: 12px;
+	line-height: 1.5;
+	color: #334155;
+	overflow-wrap: anywhere;
+}
+.ai-sales-contact-meta {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px 14px;
+	margin: 9px 0 0;
+	padding-top: 8px;
+	border-top: 1px solid #e2e8f0;
+	font-size: 11.5px;
+	color: #5f6b7a;
+	overflow-wrap: anywhere;
+}
+.ai-sales-contacts-empty {
+	padding: 14px;
+	background: #f8fafc;
+	border: 1px dashed #cbd5e1;
+	border-radius: 12px;
+	text-align: left;
+}
+.ai-sales-contacts-empty strong {
+	display: block;
+	margin-bottom: 4px;
+	font-size: 13px;
+}
+.ai-sales-contacts-empty p {
+	margin: 0;
+	font-size: 12.5px;
+	line-height: 1.5;
+	color: #475569;
+}
+.ai-sales-contacts-card :focus-visible {
+	outline: 3px solid #0162a7;
+	outline-offset: 2px;
+}
+@media (max-width: 640px) {
+	.ai-sales-qualification-card {
+		padding: 14px;
+	}
+	.ai-sales-contacts-card
+		.ai-sales-contact-discovery-btn {
+		width: 100%;
+	}
+	.ai-sales-contact-channel-label {
+		flex-basis: 68px;
+	}
+}
+@media (max-width: 420px) {
+	.ai-sales-qualification-summary {
+		grid-template-columns: 1fr;
+	}
+	.ai-sales-qualification-header {
+		align-items: flex-start;
+	}
+}
+@media (prefers-reduced-motion: reduce) {
+	.ai-sales-contacts-card
+		.ai-sales-contact-discovery-btn.is-busy
+		.ai-sales-research-icon {
+		animation: none;
+	}
+}

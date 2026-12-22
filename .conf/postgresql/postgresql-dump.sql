@@ -628,6 +628,7 @@ CREATE TABLE IF NOT EXISTS sales_companies (
 	identity_source VARCHAR(20) NULL, -- MANUAL | VERIFIED | INFERRED
 	manually_verified_fields JSONB NOT NULL DEFAULT '[]'::jsonb,
 	research_claim_token VARCHAR(64) NULL,
+	contact_discovery_claim_token VARCHAR(64) NULL,
 	researched_at TIMESTAMP NULL,
 	qualification_status VARCHAR(20) DEFAULT 'PENDING', -- PENDING | QUALIFYING | COMPLETED | FAILED
 	qualification_score INTEGER NULL, -- 0 - 100
@@ -670,6 +671,40 @@ CREATE TABLE IF NOT EXISTS sales_contacts (
 	language VARCHAR(10) NULL,
 	is_primary BOOLEAN DEFAULT FALSE,
 	do_not_contact BOOLEAN DEFAULT FALSE,
+	-- Phase 2 verified contact discovery (migration 005;
+	-- all nullable, NULL = not recorded)
+	contact_type VARCHAR(30) NULL,
+	department VARCHAR(150) NULL,
+	whatsapp VARCHAR(100) NULL,
+	contact_form_url TEXT NULL,
+	verification_status VARCHAR(30) NULL
+		CHECK (
+			verification_status IS NULL
+			OR verification_status IN (
+				'VERIFIED', 'UNVERIFIED', 'INFERRED',
+                'OFFICIAL_PUBLISHED',
+                'EXTERNALLY_CORROBORATED',
+                'UNVERIFIED_SUGGESTION',
+				'MANUAL', 'REJECTED'
+			)
+		),
+	confidence_score INTEGER NULL
+		CHECK (
+			confidence_score IS NULL
+			OR confidence_score BETWEEN 0 AND 100
+		),
+	relevance_score INTEGER NULL
+		CHECK (
+			relevance_score IS NULL
+			OR relevance_score BETWEEN 0 AND 100
+		),
+	evidence TEXT NULL,
+	discovered_at TIMESTAMP NULL,
+	channel_provenance JSONB NULL
+		CHECK (
+			channel_provenance IS NULL
+			OR jsonb_typeof(channel_provenance) = 'object'
+		),
 	created_by INTEGER NULL,
 	created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 	updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -1079,3 +1114,118 @@ ON sales_research_jobs (
     sales_company_id,
     created_at DESC
 );
+
+-- AI SALES: Asynchronous verified contact discovery jobs
+-- (migration 005; keep convergent with
+-- 005_ai_sales_contact_discovery.sql). The sales_contacts
+-- Phase 2 columns and sales_companies.
+-- contact_discovery_claim_token are declared inline above.
+
+CREATE TABLE IF NOT EXISTS sales_contact_discovery_jobs (
+    sales_contact_discovery_job_id SERIAL PRIMARY KEY,
+
+    user_id INTEGER NOT NULL
+        REFERENCES users(user_id)
+        ON DELETE CASCADE,
+
+    sales_company_id INTEGER NOT NULL
+        REFERENCES sales_companies(sales_company_id)
+        ON DELETE CASCADE,
+
+    request_key VARCHAR(64) NOT NULL,
+
+    request_payload JSONB NOT NULL,
+
+    result_payload JSONB NULL,
+
+    diagnostics JSONB NULL
+        CHECK (
+            diagnostics IS NULL
+            OR jsonb_typeof(diagnostics) = 'object'
+        ),
+
+    status VARCHAR(20) NOT NULL DEFAULT 'PENDING'
+        CHECK (
+            status IN (
+                'PENDING', 'PROCESSING',
+                'COMPLETED', 'FAILED'
+            )
+        ),
+
+    outcome VARCHAR(30) NULL
+        CHECK (
+            outcome IS NULL
+            OR outcome IN (
+                'COMPLETED', 'NO_CONTACTS_FOUND',
+                'INSUFFICIENT_EVIDENCE'
+            )
+        ),
+
+    previous_contact_search_status VARCHAR(30) NULL,
+
+    attempts INTEGER NOT NULL DEFAULT 0
+        CHECK (attempts >= 0),
+
+    next_attempt_at TIMESTAMP NOT NULL
+        DEFAULT CURRENT_TIMESTAMP,
+
+    claimed_at TIMESTAMP NULL,
+
+    claim_token VARCHAR(64) NULL,
+
+    last_error TEXT NULL,
+
+    created_at TIMESTAMP NOT NULL
+        DEFAULT CURRENT_TIMESTAMP,
+
+    updated_at TIMESTAMP NOT NULL
+        DEFAULT CURRENT_TIMESTAMP,
+
+    completed_at TIMESTAMP NULL,
+
+    UNIQUE (user_id, request_key),
+
+    CHECK (
+        (status = 'COMPLETED') = (outcome IS NOT NULL)
+    ),
+
+    CHECK (
+        (status = 'PROCESSING') = (claim_token IS NOT NULL)
+    )
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS
+    uq_sales_contact_discovery_jobs_active_company
+ON sales_contact_discovery_jobs (sales_company_id)
+WHERE status IN ('PENDING', 'PROCESSING');
+
+CREATE INDEX IF NOT EXISTS
+    idx_sales_contact_discovery_jobs_pending
+ON sales_contact_discovery_jobs (
+    next_attempt_at,
+    sales_contact_discovery_job_id
+)
+WHERE status = 'PENDING';
+
+CREATE INDEX IF NOT EXISTS
+    idx_sales_contact_discovery_jobs_processing
+ON sales_contact_discovery_jobs (claimed_at)
+WHERE status = 'PROCESSING';
+
+CREATE INDEX IF NOT EXISTS
+    idx_sales_contact_discovery_jobs_user_company
+ON sales_contact_discovery_jobs (
+    user_id,
+    sales_company_id,
+    created_at DESC
+);
+
+CREATE INDEX IF NOT EXISTS
+    idx_sales_contacts_company_email_lower
+ON sales_contacts (sales_company_id, lower(email))
+WHERE email IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS
+    idx_sales_contacts_company_phone
+ON sales_contacts (sales_company_id, phone)
+WHERE phone IS NOT NULL;

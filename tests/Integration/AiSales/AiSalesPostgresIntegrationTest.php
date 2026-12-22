@@ -54,7 +54,9 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 	{
 		$result = pg_query(
 			self::$connection,
-			'TRUNCATE activity_history, sales_research_jobs, ' .
+			'TRUNCATE activity_history, ' .
+			'sales_contact_discovery_jobs, ' .
+			'sales_research_jobs, ' .
 			'sales_discovery_jobs, ' .
 			'sales_ai_draft_jobs, ' .
 			'sales_message_reads, sales_messages, ' .
@@ -438,6 +440,201 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$this->assertSame(
 			1,
 			pg_num_rows($result)
+		);
+	}
+
+
+	public function testContactDiscoveryJobPersistsVerifiedContactsAndIsAccountScoped(): void
+	{
+		// Migration 005 is a no-op over the dump schema
+		// (convergent) and idempotent.
+		$migration = file_get_contents(
+			dirname(__DIR__, 3) .
+			'/.conf/postgresql/migrations/' .
+			'005_ai_sales_contact_discovery.sql'
+		);
+		$this->assertNotFalse($migration);
+		$this->assertNotFalse(
+			pg_query(self::$connection, $migration),
+			pg_last_error(self::$connection)
+		);
+		$this->assertNotFalse(
+			pg_query(self::$connection, $migration),
+			pg_last_error(self::$connection)
+		);
+
+		$seed = $this->seedResearchProspect();
+		$userId = $seed['user_id'];
+		$companyId = $seed['company_id'];
+
+		$jobs = new \App\AiSales\SalesContactDiscoveryJobRepository(
+			self::$connection
+		);
+		$job = $jobs->enqueue(
+			$userId,
+			$companyId,
+			'contact-discovery-test-1'
+		);
+		$this->assertTrue($job['created']);
+
+		// Idempotent replay returns the same job; another
+		// account cannot see it.
+		$replay = $jobs->enqueue(
+			$userId,
+			$companyId,
+			'contact-discovery-test-1'
+		);
+		$this->assertFalse($replay['created']);
+		$this->assertSame(
+			$job['sales_contact_discovery_job_id'],
+			$replay['sales_contact_discovery_job_id']
+		);
+		$this->assertNull(
+			$jobs->findForUser(
+				$job['sales_contact_discovery_job_id'],
+				$seed['other_id']
+			)
+		);
+
+		$client = new class extends AiSalesAgentClient {
+			public array $calls = [];
+
+			public function findCompanyContacts(
+				array $company,
+				?int $timeout = null,
+				array $evidenceUrls = [],
+				?string $executionProfile = null
+			): array {
+				$this->calls[] = [
+					'timeout' => $timeout,
+					'evidence_urls' => $evidenceUrls,
+					'profile' => $executionProfile,
+				];
+				return [
+					'contacts' => [
+						[
+							// Existing primary contact:
+							// merged, never duplicated or
+							// unset as primary.
+							'first_name' => 'Ana',
+							'email' =>
+								'ana@onelux.example.com',
+							'whatsapp' =>
+								'+18095550100',
+							'contact_type' =>
+								'named_person',
+							'department' => 'purchasing',
+							'verification_status' =>
+								'OFFICIAL_PUBLISHED',
+							'confidence_score' => 90,
+							'relevance_score' => 85,
+							'evidence' => [
+								'Official contact page',
+							],
+						],
+						[
+							'first_name' => '',
+							'contact_form_url' =>
+								'https://onelux.example.com/contacto',
+							'contact_type' =>
+								'contact_form',
+							'department' => 'generic',
+							'verification_status' =>
+								'OFFICIAL_PUBLISHED',
+							'confidence_score' => 80,
+							'relevance_score' => 40,
+						],
+					],
+					'outcome' => 'COMPLETED',
+					'diagnostics' => [
+						'pages_retrieved' => 2,
+					],
+					'model' => 'test-model',
+				];
+			}
+		};
+
+		$processor =
+			new \App\AiSales\SalesContactDiscoveryJobProcessor(
+				$jobs,
+				new SalesCompanyRepository(),
+				new \App\AiSales\SalesContactService(
+					new SalesContactRepository()
+				),
+				$client,
+				function (...$args): void {
+				}
+			);
+		$stats = $processor->process(1);
+
+		$this->assertSame(1, $stats['claimed']);
+		$this->assertSame(1, $stats['completed']);
+		$this->assertSame([], $stats['errors']);
+		$this->assertSame(
+			100,
+			$client->calls[0]['timeout']
+		);
+		$this->assertContains(
+			'https://onelux.example.com/about',
+			$client->calls[0]['evidence_urls']
+		);
+
+		$finished = $jobs->findForUser(
+			$job['sales_contact_discovery_job_id'],
+			$userId
+		);
+		$this->assertSame('COMPLETED', $finished['status']);
+		$this->assertSame(
+			'COMPLETED',
+			$finished['outcome']
+		);
+		$this->assertSame(
+			1,
+			$finished['result_payload']['contacts_created']
+		);
+		$this->assertSame(
+			1,
+			$finished['result_payload']['contacts_updated']
+		);
+
+		$contacts = pg_fetch_all(pg_query_params(
+			self::$connection,
+			'SELECT email, whatsapp, is_primary, ' .
+			'verification_status, relevance_score, ' .
+			'contact_form_url FROM sales_contacts ' .
+			'WHERE sales_company_id = $1 ' .
+			'ORDER BY sales_contact_id',
+			[$companyId]
+		));
+		$this->assertCount(2, $contacts);
+		$this->assertSame(
+			'18095550100',
+			$contacts[0]['whatsapp']
+		);
+		$this->assertSame('t', $contacts[0]['is_primary']);
+		$this->assertSame(
+			'OFFICIAL_PUBLISHED',
+			$contacts[0]['verification_status']
+		);
+		$this->assertSame(
+			'https://onelux.example.com/contacto',
+			$contacts[1]['contact_form_url']
+		);
+
+		$company = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT contact_search_status, ' .
+			'contact_discovery_claim_token ' .
+			'FROM sales_companies ' .
+			'WHERE sales_company_id = $1',
+			[$companyId]
+		));
+		$this->assertSame(
+			'COMPLETED',
+			$company['contact_search_status']
+		);
+		$this->assertNull(
+			$company['contact_discovery_claim_token']
 		);
 	}
 
@@ -1348,7 +1545,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				file_put_contents(
 					$tree .
 					'/.conf/postgresql/migrations/' .
-					'005_runner_rollback_probe.sql',
+					'006_runner_rollback_probe.sql',
 					"CREATE TABLE runner_rollback_probe " .
 					"(id INTEGER);\nSELECT 1 / 0;\n"
 				);
@@ -1443,6 +1640,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 					'002_ai_sales_discovery_jobs.sql',
 					'003_ai_sales_verified_research.sql',
 					'004_ai_sales_research_jobs.sql',
+					'005_ai_sales_contact_discovery.sql',
 				],
 				array_column($rows, 'version')
 			);
@@ -1488,7 +1686,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				'SELECT count(*) FROM schema_migrations'
 			);
 			$this->assertSame(
-				'4',
+				'5',
 				pg_fetch_result($count, 0, 0)
 			);
 			[$exit, $output] = $run($runner, true);
@@ -1529,7 +1727,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$count = pg_query(
 				self::$connection,
 				'SELECT count(*) FROM schema_migrations ' .
-				"WHERE version LIKE '005_%'"
+				"WHERE version LIKE '006_%'"
 			);
 			$this->assertSame(
 				'0',
@@ -1542,7 +1740,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 					'/.conf/postgresql/migrations/' .
 						'001_ai_sales_p1.sql',
 					'/.conf/postgresql/migrations/' .
-						'005_runner_rollback_probe.sql',
+						'006_runner_rollback_probe.sql',
 				] as $file) {
 					if (file_exists($tree . $file)) {
 						unlink($tree . $file);
@@ -7865,7 +8063,9 @@ WORKER
 
 			public function findCompanyContacts(
 				array $company,
-				?int $timeout = null
+				?int $timeout = null,
+				array $evidenceUrls = [],
+				?string $executionProfile = null
 			): array {
 				throw new LogicException(
 					'Research-only job must not search contacts.'

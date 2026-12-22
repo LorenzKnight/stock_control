@@ -496,6 +496,18 @@ class AiSalesAgentClient
 
 	public const ASYNC_RESEARCH_TIMEOUT_SECONDS = 100;
 
+	/**
+	 * Execution profile label for asynchronous verified
+	 * contact discovery: the PHP worker timeout is 100s.
+	 * The synchronous initial workflow sends no profile
+	 * (and no evidence_urls) and keeps its existing
+	 * budget.
+	 */
+	public const ASYNC_CONTACT_PROFILE =
+		'async_contact_discovery';
+
+	public const ASYNC_CONTACT_TIMEOUT_SECONDS = 100;
+
 	public function researchCompany(
 		array $company,
 		?int $timeout = null,
@@ -2394,8 +2406,19 @@ class AiSalesAgentClient
 
     public function findCompanyContacts(
         array $company,
-        ?int $timeout = null
+        ?int $timeout = null,
+        array $evidenceUrls = [],
+        ?string $executionProfile = null
     ): array {
+        if (
+            $executionProfile !== null &&
+            $executionProfile !==
+                self::ASYNC_CONTACT_PROFILE
+        ) {
+            throw new \InvalidArgumentException(
+                "Unknown contact discovery execution profile."
+            );
+        }
         $companyName =
             trim(
                 (string)(
@@ -2439,6 +2462,33 @@ class AiSalesAgentClient
                 $company["research_summary"] ?? null
         ];
 
+        // Async verified discovery (Phase 2) additionally
+        // hands the agent the official evidence URLs from
+        // stored research so it can start from verified
+        // sources instead of rediscovering the company.
+        // The synchronous workflow sends neither field and
+        // keeps its exact previous payload.
+        if ($executionProfile !== null) {
+            // The profile is a PHP-side budget label; the
+            // agent request schema carries evidence_urls
+            // only.
+            $payload["evidence_urls"] =
+                array_values($evidenceUrls);
+        }
+
+
+        $effectiveTimeout =
+            $executionProfile ===
+                self::ASYNC_CONTACT_PROFILE
+                ? max(
+                    1,
+                    min(
+                        $timeout ??
+                            self::ASYNC_CONTACT_TIMEOUT_SECONDS,
+                        self::ASYNC_CONTACT_TIMEOUT_SECONDS
+                    )
+                )
+                : ($timeout ?? 120);
 
         $data =
             $this->postJson(
@@ -2446,7 +2496,7 @@ class AiSalesAgentClient
                     "find-company-contacts"
                 ),
                 $payload,
-                $timeout ?? 120
+                $effectiveTimeout
             );
 
 
@@ -2465,6 +2515,25 @@ class AiSalesAgentClient
                 array_values(
                     $contacts
                 ),
+
+            // Phase 2 contract (tolerated as missing for
+            // older agents): outcome COMPLETED |
+            // NO_CONTACTS_FOUND | INSUFFICIENT_EVIDENCE
+            // plus structured diagnostics.
+            "outcome" =>
+                isset($data["outcome"]) &&
+                is_string($data["outcome"])
+                    ? $data["outcome"]
+                    : (isset($data["status"]) &&
+                        is_string($data["status"])
+                        ? $data["status"]
+                        : null),
+
+            "diagnostics" =>
+                isset($data["diagnostics"]) &&
+                is_array($data["diagnostics"])
+                    ? $data["diagnostics"]
+                    : null,
 
             "model" =>
                 $data["model"] ?? null

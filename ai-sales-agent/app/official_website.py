@@ -45,7 +45,7 @@ import unicodedata
 from dataclasses import dataclass, field, replace
 from html.parser import HTMLParser
 from typing import Awaitable, Callable, Protocol
-from urllib.parse import quote, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 
@@ -150,6 +150,28 @@ class PageLink:
 
 
 @dataclass(frozen=True)
+class ContactLink:
+    """One contact channel published in page markup (Phase 2).
+
+    ``kind`` is ``email`` | ``phone`` | ``whatsapp`` |
+    ``contact_form`` | ``person``.  ``value`` carries the address /
+    number / form action URL; ``name``/``job_title``/``contact_type``
+    carry JSON-LD ``Person``/``contactPoint`` context when present and
+    ``text`` the anchor/form label.  This is raw published evidence:
+    classification, domain validation and verification status are the
+    contact-extraction layer's job, never assumed here.
+    """
+
+    kind: str
+    value: str
+    text: str = ""
+    name: str = ""
+    job_title: str = ""
+    contact_type: str = ""
+    url: str = ""
+
+
+@dataclass(frozen=True)
 class RetrievedPage:
     url: str
     final_url: str
@@ -160,6 +182,7 @@ class RetrievedPage:
     content_type: str = ""
     byte_count: int = 0
     page_kind: str = "homepage"  # homepage | about | contact
+    contact_links: tuple[ContactLink, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -533,6 +556,9 @@ def normalise_start_url(website: str | None, domain: str | None) -> str | None:
 
 class _PageParser(HTMLParser):
     _SKIP = {"script", "style", "noscript", "template", "svg", "iframe", "object", "form", "button", "select", "textarea"}
+    # Content inside these is never published contact evidence
+    # (templates/scripts), unlike soft-skipped form/button labels.
+    _HARD_SKIP = {"script", "style", "noscript", "template", "svg", "iframe", "object"}
 
     def __init__(self, base_url: str):
         super().__init__(convert_charrefs=True)
@@ -540,21 +566,50 @@ class _PageParser(HTMLParser):
         self.title_parts: list[str] = []
         self.text_parts: list[str] = []
         self.links: list[PageLink] = []
+        self.contact_links: list[ContactLink] = []
         self.meta: dict[str, str] = {}
         self._skip_depth = 0
+        self._hard_skip_depth = 0
         self._in_title = False
         self._link_href: str | None = None
         self._link_parts: list[str] = []
         self._ld_json_parts: list[str] | None = None
         self.structured_lines: list[str] = []
+        # Open <form> records: action/labels/field kinds, for
+        # contact-form detection.  Form text stays out of page text.
+        self._forms: list[dict] = []
+
+    def _add_contact(self, link: ContactLink) -> None:
+        if len(self.contact_links) < 100 and link.value:
+            self.contact_links.append(link)
 
     def handle_starttag(self, tag, attrs):
         attributes = {name.lower(): (value or "") for name, value in attrs}
         if tag == "script" and attributes.get("type", "").lower().strip() == "application/ld+json":
             self._ld_json_parts = []
             return
+        if tag == "form" and not self._hard_skip_depth:
+            action = attributes.get("action", "").strip()
+            self._forms.append({
+                "action": urljoin(self.base_url, action) if action else self.base_url,
+                "method": attributes.get("method", "").lower(),
+                "text": [],
+                "fields": set(),
+            })
+        elif tag in {"input", "textarea", "select"} and self._forms and not self._hard_skip_depth:
+            field_kind = (
+                attributes.get("type", "").lower()
+                or attributes.get("name", "").lower()
+                or tag
+            )
+            self._forms[-1]["fields"].add(field_kind)
+            placeholder = attributes.get("placeholder", "").strip()
+            if placeholder:
+                self._forms[-1]["text"].append(placeholder)
         if tag in self._SKIP:
             self._skip_depth += 1
+            if tag in self._HARD_SKIP:
+                self._hard_skip_depth += 1
             return
         if tag == "title":
             self._in_title = True
@@ -573,28 +628,80 @@ class _PageParser(HTMLParser):
             self._consume_ld_json("".join(self._ld_json_parts))
             self._ld_json_parts = None
             return
+        if tag == "form" and self._forms:
+            form = self._forms.pop()
+            label = " ".join(" ".join(form["text"]).split())[:300]
+            fields = ",".join(sorted(form["fields"]))
+            self._add_contact(ContactLink(
+                kind="contact_form",
+                value=form["action"].split("#", 1)[0],
+                text=(label + (f" [{fields}]" if fields else "")).strip(),
+                url=form["action"].split("#", 1)[0],
+            ))
         if tag in self._SKIP:
             self._skip_depth = max(0, self._skip_depth - 1)
+            if tag in self._HARD_SKIP:
+                self._hard_skip_depth = max(0, self._hard_skip_depth - 1)
             return
         if tag == "title":
             self._in_title = False
         elif tag == "a" and self._link_href is not None:
             href = self._link_href
             self._link_href = None
-            if href and not href.lower().startswith(("javascript:", "mailto:", "tel:", "#", "data:")):
-                resolved = urljoin(self.base_url, href)
-                if len(self.links) < 200:
-                    self.links.append(PageLink(url=resolved, text=" ".join(" ".join(self._link_parts).split())[:200]))
+            label = " ".join(" ".join(self._link_parts).split())[:200]
             self._link_parts = []
+            if href and not self._hard_skip_depth:
+                self._consume_anchor(href, label)
         elif tag in {"p", "div", "section", "article", "li", "tr", "h1", "h2", "h3", "h4", "address"}:
             self.text_parts.append("\n")
+
+    def _consume_anchor(self, href: str, label: str) -> None:
+        lowered = href.lower()
+        if lowered.startswith("mailto:"):
+            raw = unquote(href[7:].split("?", 1)[0])
+            for address in re.split(r"[,;]", raw):
+                address = address.strip()
+                if address:
+                    self._add_contact(ContactLink(
+                        kind="email", value=address, text=label,
+                    ))
+            return
+        if lowered.startswith("tel:"):
+            number = unquote(href[4:].split(";", 1)[0]).strip()
+            if number:
+                self._add_contact(ContactLink(
+                    kind="phone", value=number, text=label,
+                ))
+            return
+        whatsapp = _whatsapp_number_from_url(href)
+        if whatsapp:
+            self._add_contact(ContactLink(
+                kind="whatsapp", value=whatsapp, text=label, url=href,
+            ))
+            return
+        if lowered.startswith(("javascript:", "#", "data:", "whatsapp:")):
+            return
+        resolved = urljoin(self.base_url, href)
+        if len(self.links) < 200:
+            self.links.append(PageLink(url=resolved, text=label))
 
     def handle_data(self, data):
         if self._ld_json_parts is not None:
             if sum(len(part) for part in self._ld_json_parts) < 32768:
                 self._ld_json_parts.append(data)
             return
+        if self._forms and not self._hard_skip_depth and data.strip():
+            if sum(len(part) for part in self._forms[-1]["text"]) < 600:
+                self._forms[-1]["text"].append(data.strip())
         if self._skip_depth:
+            # Anchor labels inside soft-skipped regions (e.g. a
+            # mailto inside a button) still name the contact link.
+            if (
+                not self._hard_skip_depth
+                and self._link_href is not None
+                and data.strip()
+            ):
+                self._link_parts.append(data)
             return
         if self._in_title:
             self.title_parts.append(data)
@@ -611,7 +718,7 @@ class _PageParser(HTMLParser):
             return
         stack = [payload]
         seen = 0
-        while stack and seen < 20:
+        while stack and seen < 40:
             item = stack.pop()
             seen += 1
             if isinstance(item, list):
@@ -621,6 +728,14 @@ class _PageParser(HTMLParser):
                 continue
             stack.extend(value for value in item.values() if isinstance(value, (dict, list)))
             item_type = str(item.get("@type", ""))
+            if re.search(r"ContactPoint", item_type) or (
+                "contactType" in item and ("email" in item or "telephone" in item)
+            ):
+                self._consume_ld_contact_point(item)
+                continue
+            if re.search(r"\bPerson\b", item_type):
+                self._consume_ld_person(item)
+                continue
             if not re.search(r"Organization|LocalBusiness|Corporation|Store|Company", item_type):
                 continue
             for label, key in (("Organization name", "name"), ("Legal name", "legalName"),
@@ -628,6 +743,16 @@ class _PageParser(HTMLParser):
                                ("Email", "email")):
                 if isinstance(item.get(key), str) and item[key].strip():
                     self.structured_lines.append(f"{label}: {item[key].strip()}")
+            if isinstance(item.get("email"), str) and item["email"].strip():
+                self._add_contact(ContactLink(
+                    kind="email", value=item["email"].strip(),
+                    text="JSON-LD organization email",
+                ))
+            if isinstance(item.get("telephone"), str) and item["telephone"].strip():
+                self._add_contact(ContactLink(
+                    kind="phone", value=item["telephone"].strip(),
+                    text="JSON-LD organization telephone",
+                ))
             address = item.get("address")
             if isinstance(address, dict):
                 pieces = [
@@ -641,8 +766,95 @@ class _PageParser(HTMLParser):
             elif isinstance(address, str) and address.strip():
                 self.structured_lines.append(f"Address: {address.strip()}")
 
+    @staticmethod
+    def _ld_text(item: dict, key: str) -> str:
+        value = item.get(key)
+        return value.strip()[:200] if isinstance(value, str) else ""
+
+    def _consume_ld_contact_point(self, item: dict) -> None:
+        contact_type = self._ld_text(item, "contactType")
+        name = self._ld_text(item, "name")
+        url = self._ld_text(item, "url")
+        email = self._ld_text(item, "email")
+        telephone = self._ld_text(item, "telephone")
+        if email:
+            self._add_contact(ContactLink(
+                kind="email", value=email.removeprefix("mailto:"),
+                text="JSON-LD contactPoint", name=name,
+                contact_type=contact_type, url=url,
+            ))
+        if telephone:
+            self._add_contact(ContactLink(
+                kind="phone", value=telephone.removeprefix("tel:"),
+                text="JSON-LD contactPoint", name=name,
+                contact_type=contact_type, url=url,
+            ))
+        if url and not email and not telephone:
+            self._add_contact(ContactLink(
+                kind="contact_form", value=urljoin(self.base_url, url),
+                text="JSON-LD contactPoint", name=name,
+                contact_type=contact_type, url=urljoin(self.base_url, url),
+            ))
+
+    def _consume_ld_person(self, item: dict) -> None:
+        name = self._ld_text(item, "name")
+        if not name:
+            return
+        email = self._ld_text(item, "email").removeprefix("mailto:")
+        telephone = self._ld_text(item, "telephone").removeprefix("tel:")
+        self._add_contact(ContactLink(
+            kind="person", value=email or telephone or name,
+            text="JSON-LD Person", name=name,
+            job_title=self._ld_text(item, "jobTitle"),
+            contact_type=email and "email" or (telephone and "phone" or ""),
+            url=self._ld_text(item, "url"),
+        ))
+        if email and telephone:
+            self._add_contact(ContactLink(
+                kind="phone", value=telephone, text="JSON-LD Person",
+                name=name, job_title=self._ld_text(item, "jobTitle"),
+            ))
+
+
+def _whatsapp_number_from_url(href: str) -> str:
+    """Digits (with leading +) from a WhatsApp deep link, else ''."""
+    try:
+        parts = urlsplit(href.strip())
+    except ValueError:
+        return ""
+    host = (parts.hostname or "").lower()
+    digits = ""
+    if parts.scheme.lower() == "whatsapp":
+        query = parse_qs(parts.query)
+        digits = (query.get("phone") or [""])[0]
+    elif host in {"wa.me", "www.wa.me"}:
+        digits = parts.path.strip("/").split("/", 1)[0]
+    elif host in {"api.whatsapp.com", "www.api.whatsapp.com"}:
+        query = parse_qs(parts.query)
+        digits = (query.get("phone") or [""])[0]
+    digits = re.sub(r"\D", "", unquote(digits or ""))
+    if 7 <= len(digits) <= 15:
+        return "+" + digits
+    return ""
+
 
 def extract_html(body: bytes, content_type: str, base_url: str) -> tuple[str, str, tuple[PageLink, ...]]:
+    """Title, sanitised text and page links (legacy 3-tuple contract)."""
+    title, text, links, _contacts = extract_html_with_contacts(
+        body, content_type, base_url
+    )
+    return title, text, links
+
+
+def extract_html_with_contacts(
+    body: bytes, content_type: str, base_url: str
+) -> tuple[str, str, tuple[PageLink, ...], tuple[ContactLink, ...]]:
+    """Like :func:`extract_html` plus published contact channels.
+
+    Contact links (mailto/tel/WhatsApp anchors, form actions, JSON-LD
+    ``contactPoint``/``Person``) are returned separately so contact
+    extraction never depends on the truncated/sanitised page text.
+    """
     charset = "utf-8"
     match = re.search(r"charset=([\w.-]+)", content_type or "", re.IGNORECASE)
     if match:
@@ -652,7 +864,7 @@ def extract_html(body: bytes, content_type: str, base_url: str) -> tuple[str, st
     except LookupError:
         decoded = body.decode("utf-8", errors="replace")
     if "text/plain" in (content_type or ""):
-        return "", sanitize_untrusted_text(html.unescape(decoded)), ()
+        return "", sanitize_untrusted_text(html.unescape(decoded)), (), ()
     parser = _PageParser(base_url)
     try:
         parser.feed(decoded)
@@ -675,7 +887,11 @@ def extract_html(body: bytes, content_type: str, base_url: str) -> tuple[str, st
     for link in parser.links:
         clean = link.url.split("#", 1)[0]
         links.setdefault(clean, PageLink(url=clean, text=link.text))
-    return title, text, tuple(links.values())
+    contacts: dict[tuple[str, str, str], ContactLink] = {}
+    for contact in parser.contact_links:
+        key = (contact.kind, contact.value.lower(), contact.name.lower())
+        contacts.setdefault(key, contact)
+    return title, text, tuple(links.values()), tuple(contacts.values())
 
 
 def classify_link(url: str, text: str = "") -> str | None:
@@ -1092,6 +1308,7 @@ class OfficialWebsiteRetriever:
         timeout_seconds: float | None = None,
         execution_profile: str = "sync",
         partial_result_callback: Callable[[RetrievalResult], None] | None = None,
+        discover_related: bool = True,
     ) -> RetrievalResult:
         start = normalise_start_url(website, domain)
         if start is None:
@@ -1111,6 +1328,7 @@ class OfficialWebsiteRetriever:
             timeout_seconds=timeout_seconds,
             execution_profile=execution_profile,
             partial_result_callback=partial_result_callback,
+            discover_related=discover_related,
         )
 
     async def retrieve_url(
@@ -1119,7 +1337,12 @@ class OfficialWebsiteRetriever:
         timeout_seconds: float | None = None,
         execution_profile: str = "sync",
         partial_result_callback: Callable[[RetrievalResult], None] | None = None,
+        discover_related: bool = True,
     ) -> RetrievalResult:
+        # ``discover_related=False`` fetches only the start URL: for
+        # callers that already hold verified evidence URLs (e.g.
+        # contact discovery reusing research evidence) and must not
+        # redo homepage/about/contact discovery.
         # ``partial_result_callback`` (optional) receives an immutable
         # snapshot after every diagnostic event and every retrieved
         # page, so a caller enforcing the same evidence deadline from
@@ -1360,7 +1583,9 @@ class OfficialWebsiteRetriever:
                 )
                 continue
             extraction_started = self.clock()
-            title, text, links = extract_html(response.body, content_type, final_url)
+            title, text, links, page_contacts = extract_html_with_contacts(
+                response.body, content_type, final_url
+            )
             budget.record(
                 "parsing", "ok", "html_parsed", started=extraction_started,
                 count=len(response.body), http_status=response.status,
@@ -1379,7 +1604,9 @@ class OfficialWebsiteRetriever:
             text = prioritize_identity_activity_text(
                 text, min(limits.max_text_chars_per_page, remaining_text)
             )
-            if len(text) < 40:
+            # A contact page may publish only a form/mailto with
+            # almost no prose; its contact links are still evidence.
+            if len(text) < 40 and not page_contacts:
                 budget.failures.append(RetrievalFailure(url=url, code="insufficient_page_text"))
                 budget.record(
                     "extraction", "rejected", "insufficient_page_text",
@@ -1403,6 +1630,7 @@ class OfficialWebsiteRetriever:
                 content_type=media_type,
                 byte_count=len(response.body),
                 page_kind=kind,
+                contact_links=page_contacts,
             )
             pages.append(page)
             # Snapshot immediately: the extraction diagnostic was
@@ -1413,7 +1641,7 @@ class OfficialWebsiteRetriever:
             if kind in {"about", "contact"}:
                 succeeded_kinds.add(kind)
 
-            if kind == "homepage":
+            if kind == "homepage" and discover_related:
                 about_links: list[str] = []
                 contact_links: list[str] = []
                 for link in links:

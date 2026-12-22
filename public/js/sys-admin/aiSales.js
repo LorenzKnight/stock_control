@@ -1240,69 +1240,6 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 	}
 
 
-	async function findContactsProspect(
-		salesCompanyId
-	) {
-		const response =
-			await fetch(
-				'api/find_sales_contacts.php',
-				{
-					method: 'POST',
-
-					headers: {
-						'Accept':
-							'application/json',
-
-						'Content-Type':
-							'application/json'
-					},
-
-					body:
-						JSON.stringify(
-							{
-								sales_company_id:
-									salesCompanyId
-							}
-						)
-				}
-			);
-
-
-		const responseText =
-			await response.text();
-
-
-		let data;
-
-
-		try {
-			data =
-				JSON.parse(
-					responseText
-				);
-
-		} catch (error) {
-			throw new Error(
-				researchTr('server_http_error', 'Server returned HTTP {status} instead of JSON.').replace('{status}', response.status)
-			);
-		}
-
-
-		if (
-			!response.ok ||
-			!data.success
-		) {
-			throw new Error(
-				data.message ||
-					researchTr('could_not_search_contacts', 'Could not search company contacts.')
-			);
-		}
-
-
-		return data.data;
-	}
-
-
 	async function qualifyProspect(
 		salesCompanyId
 	) {
@@ -1827,7 +1764,11 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 	// accessible. Duplicate reasons and detail rows are
 	// shown once. Everything is escaped; the server
 	// already sanitized the payload.
-	function researchDiagnosticsHtml(diagnostics) {
+	function researchDiagnosticsHtml(
+		diagnostics,
+		titleKey = 'research_diagnostics',
+		titleFallback = 'Research diagnostics'
+	) {
 		if (
 			!diagnostics ||
 			typeof diagnostics !== 'object' ||
@@ -2118,10 +2059,7 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 			<details class="ai-sales-research-diagnostics">
 				<summary>
 					<span>${escapeHtml(
-						researchTr(
-							'research_diagnostics',
-							'Research diagnostics'
-						)
+						researchTr(titleKey, titleFallback)
 					)}</span>
 					<span class="ai-sales-research-count">${total}</span>
 				</summary>
@@ -3952,6 +3890,19 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 		diagnosticsHtml: researchDiagnosticsHtml,
 		progressHtml: researchProgressHtml
 	};
+	window.__aiSalesRenderContacts =
+		(company, contacts, options) =>
+			renderContactsSection(company, contacts, options);
+	window.__aiSalesRenderSalesContact = contact =>
+		renderSalesContact(contact);
+	window.__aiSalesContactDiscovery = {
+		submit: submitContactDiscovery,
+		poll: pollContactDiscoveryJob,
+		recover: recoverContactDiscovery,
+		progressHtml: contactDiscoveryProgressHtml,
+		renderSection: renderContactsSection,
+		renderContact: renderSalesContact
+	};
 
 	function renderCompanyResearch(company) {
 		const status = String(
@@ -4049,17 +4000,13 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 		`);
 	}
 
-	function getQualificationStatusBubble(status) {
-		switch (String(status || '').toUpperCase()) {
-			case 'COMPLETED':
-			case 'QUALIFYING':
-				return 'bubble bubble-info';
-			case 'FAILED':
-				return 'bubble bubble-danger';
-			case 'PENDING':
-			default:
-				return 'bubble bubble-warning';
-		}
+	// Qualification status badge: dedicated classes (not
+	// the generic bubble-success/warning palette) so the
+	// screenshot contract holds in every state — COMPLETED
+	// green, STALE amber, PROCESSING blue, FAILED red,
+	// PENDING/WAITING neutral — with AA contrast in CSS.
+	function qualificationStatusBadge(state, label) {
+		return `<span class="bubble ai-sales-qualification-status ai-sales-qualification-status--${state}">${escapeHtml(label)}</span>`;
 	}
 
 	// Qualification level is a stored enum; display it
@@ -4077,21 +4024,30 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 		);
 	}
 
-	function getQualificationLevelBubble(level) {
-		// Green is reserved for verified evidence; a high
-		// qualification level is blue, never green.
-		switch (String(level || '').toUpperCase()) {
-			case 'HIGH':
-				return 'bubble bubble-info';
-			case 'MEDIUM':
-				return 'bubble bubble-warning';
-			case 'LOW':
-				return 'bubble bubble-danger';
-			default:
-				return 'bubble bubble-neutral';
-		}
+	// HIGH / MEDIUM / LOW stay visually distinct (blue /
+	// amber / red); green is reserved for the COMPLETED
+	// status badge and verified evidence.
+	function qualificationLevelBadge(level) {
+		const normalized = String(level || '')
+			.trim()
+			.toUpperCase();
+		const state = ['HIGH', 'MEDIUM', 'LOW']
+			.includes(normalized)
+			? normalized.toLowerCase()
+			: 'unknown';
+		return `<span class="bubble ai-sales-qualification-level-badge ai-sales-qualification-level-badge--${state}">${escapeHtml(qualificationLevelLabel(level) || '-')}</span>`;
 	}
 
+	// Company Qualification card, per Lorenz's screenshot:
+	// white container, subtle border, rounded corners,
+	// title left with a compact status badge right, a
+	// divider, two equal soft-neutral cards side by side
+	// (Score large and bold with a small /100, and
+	// Qualification with a compact level badge), a
+	// full-width soft Reason panel with a bold label, and
+	// the timestamp small and muted at the bottom.
+	// Presentation only: persisted score/level/reason and
+	// canonical staleness are rendered as stored.
 	function renderCompanyQualification(company) {
 		const status = String(
 			company.qualification_status || 'PENDING'
@@ -4099,19 +4055,50 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 		const researchStatus = String(
 			company.research_status || ''
 		).toUpperCase();
-		const header = pill => `
+		const level = String(
+			company.qualification_level || ''
+		).toUpperCase();
+		const header = badge => `
 			<div class="ai-sales-header ai-sales-qualification-header">
 				<h3>${escapeHtml(researchTr('company_qualification', 'Company Qualification'))}</h3>
-				${pill}
+				${badge}
 			</div>`;
-		const shell = body => `
+		const shell = (state, body) => `
 			<section
 				class="ai-sales-card ai-sales-qualification-card"
 				id="ai-sales-company-qualification"
+				data-qualification-status="${state}"
 				aria-label="${escapeHtml(researchTr('company_qualification', 'Company Qualification'))}"
 			>
 				${body}
 			</section>`;
+		const scoreText = () => {
+			const score = Number(company.qualification_score);
+			return Number.isFinite(score)
+				? String(Math.round(score * 100) / 100)
+				: '-';
+		};
+		// The two equal soft-neutral summary cards.
+		const summaryCards = stale => `
+			<div class="ai-sales-qualification-summary${stale ? ' ai-sales-qualification-summary--stale' : ''}">
+				<div class="ai-sales-qualification-score">
+					<span>${escapeHtml(stale
+						? researchTr('previous_qualification', 'Previous qualification')
+						: researchTr('qualification_score', 'Score'))}</span>
+					<strong>${escapeHtml(scoreText())}<small> / 100</small></strong>
+				</div>
+				<div class="ai-sales-qualification-level">
+					<span>${escapeHtml(researchTr('qualification_level', 'Qualification'))}</span>
+					${qualificationLevelBadge(level)}
+				</div>
+			</div>`;
+		const reasonPanel = (label, text) => `
+			<div class="ai-sales-qualification-reason">
+				<strong>${escapeHtml(label)}</strong>
+				<p>${escapeHtml(text)}</p>
+			</div>`;
+		const dateLine = () => `
+			${company.qualified_at ? `<p class="ai-sales-qualification-date">${escapeHtml(researchTr('qualified_at', 'Qualified'))}: ${escapeHtml(company.qualified_at)}</p>` : ''}`;
 
 		// A previous score stays visible only as historical
 		// and stale whenever the latest research is
@@ -4119,50 +4106,41 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 		// than the qualification — never as the current
 		// result.  Score, level and qualified_at are kept.
 		const staleness = qualificationStaleness(company);
-		const staleHtml = () => {
-			const level = String(
-				company.qualification_level || ''
-			).toUpperCase();
+		const staleShell = extra => {
 			const reason = researchStatus === 'INSUFFICIENT_EVIDENCE'
 				? researchTr('qualification_not_rerun', 'Qualification was not re-run because the latest research found insufficient verified evidence.')
 				: researchStatus === 'FAILED'
 					? researchTr('qualification_stale_failed', 'Qualification was not re-run because the latest research did not complete.')
 					: researchTr('qualification_stale_newer', 'A newer research run superseded this qualification.');
-			return `
-				<div class="ai-sales-qualification-stale">
-					<div class="ai-sales-qualification-stale-score">
-						<span>${escapeHtml(researchTr('previous_qualification', 'Previous qualification'))}</span>
-						<strong>${escapeHtml(Number(company.qualification_score))}<small> / 100</small></strong>
-						${level ? `<span class="bubble bubble-neutral">${escapeHtml(qualificationLevelLabel(level))}</span>` : ''}
-					</div>
-					<div class="ai-sales-qualification-stale-note">
-						<p><strong>${escapeHtml(researchTr('qualification_stale', 'Historical score — stale, not current.'))}</strong></p>
-						<p>${escapeHtml(reason)}</p>
-						${company.qualified_at ? `<p class="ai-sales-qualification-date">${escapeHtml(researchTr('qualified_at', 'Qualified'))}: ${escapeHtml(company.qualified_at)}</p>` : ''}
-						${staleness.latest ? `<p class="ai-sales-qualification-date">${escapeHtml(researchTr('researched_at', 'Researched'))}: ${escapeHtml(staleness.latest)}</p>` : ''}
-					</div>
-				</div>`;
+			return shell('stale', `
+				${header(qualificationStatusBadge('stale', researchTr('qualification_stale_badge', 'STALE')))}
+				${summaryCards(true)}
+				${reasonPanel(
+					researchTr('qualification_reason', 'Reason'),
+					`${researchTr('qualification_stale', 'Historical score — stale, not current.')} ${reason}`
+				)}
+				${extra || ''}
+				${dateLine()}
+				${staleness.latest ? `<p class="ai-sales-qualification-date">${escapeHtml(researchTr('researched_at', 'Researched'))}: ${escapeHtml(staleness.latest)}</p>` : ''}
+			`);
 		};
-		const staleShell = extra => shell(`
-			${header(`<span class="bubble bubble-warning">${escapeHtml(researchTr('qualification_stale_badge', 'STALE'))}</span>`)}
-			${staleHtml()}
-			${extra || ''}
-		`);
 
 		if (researchStatus !== 'COMPLETED') {
 			if (staleness.stale) {
 				return staleShell();
 			}
-			return shell(`
-				${header(`<span class="bubble bubble-neutral">${escapeHtml(researchTr('status_waiting', 'WAITING'))}</span>`)}
+			return shell('waiting', `
+				${header(qualificationStatusBadge('waiting', researchTr('status_waiting', 'WAITING')))}
 				<p class="ai-sales-qualification-message">${escapeHtml(researchStatus === 'INSUFFICIENT_EVIDENCE' ? researchTr('qualification_waiting_insufficient', 'Research found insufficient verified evidence, so qualification was not run.') : researchTr('qualification_waiting_research', 'Company research must be completed first.'))}</p>
 			`);
 		}
 
-		if (status === 'QUALIFYING') {
-			return shell(`
-				${header(`<span class="${getQualificationStatusBubble(status)}">${escapeHtml(researchTr('status_qualifying', 'QUALIFYING'))}</span>`)}
-				<div class="ai-sales-research-progress" role="status" aria-live="polite">
+		if (status === 'QUALIFYING' || status === 'PROCESSING') {
+			return shell('processing', `
+				${header(qualificationStatusBadge('processing', status === 'PROCESSING'
+					? researchTr('status_processing', 'PROCESSING')
+					: researchTr('status_qualifying', 'QUALIFYING')))}
+				<div class="ai-sales-research-progress ai-sales-qualification-progress" data-qualification-progress="processing" role="status" aria-live="polite">
 					<span class="ai-sales-research-spinner" aria-hidden="true"></span>
 					<span class="ai-sales-research-progress-text">
 						<strong>${escapeHtml(researchTr('qualifying_company', 'Qualifying company...'))}</strong>
@@ -4170,7 +4148,8 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 					</span>
 					<span class="ai-sales-research-progress-bar" aria-hidden="true"><span></span></span>
 				</div>
-				${staleness.stale ? staleHtml() : ''}
+				${staleness.stale ? summaryCards(true) : ''}
+				${dateLine()}
 			`);
 		}
 
@@ -4185,13 +4164,14 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 			if (staleness.stale) {
 				return staleShell(retry);
 			}
-			return shell(`
-				${header(`<span class="${getQualificationStatusBubble(status)}">${escapeHtml(researchTr('status_failed', 'FAILED'))}</span>`)}
+			return shell('failed', `
+				${header(qualificationStatusBadge('failed', researchTr('status_failed', 'FAILED')))}
 				<div class="ai-sales-research-alert ai-sales-research-alert--error" role="alert">
 					${researchIcon('warning')}
 					<p>${escapeHtml(researchTr('qualification_failed', 'Company qualification could not be completed.'))}</p>
 				</div>
 				${retry}
+				${dateLine()}
 			`);
 		}
 
@@ -4199,8 +4179,8 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 			if (staleness.stale) {
 				return staleShell();
 			}
-			return shell(`
-				${header(`<span class="${getQualificationStatusBubble(status)}">${escapeHtml(researchTr('status_pending', 'PENDING'))}</span>`)}
+			return shell('pending', `
+				${header(qualificationStatusBadge('pending', researchTr('status_pending', 'PENDING')))}
 				<p class="ai-sales-qualification-message">${escapeHtml(researchTr('qualification_waiting', 'Waiting for automatic qualification.'))}</p>
 			`);
 		}
@@ -4209,27 +4189,17 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 			return staleShell();
 		}
 
-		const score = Number(company.qualification_score ?? 0);
-		const level = String(
-			company.qualification_level || ''
-		).toUpperCase();
-		return shell(`
-			${header(`<span class="${getQualificationStatusBubble(status)}">${escapeHtml(researchTr('status_completed', 'COMPLETED'))}</span>`)}
-			<div class="ai-sales-qualification-summary">
-				<div class="ai-sales-qualification-score">
-					<span>${escapeHtml(researchTr('qualification_score', 'Score'))}</span>
-					<strong>${escapeHtml(score)}</strong>
-					<small>/ 100</small>
-				</div>
-				<div class="ai-sales-qualification-level">
-					<span>${escapeHtml(researchTr('qualification_level', 'Qualification'))}</span>
-					<div class="${getQualificationLevelBubble(level)}">${escapeHtml(qualificationLevelLabel(level) || '-')}</div>
-				</div>
-			</div>
-			${company.qualification_reason ? `<div class="ai-sales-qualification-reason"><strong>${escapeHtml(researchTr('qualification_reason', 'Reason'))}</strong><p>${escapeHtml(company.qualification_reason)}</p></div>` : ''}
-			${company.qualified_at ? `<p class="ai-sales-qualification-date">${escapeHtml(researchTr('qualified_at', 'Qualified'))}: ${escapeHtml(company.qualified_at)}</p>` : ''}
+		return shell('completed', `
+			${header(qualificationStatusBadge('completed', researchTr('status_completed', 'COMPLETED')))}
+			${summaryCards(false)}
+			${company.qualification_reason ? reasonPanel(
+				researchTr('qualification_reason', 'Reason'),
+				company.qualification_reason
+			) : ''}
+			${dateLine()}
 		`);
 	}
+
 
 	function getContactSearchStatusBubble(
 		status
@@ -4554,7 +4524,7 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 
 
 					<section
-						class="ai-sales-card"
+						class="ai-sales-card ai-sales-contacts-card"
 						id="ai-sales-contacts"
 					>
 						<p>
@@ -6070,611 +6040,1423 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 	}
 
 	
-	async function loadSalesContacts(
-		company
+	// ---- Verified contact discovery (Phase 2 UI) ----
+	// Presentation only: contacts render exactly as
+	// persisted (no JS identity reconciliation, no
+	// reclassification of verification state).  Every
+	// contact field is untrusted external content and is
+	// escaped; mailto/tel/wa.me/external links are only
+	// built from values that validate for that scheme.
+	const contactDiscoveryPolling = new Map();
+	const contactDiscoveryInFlight = new Set();
+
+	function contactText(value) {
+		return String(value ?? '').trim();
+	}
+
+	function contactEnumKey(value) {
+		return contactText(value)
+			.toUpperCase()
+			.replace(/[^A-Z0-9]+/g, '_')
+			.replace(/^_+|_+$/g, '');
+	}
+
+	// Compact type indicator: named / department /
+	// generic / phone / whatsapp / form.  A persisted
+	// contact_type wins; without one the indicator is
+	// derived from which channel fields are present
+	// (presentation only, never stored back).
+	function contactTypeInfo(contact) {
+		const fallbacks = {
+			named: 'Named contact',
+			department: 'Department',
+			generic: 'Generic contact',
+			phone: 'Phone',
+			whatsapp: 'WhatsApp',
+			form: 'Contact form'
+		};
+		const known = {
+			NAMED: 'named',
+			NAMED_PERSON: 'named',
+			PERSON: 'named',
+			INDIVIDUAL: 'named',
+			DEPARTMENT: 'department',
+			DEPT: 'department',
+			GENERIC: 'generic',
+			GENERIC_CORPORATE: 'generic',
+			CORPORATE: 'generic',
+			COMPANY: 'generic',
+			GENERAL: 'generic',
+			PHONE: 'phone',
+			TELEPHONE: 'phone',
+			WHATSAPP: 'whatsapp',
+			FORM: 'form',
+			CONTACT_FORM: 'form'
+		};
+		const raw = contactEnumKey(
+			contact.contact_type || contact.type
+		);
+		if (raw && known[raw]) {
+			const key = known[raw];
+			return {
+				key,
+				label: researchTr(
+					`contact_type_${key}`,
+					fallbacks[key]
+				)
+			};
+		}
+		if (raw) {
+			// Unknown persisted value stays visible.
+			return {
+				key: 'generic',
+				label: aiSalesEnumLabel(
+					'contact_type_',
+					contact.contact_type || contact.type
+				)
+			};
+		}
+		const key = contactText(contact.name || contact.full_name)
+			? 'named'
+			: contactText(contact.department)
+				? 'department'
+				: contactText(contact.whatsapp)
+					&& !contactText(contact.email)
+					? 'whatsapp'
+					: contactText(contact.contact_form_url)
+						&& !contactText(contact.email)
+						? 'form'
+						: contactText(contact.phone)
+							&& !contactText(contact.email)
+							? 'phone'
+							: 'generic';
+		return {
+			key,
+			label: researchTr(
+				`contact_type_${key}`,
+				fallbacks[key]
+			)
+		};
+	}
+
+	// Verification badge from the persisted state:
+	// official published / externally corroborated /
+	// unverified / manual.  Absent state (legacy rows)
+	// shows no badge rather than inventing one.
+	function contactVerificationInfo(contact) {
+		const raw = contactEnumKey(
+			contact.verification_status
+				|| contact.verification_state
+		);
+		if (!raw) {
+			return null;
+		}
+		const known = {
+			OFFICIAL_PUBLISHED: 'official_published',
+			OFFICIAL: 'official_published',
+			OFFICIAL_VERIFIED: 'official_published',
+			VERIFIED_OFFICIAL: 'official_published',
+			EXTERNALLY_CORROBORATED: 'externally_corroborated',
+			EXTERNAL_CORROBORATED: 'externally_corroborated',
+			CORROBORATED: 'externally_corroborated',
+			EXTERNAL: 'externally_corroborated',
+			UNVERIFIED: 'unverified',
+			UNVERIFIED_SUGGESTION: 'unverified',
+			NOT_VERIFIED: 'unverified',
+			PENDING_VERIFICATION: 'unverified',
+			MANUAL: 'manual',
+			MANUALLY_VERIFIED: 'manual',
+			MANUAL_VERIFIED: 'manual',
+			VERIFIED: 'verified'
+		};
+		const fallbacks = {
+			official_published: 'Official published',
+			externally_corroborated: 'Externally corroborated',
+			unverified: 'Unverified',
+			manual: 'Manual',
+			verified: 'Verified'
+		};
+		const key = known[raw];
+		if (!key) {
+			return {
+				key: 'unverified',
+				label: aiSalesEnumLabel(
+					'contact_verification_',
+					contact.verification_status
+						|| contact.verification_state
+				)
+			};
+		}
+		return {
+			key,
+			label: researchTr(
+				`contact_verification_${key}`,
+				fallbacks[key]
+			)
+		};
+	}
+
+	function contactHttpUrl(value) {
+		try {
+			const url = new URL(contactText(value));
+			return url.protocol === 'http:'
+				|| url.protocol === 'https:'
+				? url
+				: null;
+		} catch {
+			return null;
+		}
+	}
+
+	function contactValidEmail(value) {
+		const email = contactText(value);
+		return /^[^\s@<>"']+@[^\s@<>"']+\.[^\s@<>"']+$/
+			.test(email)
+			? email
+			: '';
+	}
+
+	// tel: target only from a plausible phone number
+	// (digits, one leading +, common separators).
+	function contactTelHref(value) {
+		const phone = contactText(value);
+		if (!/^\+?[0-9][0-9\s().-]*$/.test(phone)) {
+			return '';
+		}
+		const digits = phone.replace(/\D/g, '');
+		if (digits.length < 7 || digits.length > 15) {
+			return '';
+		}
+		return `tel:${phone.startsWith('+') ? '+' : ''}${digits}`;
+	}
+
+	// wa.me target only from 7-15 digits.
+	function contactWhatsappHref(value) {
+		const digits = contactText(value).replace(/\D/g, '');
+		return digits.length >= 7 && digits.length <= 15
+			? `https://wa.me/${digits}`
+			: '';
+	}
+
+	// Relevance vs confidence, each only when persisted.
+	// Accepts a 0-1 fraction or a 0-100 score.
+	function contactScoreText(value) {
+		if (value === null || value === undefined
+			|| value === '') {
+			return '';
+		}
+		const number = Number(value);
+		if (!Number.isFinite(number)) {
+			return '';
+		}
+		const score = number > 0 && number <= 1
+			? Math.round(number * 100)
+			: Math.round(number);
+		return `${score} / 100`;
+	}
+
+	function contactEvidenceText(contact) {
+		const evidence = contact.evidence;
+		if (typeof evidence === 'string') {
+			return evidence.trim();
+		}
+		if (Array.isArray(evidence)) {
+			return evidence
+				.map(entry => typeof entry === 'string'
+					? entry
+					: contactText(
+						entry?.text || entry?.snippet
+							|| entry?.quote || entry?.summary
+					))
+				.filter(Boolean)
+				.join(' ');
+		}
+		if (evidence && typeof evidence === 'object') {
+			return contactText(
+				evidence.text || evidence.snippet
+					|| evidence.quote || evidence.summary
+			);
+		}
+		return '';
+	}
+
+	function contactChannelRow(kind, label, valueHtml) {
+		return `
+			<p class="ai-sales-contact-channel ai-sales-contact-channel--${kind}">
+				<span class="ai-sales-contact-channel-label">${escapeHtml(label)}</span>
+				${valueHtml}
+			</p>`;
+	}
+
+	function renderSalesContact(contact) {
+		const safe = contact && typeof contact === 'object'
+			? contact
+			: {};
+		const type = contactTypeInfo(safe);
+		const verification = contactVerificationInfo(safe);
+		const name = contactText(safe.name || safe.full_name);
+		const departmentKey = contactText(safe.department)
+			.toLowerCase().replace(/[^a-z_]/g, '');
+		const department = departmentKey
+			? researchTr(
+				'contact_department_' + departmentKey,
+				contactText(safe.department)
+			)
+			: '';
+		const title = contactText(safe.job_title || safe.title);
+		const heading = name || department || type.label;
+		const subtitleParts = [title, department]
+			.filter((part, index, parts) => part
+				&& part.toLowerCase() !== heading.toLowerCase()
+				&& parts.findIndex(other => other
+					&& other.toLowerCase() === part.toLowerCase())
+					=== index);
+		const channels = [];
+
+		const email = contactText(safe.email);
+		if (email) {
+			const valid = contactValidEmail(email);
+			channels.push(contactChannelRow(
+				'email',
+				researchTr('contact_email', 'Email'),
+				valid
+					? `<a class="ai-sales-contact-link" href="mailto:${escapeHtml(valid)}">${escapeHtml(email)}</a>`
+					: `<span class="ai-sales-contact-value-text">${escapeHtml(email)}</span>`
+			));
+		}
+		const phone = contactText(safe.phone);
+		if (phone) {
+			const href = contactTelHref(phone);
+			channels.push(contactChannelRow(
+				'phone',
+				researchTr('contact_phone', 'Phone'),
+				href
+					? `<a class="ai-sales-contact-link" href="${escapeHtml(href)}">${escapeHtml(phone)}</a>`
+					: `<span class="ai-sales-contact-value-text">${escapeHtml(phone)}</span>`
+			));
+		}
+		const whatsapp = contactText(safe.whatsapp);
+		if (whatsapp) {
+			const href = contactWhatsappHref(whatsapp);
+			channels.push(contactChannelRow(
+				'whatsapp',
+				researchTr('contact_whatsapp', 'WhatsApp'),
+				href
+					? `<a class="ai-sales-contact-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(whatsapp)}</a>`
+					: `<span class="ai-sales-contact-value-text">${escapeHtml(whatsapp)}</span>`
+			));
+		}
+		const formUrl = contactText(safe.contact_form_url);
+		if (formUrl) {
+			const url = contactHttpUrl(formUrl);
+			channels.push(contactChannelRow(
+				'form',
+				researchTr('contact_form', 'Contact form'),
+				url
+					? `<a class="ai-sales-contact-link" href="${escapeHtml(url.href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(researchTr('open_contact_form', 'Open contact form'))}</a>`
+					: `<span class="ai-sales-contact-value-text">${escapeHtml(formUrl)}</span>`
+			));
+		}
+		const linkedin = contactText(safe.linkedin_url);
+		if (linkedin) {
+			const url = contactHttpUrl(linkedin);
+			if (url) {
+				channels.push(contactChannelRow(
+					'linkedin',
+					'LinkedIn',
+					`<a class="ai-sales-contact-link" href="${escapeHtml(url.href)}" target="_blank" rel="noopener noreferrer">LinkedIn</a>`
+				));
+			}
+		}
+
+		const relevance = contactScoreText(safe.relevance_score);
+		const confidence = contactScoreText(safe.confidence_score);
+		const evidence = contactEvidenceText(safe);
+		const sourceUrl = contactHttpUrl(safe.source_url);
+		const discoveredAt = contactText(
+			safe.discovered_at || safe.created_at
+		);
+
+		return `
+			<article class="ai-sales-contact" data-contact-type="${type.key}"${verification ? ` data-contact-verification="${verification.key}"` : ''}>
+				<div class="ai-sales-contact-badges">
+					<span class="ai-sales-contact-type ai-sales-contact-type--${type.key}">${escapeHtml(type.label)}</span>
+					${verification ? `<span class="bubble ai-sales-contact-verification ai-sales-contact-verification--${verification.key}">${escapeHtml(verification.label)}</span>` : ''}
+					${safe.is_primary ? `<span class="bubble ai-sales-contact-primary">${escapeHtml(researchTr('primary_contact', 'Primary contact'))}</span>` : ''}
+				</div>
+				<strong class="ai-sales-contact-name">${escapeHtml(heading)}</strong>
+				${subtitleParts.length > 0 ? `<p class="ai-sales-contact-subtitle">${escapeHtml(subtitleParts.join(' · '))}</p>` : ''}
+				${channels.join('')}
+				${relevance || confidence ? `
+					<p class="ai-sales-contact-scores">
+						${relevance ? `<span class="ai-sales-contact-score"><span>${escapeHtml(researchTr('contact_relevance', 'Relevance'))}</span> <strong>${escapeHtml(relevance)}</strong></span>` : ''}
+						${confidence ? `<span class="ai-sales-contact-score"><span>${escapeHtml(researchTr('contact_confidence', 'Confidence'))}</span> <strong>${escapeHtml(confidence)}</strong></span>` : ''}
+					</p>` : ''}
+				${evidence ? `<p class="ai-sales-contact-evidence"><strong>${escapeHtml(researchTr('contact_evidence', 'Evidence'))}:</strong> ${escapeHtml(evidence)}</p>` : ''}
+				${sourceUrl || discoveredAt ? `
+					<p class="ai-sales-contact-meta">
+						${sourceUrl ? `<span class="ai-sales-contact-source">${escapeHtml(researchTr('source_label', 'Source'))}: <a class="ai-sales-contact-link" href="${escapeHtml(sourceUrl.href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(safe.source_type ? aiSalesEnumLabel('source_type_', safe.source_type) : sourceUrl.hostname)}</a></span>` : ''}
+						${discoveredAt ? `<span class="ai-sales-contact-discovered">${escapeHtml(researchTr('contact_discovered_at', 'Discovered'))}: ${escapeHtml(discoveredAt)}</span>` : ''}
+					</p>` : ''}
+			</article>`;
+	}
+
+	function contactDiscoveryProgressHtml(state, message) {
+		const progressState = [
+			'queued',
+			'processing',
+			'retrying'
+		].includes(state)
+			? state
+			: 'processing';
+		return `
+			<div
+				class="ai-sales-research-progress ai-sales-contact-progress"
+				data-contact-progress="${progressState}"
+				role="status"
+				aria-live="polite"
+			>
+				<span class="ai-sales-research-spinner" aria-hidden="true"></span>
+				<span class="ai-sales-research-progress-text">
+					<strong>${escapeHtml(message)}</strong>
+					<small>${escapeHtml(researchTr('contact_discovery_hint', 'Looking for verified public contact channels. No message will be sent.'))}</small>
+				</span>
+				<span class="ai-sales-research-progress-bar" aria-hidden="true"><span></span></span>
+			</div>`;
+	}
+
+	// Pure render of the Contacts card body.  `options.job`
+	// is the async discovery job publicView when known;
+	// otherwise the company's persisted
+	// contact_search_status drives the state.
+	function renderContactsSection(company, contacts, options = {}) {
+		const safeCompany = company || {};
+		const list = Array.isArray(contacts) ? contacts : [];
+		const job = options.job || null;
+		const salesCompanyId = Number(
+			safeCompany.sales_company_id
+		);
+		const qualificationStatus = String(
+			safeCompany.qualification_status || 'PENDING'
+		).toUpperCase();
+		const qualificationLevel = String(
+			safeCompany.qualification_level || ''
+		).toUpperCase();
+		// Manual contact discovery precedes final
+		// qualification: STALE, LOW and unqualified
+		// prospects are eligible with sufficient
+		// identity or an official website.  Automatic
+		// SKIPPED restrictions stay separate.
+		const hasContactIdentity = Boolean(
+			String(
+				safeCompany.company_name
+				|| safeCompany.verified_name || ''
+			).trim()
+			&& String(
+				safeCompany.website
+				|| safeCompany.domain
+				|| safeCompany.country
+				|| safeCompany.city
+				|| safeCompany.industry
+				|| safeCompany.business_activity
+				|| ''
+			).trim()
+		);
+		let contactSearchStatus = String(
+			safeCompany.contact_search_status || 'PENDING'
+		).toUpperCase();
+		// Compatibility with companies qualified before
+		// SKIPPED was introduced.
+		if (contactSearchStatus === 'PENDING'
+			&& qualificationStatus === 'COMPLETED'
+			&& qualificationLevel === 'LOW') {
+			contactSearchStatus = 'SKIPPED';
+		}
+
+		const jobStatus = String(job?.status || '').toUpperCase();
+		const jobOutcome = String(job?.outcome || '').toUpperCase();
+		const jobActive = jobStatus === 'PENDING'
+			|| jobStatus === 'PROCESSING';
+		const jobRetrying = jobStatus === 'PENDING'
+			&& Number(job?.attempts) > 0;
+		const jobNoContacts = jobStatus === 'COMPLETED'
+			&& [
+				'NO_CONTACTS',
+				'NO_CONTACTS_FOUND',
+				'INSUFFICIENT_EVIDENCE',
+				'NOT_FOUND',
+				'EMPTY',
+				'NONE'
+			]
+				.includes(jobOutcome);
+		const legacySearching = !job
+			&& contactSearchStatus === 'SEARCHING';
+		const active = jobActive || legacySearching;
+
+		// Header status badge.
+		let badgeState = 'pending';
+		let badgeLabel = researchTr(
+			'contact_status_pending', 'PENDING'
+		);
+		if (jobActive) {
+			badgeState = jobRetrying
+				? 'retrying'
+				: jobStatus === 'PENDING'
+					? 'queued'
+					: 'processing';
+			badgeLabel = researchTr(
+				`contact_status_${badgeState}`,
+				badgeState.toUpperCase()
+			);
+		} else if (jobStatus === 'FAILED'
+			|| (!job && contactSearchStatus === 'FAILED')) {
+			badgeState = 'failed';
+			badgeLabel = researchTr(
+				'contact_status_failed', 'FAILED'
+			);
+		} else if (jobNoContacts
+			|| (!job && contactSearchStatus === 'NOT_FOUND')) {
+			badgeState = 'no-contacts';
+			badgeLabel = researchTr(
+				'contact_status_no_contacts', 'NO CONTACTS'
+			);
+		} else if (jobStatus === 'COMPLETED'
+			|| (!job && ['COMPLETED', 'FOUND']
+				.includes(contactSearchStatus))) {
+			badgeState = 'completed';
+			badgeLabel = researchTr(
+				'contact_status_completed', 'COMPLETED'
+			);
+		} else if (legacySearching) {
+			badgeState = 'processing';
+			badgeLabel = researchTr(
+				'contact_status_processing', 'PROCESSING'
+			);
+		} else if (!job && contactSearchStatus === 'SKIPPED') {
+			badgeState = 'skipped';
+			badgeLabel = researchTr(
+				'contact_status_skipped', 'SKIPPED'
+			);
+		} else if (!hasContactIdentity
+			&& list.length === 0) {
+			badgeState = 'waiting';
+			badgeLabel = researchTr(
+				'contact_status_waiting', 'WAITING'
+			);
+		}
+
+		const failed = badgeState === 'failed';
+		const showButton = hasContactIdentity;
+		const buttonLabel = failed
+			? researchTr(
+				'retry_contact_discovery',
+				'Retry contact discovery'
+			)
+			: list.length > 0
+				|| ['COMPLETED', 'FOUND', 'NOT_FOUND']
+					.includes(contactSearchStatus)
+				|| jobStatus === 'COMPLETED'
+				? researchTr(
+					'rerun_contact_discovery',
+					'Re-run contact discovery'
+				)
+				: researchTr('find_contacts', 'Find contacts');
+
+		// Async progress / outcome panel.
+		let panelHtml = '';
+		if (active) {
+			const state = jobRetrying
+				? 'retrying'
+				: jobStatus === 'PENDING'
+					? 'queued'
+					: 'processing';
+			panelHtml = contactDiscoveryProgressHtml(
+				state,
+				state === 'retrying'
+					? researchTr('contact_discovery_retrying', 'Contact discovery will be retried automatically...')
+					: state === 'queued'
+						? researchTr('contact_discovery_queued', 'Contact discovery queued...')
+						: researchTr('searching_contacts', 'Searching for contacts...')
+			);
+		} else if (failed) {
+			panelHtml = `
+				<div class="ai-sales-research-alert ai-sales-research-alert--error ai-sales-contact-alert" role="alert">
+					${researchIcon('warning')}
+					<p>${escapeHtml(contactText(job?.error) || researchTr('contact_discovery_failed', 'Contact discovery could not be completed.'))}</p>
+				</div>
+				${job?.diagnostics ? researchDiagnosticsHtml(job.diagnostics, 'contact_discovery_diagnostics', 'Contact discovery diagnostics') : ''}`;
+		} else if (jobNoContacts && list.length > 0) {
+			panelHtml = `
+				<div class="ai-sales-research-alert ai-sales-research-alert--warning ai-sales-contact-alert" role="status">
+					${researchIcon('warning')}
+					<p>${escapeHtml(researchTr('contact_discovery_no_contacts', 'No new verified contacts were found.'))}</p>
+				</div>`;
+		} else if (jobStatus === 'COMPLETED' && list.length > 0) {
+			panelHtml = `
+				<div class="ai-sales-research-alert ai-sales-contact-alert ai-sales-contact-alert--completed" role="status">
+					${researchIcon('check')}
+					<p>${escapeHtml(researchTr('contact_discovery_completed', 'Contact discovery completed.'))}</p>
+				</div>`;
+		}
+
+		// Body: list, or a localized empty / waiting state.
+		let bodyHtml = '';
+		if (list.length > 0) {
+			bodyHtml = `
+				<div class="ai-sales-contact-list">
+					${list.map(contact => renderSalesContact(contact)).join('')}
+				</div>`;
+		} else if (!hasContactIdentity
+			&& !active && !failed) {
+			bodyHtml = `
+				<div class="ai-sales-contacts-empty" data-contacts-empty="waiting">
+					<p>${escapeHtml(researchTr('contact_identity_first', 'Company identity or official website information is required first.'))}</p>
+				</div>`;
+		} else if (!job && contactSearchStatus === 'SKIPPED') {
+			bodyHtml = `
+				<div class="ai-sales-contacts-empty" data-contacts-empty="skipped">
+					<p>${escapeHtml(researchTr('contact_skipped_low', 'Automatic contact search was skipped because the company received a LOW qualification.'))}</p>
+				</div>`;
+		} else if (!active && !failed) {
+			bodyHtml = `
+				<div class="ai-sales-contacts-empty" data-contacts-empty="none">
+					<strong>${escapeHtml(researchTr('contacts_empty', 'No contacts yet'))}</strong>
+					<p>${escapeHtml(badgeState === 'no-contacts'
+						? researchTr('no_contacts_found_msg', 'No verified relevant contacts were found.')
+						: researchTr('contacts_empty_hint', 'Run contact discovery to look for verified public contact channels.'))}</p>
+					${safeCompany.contact_searched_at ? `<p class="ai-sales-contact-search-date">${escapeHtml(researchTr('searched_label', 'Searched'))}: ${escapeHtml(safeCompany.contact_searched_at)}</p>` : ''}
+				</div>`;
+		}
+
+		return `
+			<div class="ai-sales-card-title ai-sales-contacts-header">
+				<h3 class="ai-sales-contacts-title">
+					<span class="ai-sales-message-meta-item">
+						<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false" style="width: 20px; height: 20px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="7.5" r="3"></circle><path d="M6 20v-1c0-3.1 2.7-5.5 6-5.5s6 2.4 6 5.5v1"></path><path d="M6 20h12"></path></svg>
+						${escapeHtml(researchTr('contacts', 'Contacts'))}
+						${list.length > 0 ? `<span class="ai-sales-contacts-count">${list.length}</span>` : ''}
+					</span>
+				</h3>
+				<span class="bubble ai-sales-contact-status ai-sales-contact-status--${badgeState}">${escapeHtml(badgeLabel)}</span>
+			</div>
+			${showButton ? `
+				<div class="ai-sales-contact-actions">
+					<button type="button" class="ai-sales-research-btn ai-sales-research-btn--primary button-style-agree ai-sales-contact-discovery-btn" data-find-contacts-company-id="${salesCompanyId}"${active ? ' disabled aria-busy="true"' : ''}>
+						${researchIcon('refresh')}
+						<span data-contact-button-label>${escapeHtml(buttonLabel)}</span>
+					</button>
+				</div>` : ''}
+			<div id="ai-sales-contact-discovery-status" class="ai-sales-contact-discovery-status">${panelHtml}</div>
+			${bodyHtml}`;
+	}
+
+	function contactDiscoveryElements(salesCompanyId) {
+		return {
+			panel: document.getElementById(
+				'ai-sales-contact-discovery-status'
+			),
+			button: document.querySelector(
+				`[data-find-contacts-company-id="${salesCompanyId}"]`
+			)
+		};
+	}
+
+	function showContactDiscoveryStatus(
+		salesCompanyId,
+		message,
+		diagnostics = null,
+		isError = false,
+		progressState = null
 	) {
-		const contactsContainer =
-			document.getElementById(
-				'ai-sales-contacts'
+		const { panel } =
+			contactDiscoveryElements(salesCompanyId);
+		if (!panel) {
+			return;
+		}
+		if (!message && !diagnostics) {
+			panel.innerHTML = '';
+			return;
+		}
+		if (progressState && !isError) {
+			panel.innerHTML =
+				contactDiscoveryProgressHtml(
+					progressState,
+					message
+				) + researchDiagnosticsHtml(
+					diagnostics,
+					'contact_discovery_diagnostics',
+					'Contact discovery diagnostics'
+				);
+			return;
+		}
+		panel.innerHTML = `
+			<div
+				class="ai-sales-research-alert ai-sales-contact-alert ${isError
+					? 'ai-sales-research-alert--error'
+					: 'ai-sales-research-alert--warning'}"
+				role="${isError ? 'alert' : 'status'}"
+				aria-live="polite"
+			>
+				${researchIcon('warning')}
+				<p>${escapeHtml(message)}</p>
+			</div>
+			${researchDiagnosticsHtml(
+				diagnostics,
+				'contact_discovery_diagnostics',
+				'Contact discovery diagnostics'
+			)}`;
+	}
+
+	function setContactDiscoveryButtonBusy(
+		salesCompanyId,
+		busy,
+		label = null
+	) {
+		const { button } =
+			contactDiscoveryElements(salesCompanyId);
+		if (!button) {
+			return;
+		}
+		button.disabled = busy;
+		button.setAttribute?.(
+			'aria-busy',
+			busy ? 'true' : 'false'
+		);
+		button.classList?.toggle(
+			'is-busy',
+			Boolean(busy)
+		);
+		// While busy the progress indicator carries the
+		// status label; the button keeps its action label.
+		if (label && !busy) {
+			const labelElement = button.querySelector?.(
+				'[data-contact-button-label]'
+			);
+			if (labelElement) {
+				labelElement.textContent = label;
+			} else {
+				button.textContent = label;
+			}
+		}
+	}
+
+	// Browser state per company, bound to the
+	// authenticated user before enqueue — same contract
+	// as async research (see research job state above).
+	function readContactDiscoveryJobStates() {
+		try {
+			const parsed = JSON.parse(
+				researchJobStorage()
+					?.getItem('aiSalesContactDiscoveryJobs')
+					|| '{}'
+			);
+			return parsed && typeof parsed === 'object'
+				&& !Array.isArray(parsed)
+				? parsed
+				: {};
+		} catch {
+			return {};
+		}
+	}
+
+	function readContactDiscoveryJobState(salesCompanyId) {
+		const state = readContactDiscoveryJobStates()[
+			String(salesCompanyId)
+		];
+		return state && typeof state === 'object'
+			? state
+			: null;
+	}
+
+	function saveContactDiscoveryJobState(salesCompanyId, state) {
+		const states = readContactDiscoveryJobStates();
+		if (state) {
+			states[String(salesCompanyId)] = state;
+		} else {
+			delete states[String(salesCompanyId)];
+		}
+		try {
+			researchJobStorage()?.setItem(
+				'aiSalesContactDiscoveryJobs',
+				JSON.stringify(states)
+			);
+		} catch {
+			// Storage unavailable: polling still works for
+			// this view; refresh recovery falls back to the
+			// latest-job lookup by company.
+		}
+	}
+
+	function newContactDiscoveryRequestKey() {
+		const uuid =
+			window.crypto?.randomUUID?.() ||
+			`${Date.now()}-${Math.random()
+				.toString(36)
+				.slice(2, 12)}`;
+		return `contacts-${uuid}`.slice(0, 64);
+	}
+
+	// Fresh authenticated identity from the server; page
+	// globals are never trusted for the binding.
+	async function currentContactDiscoveryUser() {
+		try {
+			const { response, data } =
+				await fetchDiscoveryJson(
+					'api/get_sales_contact_discovery_status.php'
+						+ '?current_user=1',
+					{
+						headers: {
+							'Accept': 'application/json'
+						}
+					},
+					window.__AI_SALES_FETCH_TIMEOUT_MS || 10000
+				);
+			const userId = Number(data?.data?.user_id);
+			if (response.ok && data?.success
+				&& Number.isInteger(userId) && userId > 0) {
+				return { userId, status: response.status };
+			}
+			return { userId: null, status: response.status };
+		} catch (networkError) {
+			return { userId: null, status: 0 };
+		}
+	}
+
+	function showContactDiscoveryAuthFailure(
+		salesCompanyId,
+		status
+	) {
+		showContactDiscoveryStatus(
+			salesCompanyId,
+			status === 401 || status === 403
+				? researchTr(
+					'contact_discovery_session_expired',
+					'Your session has expired. Sign in again to resume checking contact discovery.'
+				)
+				: researchTr(
+					'contact_discovery_queue_failed',
+					'Could not queue contact discovery. Submit again to safely resume the same request.'
+				),
+			null,
+			true
+		);
+		setContactDiscoveryButtonBusy(
+			salesCompanyId,
+			false,
+			researchTr(
+				'retry_contact_discovery',
+				'Retry contact discovery'
+			)
+		);
+	}
+
+	async function pollContactDiscoveryJob(salesCompanyId, jobId) {
+		if (contactDiscoveryPolling.has(salesCompanyId)) {
+			return contactDiscoveryPolling.get(salesCompanyId);
+		}
+		const polling = (async () => {
+			while (true) {
+				let result;
+				try {
+					result = await fetchDiscoveryJson(
+						'api/get_sales_contact_discovery_status.php'
+							+ `?job_id=${encodeURIComponent(jobId)}`,
+						{
+							headers: {
+								'Accept': 'application/json'
+							}
+						},
+						window.__AI_SALES_FETCH_TIMEOUT_MS || 10000
+					);
+				} catch (networkError) {
+					showContactDiscoveryStatus(
+						salesCompanyId,
+						researchTr(
+							'contact_discovery_connection_retry',
+							'Connection interrupted. Retrying contact discovery status...'
+						),
+						null,
+						false,
+						'retrying'
+					);
+					await discoveryDelay(
+						window.__AI_SALES_POLL_MS || 3000
+					);
+					continue;
+				}
+				const { response, data } = result;
+				if (!response.ok || !data?.success) {
+					if (response.status >= 500) {
+						await discoveryDelay(
+							window.__AI_SALES_POLL_MS || 3000
+						);
+						continue;
+					}
+					if (response.status === 404) {
+						// Another account's job, or it is
+						// gone: clear saved state and show
+						// none of its details.
+						saveContactDiscoveryJobState(
+							salesCompanyId,
+							null
+						);
+						setContactDiscoveryButtonBusy(
+							salesCompanyId,
+							false,
+							researchTr(
+								'rerun_contact_discovery',
+								'Re-run contact discovery'
+							)
+						);
+						showContactDiscoveryStatus(
+							salesCompanyId,
+							''
+						);
+						return null;
+					}
+					// 401/403 keep the saved job so polling
+					// can resume after signing in again.
+					showContactDiscoveryStatus(
+						salesCompanyId,
+						response.status === 401
+							? researchTr(
+								'contact_discovery_session_expired',
+								'Your session has expired. Sign in again to resume checking contact discovery.'
+							)
+							: data?.message || researchTr(
+								'contact_discovery_failed',
+								'Contact discovery could not be completed.'
+							),
+						null,
+						true
+					);
+					setContactDiscoveryButtonBusy(
+						salesCompanyId,
+						false,
+						researchTr(
+							'retry_contact_discovery',
+							'Retry contact discovery'
+						)
+					);
+					return null;
+				}
+
+				const job = data.data || {};
+				const saved =
+					readContactDiscoveryJobState(salesCompanyId);
+				if (saved?.userId && job.user_id
+					&& Number(saved.userId)
+						!== Number(job.user_id)) {
+					saveContactDiscoveryJobState(
+						salesCompanyId,
+						null
+					);
+					return null;
+				}
+				if (job.user_id) {
+					saveContactDiscoveryJobState(salesCompanyId, {
+						...(saved || {}),
+						companyId: salesCompanyId,
+						jobId,
+						userId: Number(job.user_id)
+					});
+				}
+
+				if (job.status === 'COMPLETED') {
+					// Includes the no-contacts outcome; the
+					// refreshed card shows the persisted
+					// contacts / empty state.
+					saveContactDiscoveryJobState(
+						salesCompanyId,
+						null
+					);
+					salesContactsCache.delete(salesCompanyId);
+					await refreshCompanyDetails(salesCompanyId);
+					return job;
+				}
+				if (job.status === 'FAILED') {
+					saveContactDiscoveryJobState(salesCompanyId, {
+						...(readContactDiscoveryJobState(
+							salesCompanyId
+						) || {}),
+						companyId: salesCompanyId,
+						jobId,
+						failed: true
+					});
+					showContactDiscoveryStatus(
+						salesCompanyId,
+						job.error || researchTr(
+							'contact_discovery_failed',
+							'Contact discovery could not be completed. Please retry.'
+						),
+						job.diagnostics,
+						true
+					);
+					setContactDiscoveryButtonBusy(
+						salesCompanyId,
+						false,
+						researchTr(
+							'retry_contact_discovery',
+							'Retry contact discovery'
+						)
+					);
+					return job;
+				}
+
+				const queued = job.status === 'PENDING';
+				const retrying = queued
+					&& Number(job.attempts) > 0;
+				showContactDiscoveryStatus(
+					salesCompanyId,
+					retrying
+						? researchTr(
+							'contact_discovery_retrying',
+							'Contact discovery will be retried automatically...'
+						)
+						: queued
+							? researchTr(
+								'contact_discovery_queued',
+								'Contact discovery queued...'
+							)
+							: researchTr(
+								'searching_contacts',
+								'Searching for contacts...'
+							),
+					job.diagnostics,
+					false,
+					retrying
+						? 'retrying'
+						: queued
+							? 'queued'
+							: 'processing'
+				);
+				setContactDiscoveryButtonBusy(
+					salesCompanyId,
+					true
+				);
+				await discoveryDelay(
+					window.__AI_SALES_POLL_MS || 3000
+				);
+			}
+		})();
+		contactDiscoveryPolling.set(salesCompanyId, polling);
+		try {
+			return await polling;
+		} finally {
+			contactDiscoveryPolling.delete(salesCompanyId);
+		}
+	}
+
+	async function submitContactDiscovery(
+		salesCompanyId,
+		options = {}
+	) {
+		if (contactDiscoveryInFlight.has(salesCompanyId)) {
+			return;
+		}
+		contactDiscoveryInFlight.add(salesCompanyId);
+		try {
+			// Bind first, enqueue second (see research).
+			const auth = options.currentUserId
+				? {
+					userId: Number(options.currentUserId),
+					status: 200
+				}
+				: await currentContactDiscoveryUser();
+			if (!auth.userId) {
+				showContactDiscoveryAuthFailure(
+					salesCompanyId,
+					auth.status
+				);
+				return;
+			}
+
+			const saved =
+				readContactDiscoveryJobState(salesCompanyId);
+			const sameAccount = Boolean(saved)
+				&& Number(saved.userId) === auth.userId;
+
+			if (sameAccount && saved.jobId && !saved.failed) {
+				await pollContactDiscoveryJob(
+					salesCompanyId,
+					Number(saved.jobId)
+				);
+				return;
+			}
+			if (options.recovery && !sameAccount) {
+				if (saved) {
+					saveContactDiscoveryJobState(
+						salesCompanyId,
+						null
+					);
+				}
+				return;
+			}
+
+			// A same-account state without a job id means
+			// the 202 was lost: resubmitting reuses the
+			// exact idempotency key.  Another account's
+			// state, a failed job and unbound legacy state
+			// start a fresh request for this user.
+			const state = sameAccount && !saved.jobId
+				&& !saved.failed && saved.requestKey
+				? {
+					...saved,
+					companyId: salesCompanyId,
+					userId: auth.userId
+				}
+				: {
+					companyId: salesCompanyId,
+					requestKey: newContactDiscoveryRequestKey(),
+					jobId: null,
+					userId: auth.userId
+				};
+			saveContactDiscoveryJobState(salesCompanyId, state);
+			setContactDiscoveryButtonBusy(salesCompanyId, true);
+			showContactDiscoveryStatus(
+				salesCompanyId,
+				researchTr(
+					'contact_discovery_queued',
+					'Contact discovery queued...'
+				),
+				null,
+				false,
+				'queued'
 			);
 
+			let result;
+			try {
+				result = await fetchDiscoveryJson(
+					'api/find_sales_contacts.php',
+					{
+						method: 'POST',
+						headers: {
+							'Accept': 'application/json',
+							'Content-Type': 'application/json'
+						},
+						body: JSON.stringify({
+							sales_company_id: salesCompanyId,
+							idempotency_key: state.requestKey,
+							// Compared server-side with the
+							// session user (never trusted as
+							// identity).
+							expected_user_id: auth.userId
+						})
+					},
+					window.__AI_SALES_FETCH_TIMEOUT_MS || 15000
+				);
+			} catch (networkError) {
+				showContactDiscoveryStatus(
+					salesCompanyId,
+					researchTr(
+						'contact_discovery_queue_failed',
+						'Connection failed while queueing contact discovery. Submit again to safely resume the same request.'
+					),
+					null,
+					true
+				);
+				setContactDiscoveryButtonBusy(
+					salesCompanyId,
+					false,
+					researchTr(
+						'retry_contact_discovery',
+						'Retry contact discovery'
+					)
+				);
+				return;
+			}
 
+			const { response, data } = result;
+			if (!response.ok || !data?.success
+				|| !data.data?.job_id) {
+				if (response.status === 400
+					|| response.status === 409) {
+					saveContactDiscoveryJobState(
+						salesCompanyId,
+						null
+					);
+				}
+				// 401/403 keep the bound state so the
+				// owning account can recover the same
+				// request after signing in again.
+				showContactDiscoveryStatus(
+					salesCompanyId,
+					response.status === 401
+						|| response.status === 403
+						? researchTr(
+							'contact_discovery_session_expired',
+							'Your session has expired. Sign in again to resume checking contact discovery.'
+						)
+						: data?.success === false
+							&& response.status < 500
+							? data.message || researchTr(
+								'contact_discovery_queue_failed',
+								'Could not queue contact discovery.'
+							)
+							: researchTr(
+								'contact_discovery_queue_failed',
+								'Could not queue contact discovery. Submit again to safely resume the same request.'
+							),
+					null,
+					true
+				);
+				setContactDiscoveryButtonBusy(
+					salesCompanyId,
+					false,
+					researchTr(
+						'retry_contact_discovery',
+						'Retry contact discovery'
+					)
+				);
+				return;
+			}
+
+			if (data.data.user_id
+				&& Number(data.data.user_id) !== auth.userId) {
+				showContactDiscoveryAuthFailure(
+					salesCompanyId,
+					403
+				);
+				return;
+			}
+
+			saveContactDiscoveryJobState(salesCompanyId, {
+				...state,
+				jobId: Number(data.data.job_id),
+				userId: auth.userId,
+				failed: false
+			});
+			await pollContactDiscoveryJob(
+				salesCompanyId,
+				Number(data.data.job_id)
+			);
+		} finally {
+			contactDiscoveryInFlight.delete(salesCompanyId);
+		}
+	}
+
+	// Refresh recovery: resume polling a saved job,
+	// resubmit a lost 202, or discover this user's latest
+	// job for the company.  Saved state is only ever
+	// acted on for the account it is bound to.
+	async function recoverContactDiscovery(company) {
+		const salesCompanyId = Number(
+			company?.sales_company_id
+		);
+		if (salesCompanyId <= 0
+			|| contactDiscoveryPolling.has(salesCompanyId)
+			|| contactDiscoveryInFlight.has(salesCompanyId)) {
+			return;
+		}
+		let saved =
+			readContactDiscoveryJobState(salesCompanyId);
+		try {
+			if (saved) {
+				const auth =
+					await currentContactDiscoveryUser();
+				if (!auth.userId) {
+					if (auth.status === 401
+						|| auth.status === 403) {
+						showContactDiscoveryAuthFailure(
+							salesCompanyId,
+							auth.status
+						);
+					}
+					return;
+				}
+				if (Number(saved.userId) !== auth.userId) {
+					saveContactDiscoveryJobState(
+						salesCompanyId,
+						null
+					);
+					showContactDiscoveryStatus(
+						salesCompanyId,
+						''
+					);
+					saved = null;
+				} else if (saved.jobId && !saved.failed) {
+					setContactDiscoveryButtonBusy(
+						salesCompanyId,
+						true
+					);
+					showContactDiscoveryStatus(
+						salesCompanyId,
+						researchTr(
+							'searching_contacts',
+							'Searching for contacts...'
+						),
+						null,
+						false,
+						'processing'
+					);
+					await pollContactDiscoveryJob(
+						salesCompanyId,
+						Number(saved.jobId)
+					);
+					return;
+				} else if (saved.requestKey && !saved.jobId
+					&& !saved.failed) {
+					await submitContactDiscovery(
+						salesCompanyId,
+						{
+							recovery: true,
+							currentUserId: auth.userId
+						}
+					);
+					return;
+				}
+				// Same-account failed state falls through
+				// to the lookup so the failure refreshes.
+			}
+
+			const { response, data } =
+				await fetchDiscoveryJson(
+					'api/get_sales_contact_discovery_status.php'
+						+ `?sales_company_id=${encodeURIComponent(salesCompanyId)}`,
+					{
+						headers: {
+							'Accept': 'application/json'
+						}
+					},
+					window.__AI_SALES_FETCH_TIMEOUT_MS || 10000
+				);
+			if (!response.ok || !data?.success) {
+				if (saved?.failed && response.status === 404) {
+					saveContactDiscoveryJobState(
+						salesCompanyId,
+						null
+					);
+				}
+				return;
+			}
+			const job = data.data || {};
+			if (!job.job_id) {
+				return;
+			}
+			if (job.status === 'PENDING'
+				|| job.status === 'PROCESSING') {
+				saveContactDiscoveryJobState(salesCompanyId, {
+					companyId: salesCompanyId,
+					requestKey: null,
+					jobId: Number(job.job_id),
+					userId: job.user_id
+						? Number(job.user_id)
+						: saved?.userId || null
+				});
+				await pollContactDiscoveryJob(
+					salesCompanyId,
+					Number(job.job_id)
+				);
+				return;
+			}
+			if (job.status === 'FAILED') {
+				const failedAt = String(
+					job.completed_at || job.updated_at || ''
+				);
+				const companyUpdatedAt = String(
+					company.updated_at || ''
+				);
+				if (failedAt && companyUpdatedAt
+					&& failedAt < companyUpdatedAt
+					&& !saved?.failed) {
+					return;
+				}
+				saveContactDiscoveryJobState(salesCompanyId, {
+					companyId: salesCompanyId,
+					requestKey: null,
+					jobId: Number(job.job_id),
+					userId: job.user_id
+						? Number(job.user_id)
+						: saved?.userId || null,
+					failed: true
+				});
+				showContactDiscoveryStatus(
+					salesCompanyId,
+					job.error || researchTr(
+						'contact_discovery_failed',
+						'Contact discovery could not be completed. Please retry.'
+					),
+					job.diagnostics,
+					true
+				);
+				setContactDiscoveryButtonBusy(
+					salesCompanyId,
+					false,
+					researchTr(
+						'retry_contact_discovery',
+						'Retry contact discovery'
+					)
+				);
+			}
+		} catch (error) {
+			// Recovery is best-effort; the card itself is
+			// already rendered from company data.
+			console.error(
+				'Error recovering contact discovery job:',
+				error
+			);
+		}
+	}
+
+	function bindContactDiscoveryButton(container, company) {
+		const button = container.querySelector(
+			'[data-find-contacts-company-id]'
+		);
+		button?.addEventListener('click', async () => {
+			const salesCompanyId = Number(
+				button.dataset.findContactsCompanyId
+			);
+			if (salesCompanyId <= 0 || button.disabled) {
+				return;
+			}
+			await submitContactDiscovery(salesCompanyId);
+		});
+	}
+
+	async function loadSalesContacts(company) {
+		const contactsContainer = document.getElementById(
+			'ai-sales-contacts'
+		);
 		if (!contactsContainer) {
 			return;
 		}
-
-
-		const salesCompanyId =
-			Number(
-				company.sales_company_id
-			);
-
-
-		const qualificationStatus =
-			String(
-				company.qualification_status ||
-					'PENDING'
-			).toUpperCase();
-
-
-		const qualificationLevel =
-			String(
-				company.qualification_level || ''
-			).toUpperCase();
-
-
-		let contactSearchStatus =
-			String(
-				company.contact_search_status ||
-					'PENDING'
-			).toUpperCase();
-
-
-		/*
-		 * Compatibility with companies qualified
-		 * before SKIPPED was introduced.
-		 */
-		if (
-			contactSearchStatus === 'PENDING' &&
-			qualificationStatus === 'COMPLETED' &&
-			qualificationLevel === 'LOW'
-		) {
-			contactSearchStatus =
-				'SKIPPED';
-		}
-
-
+		const salesCompanyId = Number(
+			company.sales_company_id
+		);
 		contactsContainer.innerHTML = `
-			<h3 class="ai-sales-card-title">
-				<span class="ai-sales-message-meta-item">
-					<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
-						style="width: 20px; height: 20px;"
-						viewBox="0 0 24 24"
-						fill="none"
-						stroke="currentColor"
-						stroke-width="1.6"
-						stroke-linecap="round"
-						stroke-linejoin="round"
-					>
-						<circle
-							cx="12"
-							cy="7.5"
-							r="3"
-						></circle>
-
-						<path
-							d="M6 20v-1c0-3.1 2.7-5.5 6-5.5s6 2.4 6 5.5v1"
-						></path>
-
-						<path
-							d="M6 20h12"
-						></path>
-					</svg>
-
-					${escapeHtml(researchTr('contacts', 'Contacts'))}
-				</span>
-			</h3>
-
-			<p>
-				${escapeHtml(researchTr('loading_contacts', 'Loading contacts...'))}
-			</p>
-		`;
-
-
+			<div class="ai-sales-card-title ai-sales-contacts-header">
+				<h3 class="ai-sales-contacts-title">${escapeHtml(researchTr('contacts', 'Contacts'))}</h3>
+			</div>
+			<p class="ai-sales-contact-search-message">${escapeHtml(researchTr('loading_contacts', 'Loading contacts...'))}</p>`;
 		try {
-			const contacts =
-				await getSalesContacts(
-					salesCompanyId
-				);
-
-
-			/*
-			 * If contacts already exist, always show them.
-			 */
-			if (contacts.length > 0) {
-				contactsContainer.innerHTML = `
-					<div class="ai-sales-card-title ai-sales-contacts-header">
-
-						<span class="ai-sales-message-meta-item">
-							<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
-								style="width: 20px; height: 20px;"
-								viewBox="0 0 24 24"
-								fill="none"
-								stroke="currentColor"
-								stroke-width="1.6"
-								stroke-linecap="round"
-								stroke-linejoin="round"
-							>
-								<circle
-									cx="12"
-									cy="7.5"
-									r="3"
-								></circle>
-
-								<path
-									d="M6 20v-1c0-3.1 2.7-5.5 6-5.5s6 2.4 6 5.5v1"
-								></path>
-
-								<path
-									d="M6 20h12"
-								></path>
-							</svg>
-
-							${escapeHtml(researchTr('contacts', 'Contacts'))}
-						</span>
-
-
-						${
-							contactSearchStatus !== 'PENDING'
-								? `
-									<span
-										class="${getContactSearchStatusBubble(
-											contactSearchStatus
-										)}"
-									>
-										${escapeHtml(
-											aiSalesEnumLabel(
-												'contact_status_',
-												contactSearchStatus
-											)
-										)}
-									</span>
-								`
-								: ''
-						}
-
-					</div>
-
-
-					${
-						contactSearchStatus === 'SEARCHING'
-							? `
-								<div class="ai-sales-contact-search-inline">
-									<strong>
-										${escapeHtml(researchTr('searching_additional_contacts', 'Searching for additional contacts...'))}
-									</strong>
-								</div>
-							`
-							: ''
-					}
-
-
-					${contacts.map(contact => `
-						<div class="ai-sales-contact">
-
-							<strong class="ai-sales-contact-name">
-								${escapeHtml(
-									contact.full_name ||
-									researchTr('unknown_contact', 'Unknown contact')
-								)}
-							</strong>
-
-
-							<p>
-								${escapeHtml(
-									contact.job_title || '-'
-								)}
-							</p>
-
-
-							<p class="ai-sales-contact-value">
-								<span class="ai-sales-message-meta-item">
-									<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
-										viewBox="0 0 24 24"
-										fill="none"
-										stroke="currentColor"
-										stroke-width="2"
-										stroke-linecap="round"
-										stroke-linejoin="round"
-									>
-										<rect
-											x="3"
-											y="5"
-											width="18"
-											height="14"
-											rx="2"
-										></rect>
-
-										<path
-											d="M3 7l9 6 9-6"
-										></path>
-									</svg>
-
-									${escapeHtml(
-										contact.email || '-'
-									)}
-								</span>
-							</p>
-
-
-							<p class="ai-sales-contact-value">
-								<span class="ai-sales-message-meta-item">
-									<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
-										viewBox="0 0 24 24"
-										fill="none"
-										stroke="currentColor"
-										stroke-width="2"
-										stroke-linecap="round"
-										stroke-linejoin="round"
-									>
-										<path
-											d="M5 4h4l2 5-3 2a15 15 0 0 0 5 5l2-3 5 2v4a2 2 0 0 1-2 2C10.3 21 3 13.7 3 6a2 2 0 0 1 2-2z"
-										></path>
-									</svg>
-
-									${escapeHtml(
-										contact.phone || '-'
-									)}
-								</span>
-							</p>
-
-
-							${
-								contact.linkedin_url
-									? `
-										<p class="ai-sales-contact-value">
-											<a
-												href="${escapeHtml(
-													contact.linkedin_url
-												)}"
-												target="_blank"
-												rel="noopener noreferrer"
-											>
-												LinkedIn
-											</a>
-										</p>
-									`
-									: ''
-							}
-
-
-							${
-								contact.source_url
-									? `
-										<p class="ai-sales-contact-source">
-											${escapeHtml(researchTr('source_label', 'Source'))}:
-
-											<a
-												href="${escapeHtml(
-													contact.source_url
-												)}"
-												target="_blank"
-												rel="noopener noreferrer"
-											>
-												${escapeHtml(
-													aiSalesEnumLabel('source_type_', contact.source_type || 'WEB')
-												)}
-											</a>
-										</p>
-									`
-									: ''
-							}
-
-
-							${
-								contact.is_primary
-									? `
-										<div class="bubble bubble-success">
-											${escapeHtml(researchTr('primary_contact', 'Primary contact'))}
-										</div>
-									`
-									: ''
-							}
-
-						</div>
-					`).join('')}
-
-				`;
-
-				return;
-			}
-
-
-			/*
-			 * No contacts exist.
-			 */
-
-			if (
-				qualificationStatus !==
-					'COMPLETED'
-			) {
-				contactsContainer.innerHTML = `
-					<div class="ai-sales-card-title ai-sales-contacts-header">
-						<span>
-							${escapeHtml(researchTr('contacts', 'Contacts'))}
-						</span>
-
-						<span class="bubble bubble-neutral">
-							${escapeHtml(researchTr('contact_status_waiting', 'WAITING'))}
-						</span>
-					</div>
-
-					<p class="ai-sales-contact-search-message">
-						${escapeHtml(researchTr('contact_qualification_first', 'Company qualification must be completed first.'))}
-					</p>
-				`;
-
-				return;
-			}
-
-
-			if (
-				contactSearchStatus ===
-					'SEARCHING'
-			) {
-				contactsContainer.innerHTML = `
-					<div class="ai-sales-card-title ai-sales-contacts-header">
-						<span>
-							${escapeHtml(researchTr('contacts', 'Contacts'))}
-						</span>
-
-						<span
-							class="${getContactSearchStatusBubble(
-								contactSearchStatus
-							)}"
-						>
-							${escapeHtml(researchTr('contact_status_searching', 'SEARCHING'))}
-						</span>
-					</div>
-
-
-					<div class="ai-sales-processing">
-						<img
-							src="images/sys-img/loading2.gif"
-							alt="${escapeHtml(researchTr('processing_alt', 'Processing'))}"
-							class="ai-sales-processing-gif"
-						>
-
-						<div>
-							<strong>${escapeHtml(researchTr('searching_contacts', 'Searching for contacts...'))}</strong>
-
-							<p>${escapeHtml(researchTr('searching_contacts_hint', 'AI is looking for relevant company contacts.'))}</p>
-						</div>
-					</div>
-				`;
-
-				return;
-			}
-
-
-			if (
-				contactSearchStatus ===
-					'FAILED'
-			) {
-				contactsContainer.innerHTML = `
-					<div class="ai-sales-card-title ai-sales-contacts-header">
-						<span>
-							${escapeHtml(researchTr('contacts', 'Contacts'))}
-						</span>
-
-						<span
-							class="${getContactSearchStatusBubble(
-								contactSearchStatus
-							)}"
-						>
-							${escapeHtml(researchTr('contact_status_failed', 'FAILED'))}
-						</span>
-					</div>
-
-
-					<p class="ai-sales-contact-search-message">
-						${escapeHtml(researchTr('contact_search_failed', 'Contact search could not be completed.'))}
-					</p>
-
-
-					<button
-						type="button"
-						class="button-style-agree"
-						data-find-contacts-company-id="${salesCompanyId}"
-					>
-						${escapeHtml(researchTr('retry_contact_search', 'Retry contact search'))}
-					</button>
-				`;
-
-
-				const retryButton =
-					contactsContainer.querySelector(
-						'[data-find-contacts-company-id]'
-					);
-
-
-				retryButton?.addEventListener(
-					'click',
-					async () => {
-						retryButton.disabled =
-							true;
-
-						retryButton.textContent =
-							researchTr('searching', 'Searching...');
-
-
-						try {
-							await findContactsProspect(
-								salesCompanyId
-							);
-
-
-							salesContactsCache.delete(
-								salesCompanyId
-							);
-
-
-							await refreshCompanyDetails(
-								salesCompanyId
-							);
-
-						} catch (error) {
-							console.error(
-								'Error searching company contacts:',
-								error
-							);
-
-
-							await refreshCompanyDetails(
-								salesCompanyId
-							);
-						}
-					}
-				);
-
-
-				return;
-			}
-
-
-			if (
-				contactSearchStatus ===
-					'NOT_FOUND'
-			) {
-				contactsContainer.innerHTML = `
-					<div class="ai-sales-card-title ai-sales-contacts-header">
-						<span class="ai-sales-message-meta-item">
-							<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
-								style="width: 20px; height: 20px;"
-								viewBox="0 0 24 24"
-								fill="none"
-								stroke="currentColor"
-								stroke-width="1.6"
-								stroke-linecap="round"
-								stroke-linejoin="round"
-							>
-								<circle cx="12" cy="7.5" r="3"></circle>
-								<path d="M6 20v-1c0-3.1 2.7-5.5 6-5.5s6 2.4 6 5.5v1"></path>
-								<path d="M6 20h12"></path>
-							</svg>
-							
-							${escapeHtml(researchTr('contacts', 'Contacts'))}
-						</span>
-
-						<span
-							class="${getContactSearchStatusBubble(
-								contactSearchStatus
-							)}"
-						>
-							${escapeHtml(researchTr('contact_status_not_found', 'NOT FOUND'))}
-						</span>
-					</div>
-
-
-					<p class="ai-sales-contact-search-message">
-						${escapeHtml(researchTr('no_contacts_found_msg', 'No verified relevant contacts were found.'))}
-					</p>
-
-
-					${
-						company.contact_searched_at
-							? `
-								<p class="ai-sales-contact-search-date">
-									${escapeHtml(researchTr('searched_label', 'Searched'))}:
-									${escapeHtml(
-										company.contact_searched_at
-									)}
-								</p>
-							`
-							: ''
-					}
-				`;
-
-				return;
-			}
-
-
-			if (
-				contactSearchStatus ===
-					'SKIPPED'
-			) {
-				contactsContainer.innerHTML = `
-					<div class="ai-sales-card-title ai-sales-contacts-header">
-						<span class="ai-sales-message-meta-item">
-							<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
-								style="width: 20px; height: 20px;"
-								viewBox="0 0 24 24"
-								fill="none"
-								stroke="currentColor"
-								stroke-width="1.6"
-								stroke-linecap="round"
-								stroke-linejoin="round"
-							>
-								<circle cx="12" cy="7.5" r="3"></circle>
-								<path d="M6 20v-1c0-3.1 2.7-5.5 6-5.5s6 2.4 6 5.5v1"></path>
-								<path d="M6 20h12"></path>
-							</svg>
-
-							${escapeHtml(researchTr('contacts', 'Contacts'))}
-						</span>
-
-						<span
-							class="${getContactSearchStatusBubble(
-								contactSearchStatus
-							)}"
-						>
-							${escapeHtml(researchTr('contact_status_skipped', 'SKIPPED'))}
-						</span>
-					</div>
-
-
-					<p class="ai-sales-contact-search-message">
-						${escapeHtml(researchTr('contact_skipped_low', 'Automatic contact search was skipped because the company received a LOW qualification.'))}
-					</p>
-				`;
-
-				return;
-			}
-
-
-			contactsContainer.innerHTML = `
-				<div class="ai-sales-card-title ai-sales-contacts-header">
-					<span class="ai-sales-message-meta-item">
-						<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
-							style="width: 20px; height: 20px;"
-							viewBox="0 0 24 24"
-							fill="none"
-							stroke="currentColor"
-							stroke-width="1.6"
-							stroke-linecap="round"
-							stroke-linejoin="round"
-						>
-							<circle cx="12" cy="7.5" r="3"></circle>
-							<path d="M6 20v-1c0-3.1 2.7-5.5 6-5.5s6 2.4 6 5.5v1"></path>
-							<path d="M6 20h12"></path>
-						</svg>
-
-						${escapeHtml(researchTr('contacts', 'Contacts'))}
-					</span>
-
-					<span
-						class="${getContactSearchStatusBubble(
-							contactSearchStatus
-						)}"
-					>
-						${escapeHtml(researchTr('contact_status_pending', 'PENDING'))}
-</span>
-				</div>
-
-
-				<p class="ai-sales-contact-search-message">
-					${escapeHtml(researchTr('waiting_contact_search', 'Waiting for automatic contact search.'))}
-				</p>
-			`;
-
+			const contacts = await getSalesContacts(
+				salesCompanyId
+			);
+			contactsContainer.innerHTML =
+				renderContactsSection(company, contacts);
+			bindContactDiscoveryButton(
+				contactsContainer,
+				company
+			);
+			// Resume an async contact discovery job after
+			// refresh / reopening; best-effort, user-scoped.
+			recoverContactDiscovery(company);
 		} catch (error) {
 			console.error(
 				'Error loading sales contacts:',
 				error
 			);
-
-
 			contactsContainer.innerHTML = `
-				<h3>
-					${escapeHtml(researchTr('contacts', 'Contacts'))}
-				</h3>
-
-				<p style="color:red;">
-					${escapeHtml(researchTr('error_loading_contacts', 'Error loading contacts.'))}
-				</p>
-			`;
+				<div class="ai-sales-card-title ai-sales-contacts-header">
+					<h3 class="ai-sales-contacts-title">${escapeHtml(researchTr('contacts', 'Contacts'))}</h3>
+				</div>
+				<div class="ai-sales-research-alert ai-sales-research-alert--error ai-sales-contact-alert" role="alert">
+					${researchIcon('warning')}
+					<p>${escapeHtml(researchTr('error_loading_contacts', 'Error loading contacts.'))}</p>
+				</div>`;
 		}
 	}
+
 
 
 	async function fetchAndRenderCompanies() {
