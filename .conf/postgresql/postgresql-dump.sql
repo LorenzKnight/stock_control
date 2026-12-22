@@ -700,6 +700,11 @@ CREATE TABLE IF NOT EXISTS sales_contacts (
 		),
 	evidence TEXT NULL,
 	discovered_at TIMESTAMP NULL,
+	channel_provenance JSONB NULL
+		CHECK (
+			channel_provenance IS NULL
+			OR jsonb_typeof(channel_provenance) = 'object'
+		),
 	created_by INTEGER NULL,
 	created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 	updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,

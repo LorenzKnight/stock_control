@@ -132,6 +132,7 @@ vm.runInContext(
 	const company = {
 		sales_company_id: 78,
 		company_name: 'Onelux',
+		website: 'https://oneluxcar.com',
 		research_status: 'COMPLETED',
 		qualification_status: 'COMPLETED',
 		qualification_score: 88,
@@ -293,9 +294,39 @@ vm.runInContext(
 	assert(notRun.includes('Find contacts'));
 	assert(notRun.includes('No contacts yet'));
 
+	// Manual discovery precedes qualification: an
+	// unqualified / STALE / LOW prospect with identity
+	// still gets the Find contacts action.
+	for (const variant of [
+		{ qualification_status: 'PENDING' },
+		{
+			qualification_status: 'COMPLETED',
+			qualification_level: 'LOW',
+			contact_search_status: 'SKIPPED'
+		}
+	]) {
+		const eligible = renderSection(
+			{
+				...company,
+				...variant,
+				contact_search_status:
+					variant.contact_search_status
+					|| 'PENDING'
+			},
+			[]
+		);
+		assert(eligible.includes(
+			'data-find-contacts-company-id="78"'
+		));
+		assert(!eligible.includes(
+			'Company qualification must be completed first.'
+		));
+	}
+
 	const waiting = renderSection(
 		{
-			...company,
+			sales_company_id: 79,
+			company_name: 'Acme',
 			qualification_status: 'PENDING',
 			contact_search_status: 'PENDING'
 		},
@@ -303,7 +334,8 @@ vm.runInContext(
 	);
 	assert(waiting.includes('data-contacts-empty="waiting"'));
 	assert(waiting.includes(
-		'Company qualification must be completed first.'
+		'Company identity or official website '
+		+ 'information is required first.'
 	));
 	assert(!waiting.includes('data-find-contacts-company-id'));
 

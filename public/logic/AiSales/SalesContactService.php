@@ -528,6 +528,12 @@ class SalesContactService
 							$incoming["relevance_score"],
 						"evidence" =>
 							$incoming["evidence"],
+						"channel_provenance" =>
+							json_encode(
+								$incoming[
+									"channel_provenance"
+								]
+							),
 						"discovered_at" =>
 							$incoming["discovered_at"],
 						"created_by" => $userId,
@@ -736,26 +742,97 @@ class SalesContactService
 			}
 		}
 
+		$jobTitle = $this->boundedString(
+			$raw["job_title"] ?? null,
+			255
+		);
+		$sourceUrl = $this->httpUrl(
+			$raw["source_url"] ?? null
+		);
+		$sourceType = $this->boundedString(
+			isset($raw["source_type"])
+				? strtoupper(trim((string)
+					$raw["source_type"]))
+				: null,
+			30
+		);
+		$confidence = $this->score(
+			$raw["confidence_score"] ?? null
+		);
+		$channelValues = [
+			"email" => $email,
+			"phone" => $phone,
+			"whatsapp" => $whatsapp,
+			"contact_form_url" => $formUrl,
+			"linkedin_url" => $linkedin,
+			"job_title" => $jobTitle,
+			"name" => trim(
+				(string)$firstName . ' ' .
+				(string)$lastName
+			) ?: null,
+		];
+		$provenance = $this->normalizeProvenance(
+			$raw["channel_provenance"] ?? null,
+			$channelValues
+		);
+		if ($provenance === []) {
+			// Legacy payload without per-channel
+			// provenance: the headline status evidences
+			// ONE channel only (email first); every
+			// other present field stays unverified so an
+			// official email can never verify a phone,
+			// title or LinkedIn profile by association.
+			$assigned = false;
+			foreach ($channelValues as $field => $value) {
+				if ($value === null || $value === '') {
+					continue;
+				}
+				$provenance[$field] = [
+					"verification_status" => $assigned
+						? "UNVERIFIED_SUGGESTION"
+						: $verification,
+					"source_url" => $sourceUrl,
+					"source_type" => $sourceType,
+					"confidence_score" => $assigned
+						? min($confidence ?? 40, 40)
+						: $confidence,
+				];
+				if (!in_array(
+					$field,
+					["job_title", "name"],
+					true
+				)) {
+					$assigned = true;
+				}
+			}
+		}
+		// Headline status/source describe the strongest
+		// evidenced channel, never a mixture.
+		$strongest = $this->strongestProvenance($provenance);
+		if ($strongest !== null) {
+			$verification =
+				$strongest["verification_status"];
+			if (!empty($strongest["source_url"])) {
+				$sourceUrl = $strongest["source_url"];
+			}
+			if (!empty($strongest["source_type"])) {
+				$sourceType = $strongest["source_type"];
+			}
+			if (isset($strongest["confidence_score"])) {
+				$confidence =
+					$strongest["confidence_score"];
+			}
+		}
+
 		return [
 			"first_name" => $firstName,
 			"last_name" => $lastName,
-			"job_title" => $this->boundedString(
-				$raw["job_title"] ?? null,
-				255
-			),
+			"job_title" => $jobTitle,
 			"email" => $email,
 			"phone" => $phone,
 			"linkedin_url" => $linkedin,
-			"source_url" => $this->httpUrl(
-				$raw["source_url"] ?? null
-			),
-			"source_type" => $this->boundedString(
-				isset($raw["source_type"])
-					? strtoupper(trim((string)
-						$raw["source_type"]))
-					: null,
-				30
-			),
+			"source_url" => $sourceUrl,
+			"source_type" => $sourceType,
 			"language" => $this->boundedString(
 				$raw["language"] ?? null,
 				10
@@ -771,15 +848,14 @@ class SalesContactService
 			"whatsapp" => $whatsapp,
 			"contact_form_url" => $formUrl,
 			"verification_status" => $verification,
-			"confidence_score" => $this->score(
-				$raw["confidence_score"] ?? null
-			),
+			"confidence_score" => $confidence,
 			"relevance_score" => $this->score(
 				$raw["relevance_score"] ?? null
 			),
 			"evidence" => $evidence,
 			"discovered_at" => $discoveredAt ??
 				date("Y-m-d H:i:s"),
+			"channel_provenance" => $provenance,
 			"agent_is_primary" =>
 				!empty($raw["is_primary"]),
 		];
@@ -925,74 +1001,393 @@ class SalesContactService
 			strtoupper(trim((string)(
 				$current["verification_status"] ?? ''
 			))) === "MANUAL";
+		if ($manual) {
+			// Manual contacts are preserved exactly;
+			// discovery never fills, upgrades or
+			// re-channels them.
+			return [];
+		}
 
 		$changes = [];
 		$fillFields = [
-			"first_name", "last_name", "job_title",
-			"email", "phone", "linkedin_url",
-			"source_url", "source_type", "language",
-			"contact_type", "department", "whatsapp",
-			"contact_form_url",
+			"first_name", "last_name", "language",
+			"contact_type", "department",
 		];
 		foreach ($fillFields as $field) {
 			$currentValue = $current[$field] ?? null;
 			if (
 				($currentValue === null ||
 					trim((string)$currentValue) === '') &&
-				$incoming[$field] !== null
+				($incoming[$field] ?? null) !== null
 			) {
 				$changes[$field] = $incoming[$field];
 			}
 		}
 
+		// Channel-by-channel merge with provenance: a
+		// field is adopted only together with its own
+		// verification/source; the same value keeps the
+		// stronger provenance; a different value never
+		// overwrites and weaker evidence never
+		// contaminates a stronger channel.
+		$currentProvenance = $this->storedProvenance($current);
+		$mergedProvenance = $currentProvenance;
+		$channelFields = [
+			"email", "phone", "whatsapp",
+			"contact_form_url", "linkedin_url",
+			"job_title",
+		];
+		foreach ($channelFields as $field) {
+			$incomingValue = $incoming[$field] ?? null;
+			if ($incomingValue === null || $incomingValue === '') {
+				continue;
+			}
+			$incomingEntry =
+				$incoming["channel_provenance"][$field]
+				?? null;
+			$currentValue = $changes[$field]
+				?? $current[$field] ?? null;
+			if (
+				$currentValue === null
+				|| trim((string)$currentValue) === ''
+			) {
+				$changes[$field] = $incomingValue;
+				if ($incomingEntry !== null) {
+					$mergedProvenance[$field] =
+						$incomingEntry;
+				}
+				continue;
+			}
+			if (
+				$this->channelValuesEqual(
+					$field,
+					(string)$currentValue,
+					(string)$incomingValue
+				) && $incomingEntry !== null
+			) {
+				$currentEntry =
+					$mergedProvenance[$field] ?? null;
+				if (
+					$currentEntry === null
+					|| $this->verificationRank(
+						$incomingEntry[
+							"verification_status"
+						] ?? null
+					) > $this->verificationRank(
+						$currentEntry[
+							"verification_status"
+						] ?? null
+					)
+				) {
+					$mergedProvenance[$field] =
+						$incomingEntry;
+				}
+			}
+		}
+		// Name provenance follows the same rule.
+		$incomingNameEntry =
+			$incoming["channel_provenance"]["name"] ?? null;
+		if ($incomingNameEntry !== null) {
+			$currentNameEntry =
+				$mergedProvenance["name"] ?? null;
+			if (
+				$currentNameEntry === null
+				|| $this->verificationRank(
+					$incomingNameEntry[
+						"verification_status"
+					] ?? null
+				) > $this->verificationRank(
+					$currentNameEntry[
+						"verification_status"
+					] ?? null
+				)
+			) {
+				$mergedProvenance["name"] =
+					$incomingNameEntry;
+			}
+		}
+		if ($mergedProvenance !== $currentProvenance) {
+			$changes["channel_provenance"] =
+				json_encode($mergedProvenance);
+		}
+
 		$currentRank = $this->verificationRank(
 			$current["verification_status"] ?? null
 		);
-		$incomingRank = $this->verificationRank(
-			$incoming["verification_status"]
+		$strongest = $this->strongestProvenance(
+			$mergedProvenance
 		);
-		$upgraded = $incomingRank > $currentRank;
-		if ($upgraded && !$manual) {
-			$changes["verification_status"] =
-				$incoming["verification_status"];
+		$upgraded = false;
+		if ($strongest !== null) {
+			$strongestRank = $this->verificationRank(
+				$strongest["verification_status"] ?? null
+			);
+			if ($strongestRank > $currentRank) {
+				$upgraded = true;
+				$changes["verification_status"] =
+					$strongest["verification_status"];
+				// The new headline status is paired
+				// with ITS source, never with an
+				// unrelated historical source URL.
+				if (!empty($strongest["source_url"])) {
+					$changes["source_url"] =
+						$strongest["source_url"];
+				}
+				if (!empty($strongest["source_type"])) {
+					$changes["source_type"] =
+						$strongest["source_type"];
+				}
+			}
+		}
+		if (
+			empty($current["source_url"])
+			&& !isset($changes["source_url"])
+			&& ($incoming["source_url"] ?? null) !== null
+		) {
+			$changes["source_url"] = $incoming["source_url"];
+			$changes["source_type"] =
+				$incoming["source_type"] ?? null;
 		}
 
-		if (!$manual) {
-			foreach (
-				["confidence_score", "relevance_score"]
-				as $field
-			) {
-				if ($incoming[$field] === null) {
-					continue;
-				}
-				$currentValue = $current[$field] ?? null;
-				if (
-					$currentValue === null ||
-					$currentValue === '' ||
-					(int)$currentValue !==
-						$incoming[$field]
-				) {
-					$changes[$field] =
-						$incoming[$field];
-				}
-			}
+		// Confidence never drops on weaker evidence;
+		// relevance (ranking) refreshes from discovery.
+		$incomingConfidence =
+			$incoming["confidence_score"] ?? null;
+		if ($incomingConfidence !== null) {
+			$currentConfidence =
+				$current["confidence_score"] ?? null;
+			$mergedConfidence = $currentConfidence === null
+				|| $currentConfidence === ''
+				? $incomingConfidence
+				: max(
+					(int)$currentConfidence,
+					$incomingConfidence
+				);
 			if (
-				$incoming["evidence"] !== null &&
-				(empty($current["evidence"]) ||
-					$upgraded)
+				$currentConfidence === null
+				|| $currentConfidence === ''
+				|| (int)$currentConfidence
+					!== $mergedConfidence
 			) {
+				$changes["confidence_score"] =
+					$mergedConfidence;
+			}
+		}
+		$incomingRelevance =
+			$incoming["relevance_score"] ?? null;
+		if ($incomingRelevance !== null) {
+			$currentRelevance =
+				$current["relevance_score"] ?? null;
+			if (
+				$currentRelevance === null
+				|| $currentRelevance === ''
+				|| (int)$currentRelevance
+					!== $incomingRelevance
+			) {
+				$changes["relevance_score"] =
+					$incomingRelevance;
+			}
+		}
+		// Evidence accumulates; historical provenance is
+		// never replaced by a newer run.
+		if (($incoming["evidence"] ?? null) !== null) {
+			$currentEvidence = trim((string)(
+				$current["evidence"] ?? ''
+			));
+			if ($currentEvidence === '') {
 				$changes["evidence"] =
 					$incoming["evidence"];
+			} elseif (
+				!str_contains(
+					$currentEvidence,
+					$incoming["evidence"]
+				)
+			) {
+				$changes["evidence"] = mb_substr(
+					$currentEvidence . "\n" .
+						$incoming["evidence"],
+					0,
+					2000
+				);
 			}
-			if (empty($current["discovered_at"])) {
-				$changes["discovered_at"] =
-					$incoming["discovered_at"];
-			}
+		}
+		if (empty($current["discovered_at"])) {
+			$changes["discovered_at"] =
+				$incoming["discovered_at"];
 		}
 
 		return $changes;
 	}
 
+	/** Whitelisted per-field provenance from agent output. */
+	private function normalizeProvenance(
+		mixed $raw,
+		array $channelValues
+	): array {
+		if (is_string($raw)) {
+			$decoded = json_decode($raw, true);
+			$raw = is_array($decoded) ? $decoded : null;
+		}
+		if (!is_array($raw)) {
+			return [];
+		}
+		$provenance = [];
+		foreach ($channelValues as $field => $value) {
+			if ($value === null || $value === '') {
+				continue;
+			}
+			$entry = $raw[$field] ?? null;
+			if (!is_array($entry)) {
+				continue;
+			}
+			$status = strtoupper(trim((string)(
+				$entry["verification_status"] ?? ''
+			)));
+			$status = match ($status) {
+				"OFFICIAL", "OFFICIAL_PUBLISHED" =>
+					"OFFICIAL_PUBLISHED",
+				"EXTERNALLY_CORROBORATED" =>
+					"EXTERNALLY_CORROBORATED",
+				"VERIFIED" => "VERIFIED",
+				"INFERRED" => "INFERRED",
+				// The agent cannot mint MANUAL evidence.
+				default => "UNVERIFIED_SUGGESTION",
+			};
+			$provenance[$field] = [
+				"verification_status" => $status,
+				"source_url" => $this->httpUrl(
+					$entry["source_url"] ?? null
+				),
+				"source_type" => $this->boundedString(
+					isset($entry["source_type"])
+						? strtoupper(trim((string)
+							$entry["source_type"]))
+						: null,
+					30
+				),
+				"confidence_score" => $this->score(
+					$entry["confidence_score"] ?? null
+				),
+			];
+		}
+		return $provenance;
+	}
+
+	/**
+	 * Stored provenance, deriving a conservative
+	 * single-channel entry for historical rows that
+	 * predate channel_provenance: the headline status
+	 * evidences one channel only.
+	 */
+	private function storedProvenance(array $current): array {
+		$values = [
+			"email" => $current["email"] ?? null,
+			"phone" => $current["phone"] ?? null,
+			"whatsapp" => $current["whatsapp"] ?? null,
+			"contact_form_url" =>
+				$current["contact_form_url"] ?? null,
+			"linkedin_url" =>
+				$current["linkedin_url"] ?? null,
+			"job_title" => $current["job_title"] ?? null,
+			"name" => trim(
+				(string)($current["first_name"] ?? '') .
+				' ' .
+				(string)($current["last_name"] ?? '')
+			) ?: null,
+		];
+		$provenance = $this->normalizeProvenance(
+			$current["channel_provenance"] ?? null,
+			$values
+		);
+		if ($provenance !== []) {
+			// Stored MANUAL entries survive normalization
+			// only via the manual-row guard above; other
+			// fields keep their recorded status.
+			return $provenance;
+		}
+		$assigned = false;
+		foreach ($values as $field => $value) {
+			if ($value === null || $value === '') {
+				continue;
+			}
+			$provenance[$field] = [
+				"verification_status" => $assigned
+					? "UNVERIFIED_SUGGESTION"
+					: strtoupper(trim((string)(
+						$current[
+							"verification_status"
+						] ?? "UNVERIFIED_SUGGESTION"
+					))),
+				"source_url" =>
+					$current["source_url"] ?? null,
+				"source_type" =>
+					$current["source_type"] ?? null,
+				"confidence_score" =>
+					isset($current["confidence_score"])
+					&& $current["confidence_score"] !== ''
+						? (int)$current[
+							"confidence_score"
+						]
+						: null,
+			];
+			if (!in_array(
+				$field,
+				["job_title", "name"],
+				true
+			)) {
+				$assigned = true;
+			}
+		}
+		return $provenance;
+	}
+
+	private function strongestProvenance(
+		array $provenance
+	): ?array {
+		$order = [
+			"email", "whatsapp", "phone",
+			"contact_form_url", "linkedin_url",
+			"job_title", "name",
+		];
+		$best = null;
+		$bestRank = -1;
+		foreach ($order as $field) {
+			$entry = $provenance[$field] ?? null;
+			if (!is_array($entry)) {
+				continue;
+			}
+			$rank = $this->verificationRank(
+				$entry["verification_status"] ?? null
+			);
+			if ($rank > $bestRank) {
+				$bestRank = $rank;
+				$best = $entry;
+			}
+		}
+		return $best;
+	}
+
+	private function channelValuesEqual(
+		string $field,
+		string $left,
+		string $right
+	): bool {
+		if (in_array($field, ["phone", "whatsapp"], true)) {
+			return $this->digits($left) !== ''
+				&& $this->digits($left)
+					=== $this->digits($right);
+		}
+		if (in_array(
+			$field,
+			["contact_form_url", "linkedin_url"],
+			true
+		)) {
+			return $this->normalizeUrl($left)
+				=== $this->normalizeUrl($right);
+		}
+		return strtolower(trim($left))
+			=== strtolower(trim($right));
+	}
 
 	private function verificationRank(
 		mixed $status
@@ -1059,7 +1454,9 @@ class SalesContactService
 			return null;
 		}
 
-		$verified = array_filter(
+		// Never automatically promote an unverified
+		// suggestion to the actionable primary target.
+		$pool = array_filter(
 			$eligible,
 			fn (array $contact): bool =>
 				$this->verificationRank(
@@ -1067,7 +1464,9 @@ class SalesContactService
 						null
 				) >= 3
 		);
-		$pool = $verified !== [] ? $verified : $eligible;
+		if ($pool === []) {
+			return null;
+		}
 
 		usort(
 			$pool,

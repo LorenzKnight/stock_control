@@ -186,6 +186,43 @@ class ExtractedContact:
     confidence_score: int = 0
     relevance_score: int = 0
     evidence: list[str] = field(default_factory=list)
+    # Per-field provenance: field -> {verification_status,
+    # source_url, source_type, confidence_score}.  A verified
+    # email must never lend its status/source to a phone,
+    # WhatsApp number, title or LinkedIn profile that was
+    # evidenced elsewhere (or not at all).
+    channel_provenance: dict = field(default_factory=dict)
+
+
+CHANNEL_FIELDS = (
+    "email", "phone", "whatsapp", "contact_form_url",
+    "linkedin_url", "job_title", "name",
+)
+
+
+def provenance_entry(contact: "ExtractedContact") -> dict:
+    return {
+        "verification_status": contact.verification_status,
+        "source_url": contact.source_url,
+        "source_type": contact.source_type,
+        "confidence_score": contact.confidence_score,
+    }
+
+
+def ensure_channel_provenance(contact: "ExtractedContact") -> None:
+    """Fill missing per-field provenance from the contact itself.
+
+    Only fields actually present get an entry, and entries a
+    caller set explicitly (e.g. an unverified phone beside an
+    official email) are never overwritten.
+    """
+    for field_name in CHANNEL_FIELDS:
+        if getattr(contact, field_name, None) and (
+            field_name not in contact.channel_provenance
+        ):
+            contact.channel_provenance[field_name] = (
+                provenance_entry(contact)
+            )
 
 
 def fold(value: str | None) -> str:
@@ -714,6 +751,7 @@ def dedupe_and_rank(
     merged: dict[str, ExtractedContact] = {}
     by_name: dict[str, ExtractedContact] = {}
     for contact in contacts:
+        ensure_channel_provenance(contact)
         key = _merge_key(contact)
         existing = merged.get(key)
         if existing is None and contact.name:
@@ -775,33 +813,111 @@ def _same_number(left: str, right: str) -> bool:
     return len(shorter) >= 9 and longer.endswith(shorter)
 
 
+def _normalised_field(field_name: str, value) -> str:
+    if value is None:
+        return ""
+    if field_name in {"phone", "whatsapp"}:
+        return re.sub(r"\D", "", str(value))
+    if field_name == "email":
+        return str(value).strip().lower()
+    if field_name in {"contact_form_url", "linkedin_url"}:
+        return str(value).strip().rstrip("/").lower()
+    return fold(str(value)).strip()
+
+
+def _refresh_overall_provenance(target: ExtractedContact) -> None:
+    """Overall status/source follow the strongest channel.
+
+    The headline verification_status and source_url always
+    describe the same evidenced field, so an official email
+    is never paired with an unrelated historical source, and
+    weaker channels keep their own provenance entries.
+    """
+    entries = [
+        (field_name, target.channel_provenance[field_name])
+        for field_name in CHANNEL_FIELDS
+        if field_name in target.channel_provenance
+        and getattr(target, field_name, None)
+    ]
+    if not entries:
+        return
+    entries.sort(
+        key=lambda item: (
+            -_VERIFICATION_RANK.get(
+                item[1].get("verification_status", ""), 0
+            ),
+            CHANNEL_FIELDS.index(item[0]),
+        )
+    )
+    _, strongest = entries[0]
+    target.verification_status = strongest.get(
+        "verification_status", target.verification_status
+    )
+    if strongest.get("source_url"):
+        target.source_url = strongest["source_url"]
+    if strongest.get("source_type"):
+        target.source_type = strongest["source_type"]
+    confidence = strongest.get("confidence_score")
+    if isinstance(confidence, int):
+        target.confidence_score = confidence
+
+
 def _merge_into(target: ExtractedContact, other: ExtractedContact) -> None:
-    if _VERIFICATION_RANK.get(other.verification_status, 0) > _VERIFICATION_RANK.get(
-        target.verification_status, 0
-    ):
-        target.verification_status = other.verification_status
-        target.source_url = other.source_url or target.source_url
-        target.source_type = other.source_type or target.source_type
-    target.confidence_score = max(target.confidence_score, other.confidence_score)
-    target.relevance_score = max(target.relevance_score, other.relevance_score)
-    for attr in (
-        "name", "last_name", "job_title", "email", "phone", "whatsapp",
-        "contact_form_url", "linkedin_url", "language",
-    ):
-        if not getattr(target, attr) and getattr(other, attr):
-            setattr(target, attr, getattr(other, attr))
+    ensure_channel_provenance(target)
+    ensure_channel_provenance(other)
+    # Channel-by-channel merge: a field is adopted only with
+    # its own provenance; the same value keeps the stronger
+    # provenance; a different value never overwrites, and a
+    # weaker field never contaminates a stronger one.
+    for field_name in CHANNEL_FIELDS:
+        target_value = getattr(target, field_name, None)
+        other_value = getattr(other, field_name, None)
+        if not other_value:
+            continue
+        other_entry = other.channel_provenance.get(field_name)
+        if not target_value:
+            setattr(target, field_name, other_value)
+            if other_entry:
+                target.channel_provenance[field_name] = dict(other_entry)
+            continue
+        same_value = _normalised_field(
+            field_name, target_value
+        ) == _normalised_field(field_name, other_value) or (
+            field_name in {"phone", "whatsapp"}
+            and _same_number(
+                _normalised_field(field_name, target_value),
+                _normalised_field(field_name, other_value),
+            )
+        )
+        if same_value:
+            target_entry = target.channel_provenance.get(field_name)
+            if other_entry and (
+                target_entry is None
+                or _VERIFICATION_RANK.get(
+                    other_entry.get("verification_status", ""), 0
+                )
+                > _VERIFICATION_RANK.get(
+                    target_entry.get("verification_status", ""), 0
+                )
+                or (
+                    field_name in {"phone", "whatsapp"}
+                    and str(other_value).startswith("+")
+                    and not str(target_value).startswith("+")
+                )
+            ):
+                target.channel_provenance[field_name] = dict(other_entry)
+                # Prefer the better-evidenced representation
+                # (e.g. international phone format).
+                setattr(target, field_name, other_value)
     if not target.first_name and other.first_name:
         target.first_name = other.first_name
-    for attr in ("phone", "whatsapp"):
-        current = getattr(target, attr)
-        incoming = getattr(other, attr)
-        if (
-            current
-            and incoming
-            and not current.startswith("+")
-            and incoming.startswith("+")
-        ):
-            setattr(target, attr, incoming)
+    if not target.last_name and other.last_name:
+        target.last_name = other.last_name
+    if not target.language and other.language:
+        target.language = other.language
+    target.relevance_score = max(
+        target.relevance_score, other.relevance_score
+    )
     if target.department in {"generic", "other"} and other.department not in {
         "generic", "other"
     }:
@@ -815,3 +931,4 @@ def _merge_into(target: ExtractedContact, other: ExtractedContact) -> None:
     for item in other.evidence:
         if item not in target.evidence and len(target.evidence) < 6:
             target.evidence.append(item)
+    _refresh_overall_provenance(target)

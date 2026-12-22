@@ -384,6 +384,7 @@ try {
 		"unknown_contact" => tr("ai_sales_unknown_contact", "unknown_contact"),
 		"primary_contact" => tr("ai_sales_primary_contact", "primary_contact"),
 		"contact_qualification_first" => tr("ai_sales_contact_qualification_first", "contact_qualification_first"),
+		"contact_identity_first" => tr("ai_sales_contact_identity_first", "contact_identity_first"),
 		"searching_contacts" => tr("ai_sales_searching_contacts", "searching_contacts"),
 		"searching_contacts_hint" => tr("ai_sales_searching_contacts_hint", "searching_contacts_hint"),
 		"contact_search_failed" => tr("ai_sales_contact_search_failed", "contact_search_failed"),

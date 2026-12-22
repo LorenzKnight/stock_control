@@ -291,8 +291,9 @@ final class SalesContactDiscoveryTest extends TestCase
 
 		$this->assertSame(1, $result['created']);
 		$manual = $repository->rows[0];
-		// Missing field filled, everything else kept.
-		$this->assertSame('+18095550199', $manual['phone']);
+		// Manual contacts are preserved exactly:
+		// discovery fills nothing on a manual row.
+		$this->assertNull($manual['phone']);
 		$this->assertSame(
 			'MANUAL',
 			$manual['verification_status']
@@ -419,7 +420,246 @@ final class SalesContactDiscoveryTest extends TestCase
 			'UNVERIFIED_SUGGESTION',
 			$wanda['verification_status']
 		);
-		$this->assertTrue($wanda['is_primary']);
+		// An unverified suggestion is never promoted
+		// to the actionable primary target.
+		$this->assertFalse($wanda['is_primary']);
+		$this->assertNull($result['primary_contact_id']);
+	}
+
+
+	public function testManualDiscoveryEligibilityWithoutQualification(): void
+	{
+		// STALE historical qualification, LOW and
+		// not-yet-qualified prospects are all eligible
+		// for explicit manual contact discovery.
+		foreach (
+			[
+				[
+					'company_name' => 'Rodasi',
+					'website' => 'https://rodasi.net',
+					'qualification_status' => 'COMPLETED',
+					'qualification_level' => 'HIGH',
+				],
+				[
+					'company_name' => 'Pro American',
+					'domain' => 'proamericanvdsrl.com',
+					'qualification_status' => 'PENDING',
+					'qualification_level' => null,
+				],
+				[
+					'company_name' => 'Onelux',
+					'website' => 'https://oneluxcar.com',
+					'qualification_status' => 'COMPLETED',
+					'qualification_level' => 'LOW',
+				],
+				[
+					'company_name' => 'Acme',
+					'country' => 'Dominican Republic',
+					'industry' => 'Auto parts',
+					'qualification_status' => 'FAILED',
+				],
+			] as $company
+		) {
+			SalesContactDiscoveryEndpoint::assertManualEligibility(
+				$company
+			);
+			$this->addToAssertionCount(1);
+		}
+
+		$this->expectException(DomainException::class);
+		SalesContactDiscoveryEndpoint::assertManualEligibility(
+			['company_name' => 'Acme']
+		);
+	}
+
+	public function testOfficialEmailDoesNotVerifyUnverifiedPhone(): void
+	{
+		$repository = $this->fakeRepository([
+			$this->existingRow([
+				'email' => 'ventas@example.com',
+				'phone' => '+18095550100',
+				'job_title' => 'Sales Manager',
+				'source_url' =>
+					'https://directorio.example/acme',
+				'source_type' => 'WEB',
+				'verification_status' =>
+					'UNVERIFIED_SUGGESTION',
+				'evidence' => 'Directory listing',
+			]),
+		]);
+		$service = new SalesContactService($repository);
+
+		$result = $service->persistDiscoveredContacts(
+			77,
+			[
+				[
+					'email' => 'ventas@example.com',
+					'phone' => '+18095550100',
+					'job_title' => 'Sales Manager',
+					'source_url' =>
+						'https://example.com/contacto',
+					'source_type' => 'COMPANY_WEBSITE',
+					'verification_status' =>
+						'OFFICIAL_PUBLISHED',
+					'confidence_score' => 95,
+					'relevance_score' => 58,
+					'evidence' => ['Official contact page'],
+					'channel_provenance' => [
+						'email' => [
+							'verification_status' =>
+								'OFFICIAL_PUBLISHED',
+							'source_url' =>
+								'https://example.com/contacto',
+							'source_type' =>
+								'COMPANY_WEBSITE',
+							'confidence_score' => 95,
+						],
+						'phone' => [
+							'verification_status' =>
+								'UNVERIFIED_SUGGESTION',
+							'source_url' =>
+								'https://directorio.example/acme',
+							'source_type' => 'WEB',
+							'confidence_score' => 40,
+						],
+						'job_title' => [
+							'verification_status' =>
+								'UNVERIFIED_SUGGESTION',
+							'source_url' =>
+								'https://directorio.example/acme',
+							'source_type' => 'WEB',
+							'confidence_score' => 40,
+						],
+					],
+				],
+			],
+			1
+		);
+
+		$this->assertSame(1, $result['updated']);
+		$row = $repository->rows[0];
+		$this->assertSame(
+			'OFFICIAL_PUBLISHED',
+			$row['verification_status']
+		);
+		// Headline status pairs with ITS source, never
+		// the unrelated historical directory URL.
+		$this->assertSame(
+			'https://example.com/contacto',
+			$row['source_url']
+		);
+		$provenance = json_decode(
+			$row['channel_provenance'],
+			true
+		);
+		$this->assertSame(
+			'OFFICIAL_PUBLISHED',
+			$provenance['email']['verification_status']
+		);
+		$this->assertSame(
+			'UNVERIFIED_SUGGESTION',
+			$provenance['phone']['verification_status']
+		);
+		$this->assertSame(
+			'https://directorio.example/acme',
+			$provenance['phone']['source_url']
+		);
+		$this->assertSame(
+			'UNVERIFIED_SUGGESTION',
+			$provenance['job_title']['verification_status']
+		);
+		// Historical evidence is preserved, not replaced.
+		$this->assertStringContainsString(
+			'Directory listing',
+			$row['evidence']
+		);
+		$this->assertStringContainsString(
+			'Official contact page',
+			$row['evidence']
+		);
+	}
+
+	public function testWeakerEvidenceDoesNotContaminateVerified(): void
+	{
+		$repository = $this->fakeRepository([
+			$this->existingRow([
+				'email' => 'ventas@example.com',
+				'phone' => null,
+				'source_url' =>
+					'https://example.com/contacto',
+				'verification_status' =>
+					'OFFICIAL_PUBLISHED',
+				'confidence_score' => 95,
+				'channel_provenance' => json_encode([
+					'email' => [
+						'verification_status' =>
+							'OFFICIAL_PUBLISHED',
+						'source_url' =>
+							'https://example.com/contacto',
+						'source_type' =>
+							'COMPANY_WEBSITE',
+						'confidence_score' => 95,
+					],
+				]),
+			]),
+		]);
+		$service = new SalesContactService($repository);
+
+		$service->persistDiscoveredContacts(
+			77,
+			[
+				[
+					'email' => 'ventas@example.com',
+					'phone' => '+18095550100',
+					'verification_status' =>
+						'UNVERIFIED_SUGGESTION',
+					'confidence_score' => 30,
+					'relevance_score' => 58,
+					'channel_provenance' => [
+						'email' => [
+							'verification_status' =>
+								'UNVERIFIED_SUGGESTION',
+							'source_url' =>
+								'https://directorio.example/x',
+							'source_type' => 'WEB',
+							'confidence_score' => 30,
+						],
+						'phone' => [
+							'verification_status' =>
+								'UNVERIFIED_SUGGESTION',
+							'source_url' =>
+								'https://directorio.example/x',
+							'source_type' => 'WEB',
+							'confidence_score' => 30,
+						],
+					],
+				],
+			],
+			1
+		);
+
+		$row = $repository->rows[0];
+		$this->assertSame(
+			'OFFICIAL_PUBLISHED',
+			$row['verification_status']
+		);
+		$this->assertSame(
+			'https://example.com/contacto',
+			$row['source_url']
+		);
+		$this->assertSame(95, $row['confidence_score']);
+		$provenance = json_decode(
+			$row['channel_provenance'],
+			true
+		);
+		$this->assertSame(
+			'OFFICIAL_PUBLISHED',
+			$provenance['email']['verification_status']
+		);
+		$this->assertSame(
+			'UNVERIFIED_SUGGESTION',
+			$provenance['phone']['verification_status']
+		);
 	}
 
 	public function testEvidenceUrlsOnlyOfficialSources(): void

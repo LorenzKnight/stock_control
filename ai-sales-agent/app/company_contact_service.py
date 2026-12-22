@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import re
 from datetime import datetime, timezone
 from textwrap import dedent
@@ -39,6 +40,7 @@ from .company_contact_extraction import (
     ExtractedContact,
     classify_department,
     dedupe_and_rank,
+    ensure_channel_provenance,
     domains_match,
     extract_contacts_from_pages,
     extract_contacts_from_text,
@@ -137,12 +139,38 @@ class CompanyContactService:
 
         ranked = dedupe_and_rank(contacts)[:_MAX_CONTACTS]
         discovered_at = datetime.now(timezone.utc).isoformat()
+        # An unverified suggestion is never promoted to the
+        # actionable primary target.
+        primary_index = next(
+            (
+                index
+                for index, contact in enumerate(ranked)
+                if contact.verification_status
+                in {OFFICIAL_PUBLISHED, EXTERNALLY_CORROBORATED}
+            ),
+            None,
+        )
         results = [
-            self._to_result(contact, request, discovered_at, index == 0)
+            self._to_result(
+                contact, request, discovered_at,
+                index == primary_index,
+            )
             for index, contact in enumerate(ranked)
         ]
+        transient = bool(diagnostics.get("transient_failure")) or any(
+            diagnostics.get(key)
+            for key in (
+                "external_search_failure", "ai_failure",
+            )
+        )
+        diagnostics["retryable"] = bool(transient and not results)
         if results:
             outcome = "COMPLETED"
+        elif transient:
+            # Temporary retrieval/provider failure: not a
+            # genuine no-contacts verdict.  The PHP job
+            # retries bounded times on diagnostics.retryable.
+            outcome = "INSUFFICIENT_EVIDENCE"
         elif pages_retrieved or diagnostics["external_search_results"]:
             outcome = "NO_CONTACTS_FOUND"
         else:
@@ -165,57 +193,100 @@ class CompanyContactService:
             url for url in evidence_urls
             if company_domain
             and domains_match(normalise_domain(url), company_domain)
-        ][:_MAX_EVIDENCE_URLS]
+        ]
+        # Verified contact pages first, then the rest; the
+        # cap keeps one shared bounded deadline meaningful.
+        official_evidence.sort(
+            key=lambda url: 0 if _is_contact_url(url) else 1
+        )
+        official_evidence = official_evidence[:_MAX_EVIDENCE_URLS]
         diagnostics["evidence_urls_official"] = len(official_evidence)
         diagnostics["evidence_urls_ignored"] = (
             len(evidence_urls) - len(official_evidence)
         )
         pages = []
         failures: list[str] = []
+        deadline = time.monotonic() + _OFFICIAL_TIMEOUT_SECONDS
+
+        def remaining() -> float:
+            return deadline - time.monotonic()
+
         try:
             if official_evidence:
-                # Research already verified these pages: fetch exactly
-                # them, no homepage/about/contact rediscovery.
-                per_url = max(
-                    8.0, _OFFICIAL_TIMEOUT_SECONDS / len(official_evidence)
-                )
-                for url in official_evidence:
-                    result = await self._retrieve_url(retriever, url, per_url)
-                    pages.extend(result.pages)
-                    failures.extend(result.failure_codes)
-                if not pages and (request.website or request.domain):
-                    diagnostics["evidence_fallback_discovery"] = True
-                    result = await retriever.retrieve(
-                        website=request.website,
-                        domain=request.domain,
-                        timeout_seconds=_OFFICIAL_TIMEOUT_SECONDS / 2,
-                        execution_profile="async_research",
+                for index, url in enumerate(official_evidence):
+                    left = remaining()
+                    if left <= 0:
+                        failures.append("total_timeout")
+                        break
+                    share = left / (len(official_evidence) - index)
+                    result = await self._retrieve_url(
+                        retriever, url, max(1.0, share)
                     )
                     pages.extend(result.pages)
                     failures.extend(result.failure_codes)
-            elif request.website or request.domain:
+            contacts = (
+                extract_contacts_from_pages(pages, company_domain)
+                if pages else []
+            )
+            has_direct = any(
+                contact.email or contact.phone
+                or contact.whatsapp or contact.contact_form_url
+                for contact in contacts
+            )
+            # One retrieved research page must not block
+            # contact-page discovery while direct business
+            # contacts are still missing.
+            if (
+                not has_direct
+                and (request.website or request.domain)
+                and remaining() > 2.0
+            ):
+                diagnostics["contact_page_discovery"] = True
                 result = await retriever.retrieve(
                     website=request.website,
                     domain=request.domain,
-                    timeout_seconds=_OFFICIAL_TIMEOUT_SECONDS,
+                    timeout_seconds=max(1.0, remaining()),
                     execution_profile="async_research",
                 )
-                pages.extend(result.pages)
+                seen = {
+                    getattr(page, "final_url", "")
+                    or getattr(page, "url", "")
+                    for page in pages
+                }
+                for page in result.pages:
+                    page_url = (
+                        getattr(page, "final_url", "")
+                        or getattr(page, "url", "")
+                    )
+                    if page_url not in seen:
+                        pages.append(page)
+                        seen.add(page_url)
                 failures.extend(result.failure_codes)
                 if company_domain is None and result.start_url:
                     company_domain = normalise_domain(result.start_url)
-            else:
+                contacts = (
+                    extract_contacts_from_pages(pages, company_domain)
+                    if pages else []
+                )
+            elif not official_evidence and not (
+                request.website or request.domain
+            ):
                 failures.append("no_official_website")
         except asyncio.CancelledError:
             raise
         except Exception:
-            # Retrieval failure must not lose the external supplement;
-            # diagnostics carry a controlled code, never the message.
+            # Retrieval failure must not lose partial contacts
+            # or the external supplement; diagnostics carry a
+            # controlled code, never the message.
             failures.append("official_retrieval_failed")
+            contacts = (
+                extract_contacts_from_pages(pages, company_domain)
+                if pages else []
+            )
         diagnostics["official_retrieval_failures"] = failures[:10]
-        if not pages:
-            return [], 0
-        contacts = extract_contacts_from_pages(pages, company_domain)
+        diagnostics["transient_failure"] = any(
+            _is_transient_failure(code) for code in failures
+        )
         return contacts, len(pages)
 
     @staticmethod
@@ -325,7 +396,8 @@ class CompanyContactService:
             candidates, key=lambda item: item.relevance_score, reverse=True
         ):
             contact = self._validate_candidate(
-                candidate, results, company_domain, diagnostics
+                candidate, results, company_domain, diagnostics,
+                request,
             )
             if contact is not None:
                 named.append(contact)
@@ -404,30 +476,58 @@ Identify up to 3 named contacts for this company.
 """).strip()
 
     def _validate_candidate(
-        self, candidate, results, company_domain, diagnostics
+        self, candidate, results, company_domain, diagnostics,
+        request=None,
     ) -> ExtractedContact | None:
         if candidate.source_index < 0 or candidate.source_index >= len(results):
             diagnostics["rejected_external_fields"] += 1
             return None
         source = results[candidate.source_index]
         snippet = re.sub(r"<[^>]+>", "", source.snippet or "")
-        evidence_text = f"{source.title or ''} {snippet} {source.url}"
+        title = source.title or ""
+        evidence_text = f"{title} {snippet}"
         folded_evidence = fold(evidence_text)
         name = " ".join(
             part for part in [candidate.first_name, candidate.last_name] if part
         ).strip()
-        if not name:
-            return None
-        name_supported = fold(candidate.first_name) in folded_evidence or (
-            bool(candidate.last_name)
-            and fold(candidate.last_name) in folded_evidence
-        )
-
-        email = normalise_email(candidate.email)
-        if candidate.email and (
-            email is None or fold(email) not in folded_evidence
+        # A matching first name or surname alone proves
+        # nothing: the full name must appear as a phrase.
+        if (
+            not candidate.first_name
+            or not candidate.last_name
+            or not _phrase_in(fold(name), folded_evidence)
         ):
-            # Not verbatim in the cited evidence: a guessed address.
+            diagnostics["rejected_external_fields"] += 1
+            return None
+
+        # Company belonging must be evidenced, not assumed
+        # from the query: company-domain source, a
+        # company-domain email, or the company name itself
+        # in the same evidence as the person.
+        company_name = getattr(request, "name", "") or ""
+        source_type = self.source_type(source.url, company_domain)
+        # An email address mentioning the domain is not
+        # evidence the person belongs to the company.
+        folded_prose = re.sub(
+            r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}",
+            " ", folded_evidence,
+        )
+        company_in_evidence = _company_in_evidence(
+            company_name, folded_prose
+        )
+        email = normalise_email(candidate.email)
+        email_tokens = {
+            normalise_email(match.group(0))
+            for match in re.finditer(
+                r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
+                evidence_text,
+            )
+        }
+        if candidate.email and (
+            email is None or email not in email_tokens
+        ):
+            # Not an exact token in the cited evidence: a
+            # substring of another address is not evidence.
             diagnostics["rejected_external_fields"] += 1
             email = None
         if email and company_domain and not domains_match(
@@ -435,69 +535,107 @@ Identify up to 3 named contacts for this company.
         ):
             diagnostics["rejected_external_fields"] += 1
             email = None
+        email_belongs = bool(
+            email and company_domain
+            and domains_match(email.split("@", 1)[1], company_domain)
+        )
+        belongs = (
+            source_type == "COMPANY_WEBSITE"
+            or email_belongs
+            or company_in_evidence
+        )
+        if not belongs:
+            diagnostics["rejected_external_fields"] += 1
+            return None
 
         phone = normalise_phone(candidate.phone)
         if candidate.phone:
-            digits = re.sub(r"\D", "", candidate.phone)
-            evidence_digits = re.sub(r"\D", "", evidence_text)
-            if phone is None or digits not in evidence_digits:
+            if phone is None or not _phone_token_in(
+                candidate.phone, evidence_text
+            ):
                 diagnostics["rejected_external_fields"] += 1
                 phone = None
 
         linkedin_url = candidate.linkedin_url
-        if linkedin_url and fold(linkedin_url) not in folded_evidence:
-            linkedin_url = (
-                source.url
-                if self.source_type(source.url, company_domain) == "LINKEDIN"
-                else None
-            )
-            if linkedin_url is None:
-                diagnostics["rejected_external_fields"] += 1
+        if linkedin_url and not _linkedin_token_in(
+            linkedin_url, evidence_text, source.url
+        ):
+            diagnostics["rejected_external_fields"] += 1
+            linkedin_url = None
 
-        # Corroboration: company-domain source, or the same name in
-        # results from at least two distinct hosts.
-        hosts = {
+        # Role claims must be supported by the cited
+        # evidence; an unsupported title is dropped, never
+        # carried on the person's name alone.
+        job_title = candidate.job_title
+        if job_title and not _title_supported(
+            job_title, folded_evidence
+        ):
+            diagnostics["rejected_external_fields"] += 1
+            job_title = None
+
+        # Corroboration needs belonging plus an exact
+        # channel or a second independent source naming
+        # both the person and the company.
+        independent_hosts = {
             normalise_domain(result.url)
             for result in results
-            if fold(name) in fold(f"{result.title or ''} {result.snippet or ''}")
+            if _phrase_in(
+                fold(name),
+                fold(f"{result.title or ''} {result.snippet or ''}"),
+            )
+            and _company_in_evidence(
+                company_name,
+                re.sub(
+                    r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}",
+                    " ",
+                    fold(
+                        f"{result.title or ''} "
+                        f"{result.snippet or ''}"
+                    ),
+                ),
+            )
         }
-        source_type = self.source_type(source.url, company_domain)
-        corroborated = source_type == "COMPANY_WEBSITE" or len(hosts) >= 2
-        department = classify_department(candidate.job_title)
-        relevance = max(0, min(100, candidate.relevance_score))
-        if department == "other" and relevance:
-            department = "management" if relevance >= 70 else "other"
-        return ExtractedContact(
+        corroborated = (
+            source_type == "COMPANY_WEBSITE"
+            or email_belongs
+            or len(independent_hosts) >= 2
+            or bool(company_in_evidence and (phone or linkedin_url))
+        )
+        status = (
+            EXTERNALLY_CORROBORATED if corroborated
+            else UNVERIFIED_SUGGESTION
+        )
+        department = classify_department(job_title)
+        relevance = (
+            max(0, min(100, candidate.relevance_score))
+            if job_title else relevance_for(department, "named_person")
+        )
+        contact = ExtractedContact(
             contact_type="named_person",
             department=department,
             name=name,
             first_name=candidate.first_name,
             last_name=candidate.last_name,
-            job_title=candidate.job_title,
+            job_title=job_title,
             email=email,
             phone=phone,
             linkedin_url=linkedin_url,
             language=candidate.language,
             source_url=source.url,
             source_type=source_type,
-            verification_status=(
-                EXTERNALLY_CORROBORATED if corroborated
-                else UNVERIFIED_SUGGESTION
-            ),
-            confidence_score=(
-                68 if corroborated and name_supported
-                else 55 if corroborated
-                else 48 if name_supported
-                else 38
-            ),
-            relevance_score=relevance or relevance_for(
-                department, "named_person"
-            ),
+            verification_status=status,
+            confidence_score=68 if corroborated else 48,
+            relevance_score=relevance,
             evidence=[f"named in search result {source.url}"],
         )
+        # Every field carries its own provenance; nothing
+        # inherits another channel's verification.
+        ensure_channel_provenance(contact)
+        return contact
 
     @staticmethod
     def _to_result(contact, request, discovered_at, is_primary):
+        ensure_channel_provenance(contact)
         name = contact.name or (
             " ".join(
                 part
@@ -526,8 +664,124 @@ Identify up to 3 named contacts for this company.
             verification_status=contact.verification_status,
             confidence_score=max(0, min(100, contact.confidence_score)),
             evidence=list(contact.evidence),
+            channel_provenance={
+                field_name: dict(entry)
+                for field_name, entry
+                in contact.channel_provenance.items()
+            },
             discovered_at=discovered_at,
         )
+
+
+_CONTACT_URL_RE = re.compile(
+    r"(contact|contacto|contactos|kontakt|about|nosotros|"
+    r"om-oss|equipo|team)",
+    re.IGNORECASE,
+)
+_TRANSIENT_CODES = {
+    "total_timeout", "request_timeout", "dns_timeout",
+    "connection_failed", "dns_resolution_failed",
+    "robots_unavailable", "official_retrieval_failed",
+    "robots_crawl_delay_exceeds_budget",
+}
+_LEGAL_SUFFIXES = {
+    "srl", "s", "r", "l", "sa", "sas", "inc", "llc", "ltd",
+    "gmbh", "ab", "oy", "bv", "sarl", "cia", "corp", "co",
+}
+
+
+def _is_contact_url(url: str) -> bool:
+    return bool(_CONTACT_URL_RE.search(url or ""))
+
+
+def _is_transient_failure(code: str) -> bool:
+    code = (code or "").lower()
+    if code in _TRANSIENT_CODES or "timeout" in code:
+        return True
+    match = re.search(r"http_(\d{3})", code)
+    return bool(
+        match and (match.group(1) == "429"
+                   or match.group(1).startswith("5"))
+    )
+
+
+def _phrase_in(phrase: str, folded_text: str) -> bool:
+    if not phrase:
+        return False
+    return bool(re.search(
+        r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])",
+        folded_text,
+    ))
+
+
+def _company_in_evidence(company_name: str, folded_text: str) -> bool:
+    tokens = [
+        token for token in re.split(
+            r"[^a-z0-9]+", fold(company_name)
+        )
+        if token and token not in _LEGAL_SUFFIXES
+    ]
+    if not tokens:
+        return False
+    if _phrase_in(" ".join(tokens), folded_text):
+        return True
+    # Distinctive multi-token names: every significant
+    # token present in the same evidence.
+    return len(tokens) >= 2 and all(
+        _phrase_in(token, folded_text) for token in tokens
+    )
+
+
+def _phone_token_in(candidate: str, evidence_text: str) -> bool:
+    wanted = re.sub(r"\D", "", candidate or "")
+    if not wanted:
+        return False
+    for match in re.finditer(
+        r"(?<![\w@])(\+?\d[\d\s().\-]{5,}\d)(?![\w])",
+        evidence_text,
+    ):
+        digits = re.sub(r"\D", "", match.group(1))
+        if digits == wanted:
+            return True
+        shorter, longer = sorted((digits, wanted), key=len)
+        if len(shorter) >= 9 and longer.endswith(shorter):
+            return True
+    return False
+
+
+def _linkedin_token_in(url: str, evidence_text: str, source_url: str) -> bool:
+    def slug(value: str) -> str:
+        match = re.search(
+            r"linkedin\.com/(?:in|company)/([A-Za-z0-9\-_%]+)",
+            value or "",
+            re.IGNORECASE,
+        )
+        return fold(match.group(1)) if match else ""
+
+    wanted = slug(url)
+    if not wanted:
+        return False
+    return wanted in {
+        slug(match.group(0))
+        for match in re.finditer(
+            r"linkedin\.com/(?:in|company)/[A-Za-z0-9\-_%]+",
+            f"{evidence_text} {source_url}",
+            re.IGNORECASE,
+        )
+    }
+
+
+def _title_supported(job_title: str, folded_evidence: str) -> bool:
+    if _phrase_in(fold(job_title), folded_evidence):
+        return True
+    tokens = [
+        token for token in re.split(r"[^a-z0-9]+", fold(job_title))
+        if len(token) >= 4
+    ]
+    return bool(tokens) and all(
+        _phrase_in(token, folded_evidence) for token in tokens
+    )
+
 
 
 # Re-exported for callers/tests that classify without the extractor.

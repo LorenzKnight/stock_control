@@ -70,27 +70,9 @@ try {
 	if ($company === null) {
 		throw new Exception('Sales company not found.');
 	}
-	if (
-		($company['qualification_status'] ?? null)
-			!== 'COMPLETED'
-	) {
-		throw new DomainException(
-			'Company qualification must be completed ' .
-			'before contact discovery.',
-			409
-		);
-	}
-	if (
-		($company['qualification_level'] ?? null)
-			=== 'LOW'
-	) {
-		throw new DomainException(
-			'Low-qualified companies are not eligible ' .
-			'for automatic contact discovery.',
-			409
-		);
-	}
-
+	SalesContactDiscoveryEndpoint::assertManualEligibility(
+		$company
+	);
 	$key = trim((string)($input['idempotency_key'] ?? ''));
 	if ($key === '') {
 		$key = bin2hex(random_bytes(16));

@@ -102,6 +102,13 @@
 --                            (source-backed, sanitized)
 --   discovered_at            when discovery first verified
 --                            this contact
+--   channel_provenance       JSONB object field ->
+--                            {verification_status,
+--                            source_url, source_type,
+--                            confidence_score}; an official
+--                            email never verifies a
+--                            different phone/WhatsApp/
+--                            title/LinkedIn channel
 --
 -- Lookup indexes support service-level deduplication by
 -- normalized email / phone within a company. They are
@@ -247,7 +254,13 @@ ALTER TABLE sales_contacts
     ADD COLUMN IF NOT EXISTS
         evidence TEXT NULL,
     ADD COLUMN IF NOT EXISTS
-        discovered_at TIMESTAMP NULL;
+        discovered_at TIMESTAMP NULL,
+    ADD COLUMN IF NOT EXISTS
+        channel_provenance JSONB NULL
+        CHECK (
+            channel_provenance IS NULL
+            OR jsonb_typeof(channel_provenance) = 'object'
+        );
 
 CREATE INDEX IF NOT EXISTS
     idx_sales_contacts_company_email_lower

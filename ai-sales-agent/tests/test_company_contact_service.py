@@ -492,24 +492,24 @@ class CompanyContactServiceTest(
         search_provider.search_companies.side_effect = [
             [
                 SearchResult(
-                    title="Contact 1",
+                    title="Contact One - Operations Director",
                     url="https://example.com/contact-1",
-                    snippet="Operations Director.",
+                    snippet="Contact One, Operations Director at Example Company.",
                 ),
                 SearchResult(
-                    title="Contact 2",
+                    title="Contact Two - Warehouse Manager",
                     url="https://example.com/contact-2",
-                    snippet="Warehouse Manager.",
+                    snippet="Contact Two, Warehouse Manager at Example Company.",
                 ),
                 SearchResult(
-                    title="Contact 3",
+                    title="Contact Three - Supply Chain Manager",
                     url="https://example.com/contact-3",
-                    snippet="Supply Chain Manager.",
+                    snippet="Contact Three, Supply Chain Manager at Example Company.",
                 ),
                 SearchResult(
-                    title="Contact 4",
+                    title="Contact Four - CEO",
                     url="https://example.com/contact-4",
-                    snippet="CEO.",
+                    snippet="Contact Four, CEO at Example Company.",
                 ),
             ],
             [],

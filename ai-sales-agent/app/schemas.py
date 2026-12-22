@@ -836,6 +836,22 @@ ContactDiscoveryOutcome = Literal[
 ]
 
 
+class ContactChannelProvenance(BaseModel):
+    """Verification/source for one contact field.
+
+    Channel-specific on purpose: an officially published
+    email never verifies a different phone, WhatsApp number,
+    job title or LinkedIn profile.
+    """
+
+    verification_status: ContactVerificationStatus = (
+        "UNVERIFIED_SUGGESTION"
+    )
+    source_url: str | None = None
+    source_type: str | None = None
+    confidence_score: int = Field(default=0, ge=0, le=100)
+
+
 class CompanyContactCandidate(BaseModel):
     first_name: str = Field(
         min_length=1
@@ -917,6 +933,11 @@ class CompanyContactResult(BaseModel):
     )
     evidence: list[str] = Field(
         default_factory=list
+    )
+    # field -> provenance for email/phone/whatsapp/
+    # contact_form_url/linkedin_url/job_title/name.
+    channel_provenance: dict[str, ContactChannelProvenance] = Field(
+        default_factory=dict
     )
     discovered_at: str | None = None
 

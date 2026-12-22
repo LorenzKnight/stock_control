@@ -6442,6 +6442,26 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 		const qualificationLevel = String(
 			safeCompany.qualification_level || ''
 		).toUpperCase();
+		// Manual contact discovery precedes final
+		// qualification: STALE, LOW and unqualified
+		// prospects are eligible with sufficient
+		// identity or an official website.  Automatic
+		// SKIPPED restrictions stay separate.
+		const hasContactIdentity = Boolean(
+			String(
+				safeCompany.company_name
+				|| safeCompany.verified_name || ''
+			).trim()
+			&& String(
+				safeCompany.website
+				|| safeCompany.domain
+				|| safeCompany.country
+				|| safeCompany.city
+				|| safeCompany.industry
+				|| safeCompany.business_activity
+				|| ''
+			).trim()
+		);
 		let contactSearchStatus = String(
 			safeCompany.contact_search_status || 'PENDING'
 		).toUpperCase();
@@ -6517,7 +6537,7 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 			badgeLabel = researchTr(
 				'contact_status_skipped', 'SKIPPED'
 			);
-		} else if (qualificationStatus !== 'COMPLETED'
+		} else if (!hasContactIdentity
 			&& list.length === 0) {
 			badgeState = 'waiting';
 			badgeLabel = researchTr(
@@ -6526,9 +6546,7 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 		}
 
 		const failed = badgeState === 'failed';
-		const showButton = list.length > 0
-			|| qualificationStatus === 'COMPLETED'
-			|| failed;
+		const showButton = hasContactIdentity;
 		const buttonLabel = failed
 			? researchTr(
 				'retry_contact_discovery',
@@ -6588,11 +6606,11 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 				<div class="ai-sales-contact-list">
 					${list.map(contact => renderSalesContact(contact)).join('')}
 				</div>`;
-		} else if (qualificationStatus !== 'COMPLETED'
+		} else if (!hasContactIdentity
 			&& !active && !failed) {
 			bodyHtml = `
 				<div class="ai-sales-contacts-empty" data-contacts-empty="waiting">
-					<p>${escapeHtml(researchTr('contact_qualification_first', 'Company qualification must be completed first.'))}</p>
+					<p>${escapeHtml(researchTr('contact_identity_first', 'Company identity or official website information is required first.'))}</p>
 				</div>`;
 		} else if (!job && contactSearchStatus === 'SKIPPED') {
 			bodyHtml = `

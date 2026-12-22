@@ -22,6 +22,49 @@ class SalesContactDiscoveryEndpoint
 		);
 	}
 
+	/**
+	 * Manual Find contacts / Re-run eligibility.
+	 *
+	 * Contact discovery precedes final qualification, so a
+	 * completed (or non-LOW) qualification is NOT required:
+	 * historical STALE, LOW and not-yet-qualified prospects
+	 * are all eligible.  What is required is sufficient
+	 * company identity: a name plus an official website /
+	 * domain, or a name plus researched identity context
+	 * (country/city/industry).  Automatic workflow
+	 * restrictions (e.g. SKIPPED for LOW) live elsewhere
+	 * and are untouched.
+	 */
+	public static function assertManualEligibility(
+		array $company
+	): void {
+		$name = trim((string)(
+			$company['company_name']
+			?? $company['verified_name']
+			?? ''
+		));
+		$website = trim((string)(
+			$company['website'] ?? $company['domain'] ?? ''
+		));
+		$identityContext = trim(
+			(string)($company['country'] ?? '') .
+			(string)($company['city'] ?? '') .
+			(string)($company['industry'] ?? '') .
+			(string)($company['business_activity'] ?? '')
+		);
+		if (
+			$name === ''
+			|| ($website === '' && $identityContext === '')
+		) {
+			throw new \DomainException(
+				'Company identity or official website ' .
+				'information is required before contact ' .
+				'discovery.',
+				409
+			);
+		}
+	}
+
 	public static function statusFor(\Throwable $error): int
 	{
 		if (

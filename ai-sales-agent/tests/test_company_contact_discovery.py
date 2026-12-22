@@ -16,7 +16,9 @@ from app.company_contact_extraction import (
     EXTERNALLY_CORROBORATED,
     OFFICIAL_PUBLISHED,
     UNVERIFIED_SUGGESTION,
+    ExtractedContact,
     classify_department,
+    dedupe_and_rank,
     extract_contacts_from_pages,
     extract_contacts_from_text,
 )
@@ -320,6 +322,71 @@ class OfficialExtractionTest(unittest.TestCase):
         )
 
 
+
+class ChannelProvenanceMergeTest(unittest.TestCase):
+    def testOfficialEmailDoesNotVerifyUnverifiedPhone(self):
+        official = ExtractedContact(
+            contact_type="department", department="sales",
+            email="ventas@acme.example",
+            source_url="https://acme.example/contacto",
+            source_type="COMPANY_WEBSITE",
+            verification_status=OFFICIAL_PUBLISHED,
+            confidence_score=95, relevance_score=58,
+        )
+        weak = ExtractedContact(
+            contact_type="department", department="sales",
+            email="ventas@acme.example",
+            phone="+18095550100",
+            job_title="Gerente de Ventas",
+            source_url="https://directorio.example/acme",
+            source_type="WEB",
+            verification_status=UNVERIFIED_SUGGESTION,
+            confidence_score=40, relevance_score=58,
+            channel_provenance={
+                "email": {
+                    "verification_status": UNVERIFIED_SUGGESTION,
+                    "source_url": "https://directorio.example/acme",
+                    "source_type": "WEB",
+                    "confidence_score": 40,
+                },
+                "phone": {
+                    "verification_status": UNVERIFIED_SUGGESTION,
+                    "source_url": "https://directorio.example/acme",
+                    "source_type": "WEB",
+                    "confidence_score": 40,
+                },
+                "job_title": {
+                    "verification_status": UNVERIFIED_SUGGESTION,
+                    "source_url": "https://directorio.example/acme",
+                    "source_type": "WEB",
+                    "confidence_score": 40,
+                },
+            },
+        )
+        merged = dedupe_and_rank([official, weak])
+        self.assertEqual(len(merged), 1)
+        contact = merged[0]
+        self.assertEqual(contact.verification_status, OFFICIAL_PUBLISHED)
+        self.assertEqual(
+            contact.source_url, "https://acme.example/contacto"
+        )
+        self.assertEqual(
+            contact.channel_provenance["email"]["verification_status"],
+            OFFICIAL_PUBLISHED,
+        )
+        self.assertEqual(
+            contact.channel_provenance["phone"]["verification_status"],
+            UNVERIFIED_SUGGESTION,
+        )
+        self.assertEqual(
+            contact.channel_provenance["phone"]["source_url"],
+            "https://directorio.example/acme",
+        )
+        self.assertEqual(
+            contact.channel_provenance["job_title"]["verification_status"],
+            UNVERIFIED_SUGGESTION,
+        )
+
 _HAS_SERVICE_DEPS = all(
     importlib.util.find_spec(name) is not None
     for name in ("pydantic", "openai", "httpx")
@@ -417,7 +484,9 @@ class ContactServiceDiscoveryTest(unittest.IsolatedAsyncioTestCase):
         ana = next(c for c in response.contacts if c.name == "Ana Pérez")
         self.assertEqual(ana.email, "ana.perez@acme.example")
         self.assertIsNone(ana.phone)  # guessed phone dropped
-        self.assertEqual(ana.verification_status, UNVERIFIED_SUGGESTION)
+        # Exact company-domain email + company named in the
+        # same snippet is genuine external corroboration.
+        self.assertEqual(ana.verification_status, EXTERNALLY_CORROBORATED)
         self.assertTrue(response.diagnostics["ai_used"])
         self.assertGreaterEqual(
             response.diagnostics["rejected_external_fields"], 1
@@ -451,6 +520,220 @@ class ContactServiceDiscoveryTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.diagnostics["evidence_urls_official"], 1)
         self.assertEqual(response.diagnostics["evidence_urls_ignored"], 1)
+
+    async def testHomepageEvidenceWithoutContactsDiscoversContactPage(self):
+        from app.company_contact_service import CompanyContactService
+        from app.official_website import RetrievalResult
+        from app.schemas import CompanyContactSearchRequest
+        from app.search.base import SearchResult
+
+        home = make_page(
+            "<html><body><p>Acme distribuye repuestos.</p></body></html>",
+            "https://acme.example/",
+            page_kind="home",
+        )
+        contact_page = make_page(
+            '<html><body><a href="mailto:ventas@acme.example">'
+            "ventas@acme.example</a></body></html>",
+            "https://acme.example/contacto",
+        )
+
+        class Retriever:
+            def __init__(self):
+                self.calls = []
+
+            async def retrieve_url(self, url, **kwargs):
+                self.calls.append(("retrieve_url", url))
+                return RetrievalResult(start_url=url, pages=(home,))
+
+            async def retrieve(self, **kwargs):
+                self.calls.append(("retrieve", kwargs.get("website")))
+                return RetrievalResult(
+                    start_url="https://acme.example/",
+                    pages=(contact_page,),
+                )
+
+        class Search:
+            async def search_companies(self, query, limit=8, **kwargs):
+                return []
+
+        retriever = Retriever()
+        service = CompanyContactService(
+            retriever=retriever, search_provider=Search(),
+            ai_provider=object(),
+        )
+        response = await service.find_contacts(
+            CompanyContactSearchRequest(
+                name="Acme", website="https://acme.example",
+                domain="acme.example",
+                evidence_urls=["https://acme.example/"],
+            )
+        )
+        self.assertEqual(response.outcome, "COMPLETED")
+        self.assertIn(
+            "ventas@acme.example",
+            [c.email for c in response.contacts],
+        )
+        self.assertTrue(response.diagnostics["contact_page_discovery"])
+
+    async def testTransientRetrievalFailureIsRetryableNotNoContacts(self):
+        from app.company_contact_service import CompanyContactService
+        from app.official_website import RetrievalFailure, RetrievalResult
+        from app.schemas import CompanyContactSearchRequest
+
+        class Retriever:
+            async def retrieve_url(self, url, **kwargs):
+                return RetrievalResult(
+                    start_url=url,
+                    failures=(RetrievalFailure(
+                        url=url, code="total_timeout"
+                    ),),
+                )
+
+            async def retrieve(self, **kwargs):
+                return RetrievalResult(
+                    start_url="https://acme.example/",
+                    failures=(RetrievalFailure(
+                        url="https://acme.example/",
+                        code="connection_failed",
+                    ),),
+                )
+
+        class Search:
+            async def search_companies(self, query, limit=8, **kwargs):
+                return []
+
+        service = CompanyContactService(
+            retriever=Retriever(), search_provider=Search(),
+            ai_provider=object(),
+        )
+        response = await service.find_contacts(
+            CompanyContactSearchRequest(
+                name="Acme", website="https://acme.example",
+                domain="acme.example",
+                evidence_urls=["https://acme.example/contacto"],
+            )
+        )
+        self.assertEqual(response.outcome, "INSUFFICIENT_EVIDENCE")
+        self.assertTrue(response.diagnostics["retryable"])
+        self.assertTrue(response.diagnostics["transient_failure"])
+
+    async def testGenuineNoContactsIsNotRetryable(self):
+        from app.company_contact_service import CompanyContactService
+        from app.official_website import RetrievalResult
+        from app.schemas import CompanyContactSearchRequest
+
+        page = make_page(
+            "<html><body><p>Acme, sin canales publicados.</p>"
+            "</body></html>",
+            "https://acme.example/contacto",
+        )
+
+        class Retriever:
+            async def retrieve_url(self, url, **kwargs):
+                return RetrievalResult(start_url=url, pages=(page,))
+
+            async def retrieve(self, **kwargs):
+                return RetrievalResult(
+                    start_url="https://acme.example/", pages=(page,)
+                )
+
+        class Search:
+            async def search_companies(self, query, limit=8, **kwargs):
+                return []
+
+        service = CompanyContactService(
+            retriever=Retriever(), search_provider=Search(),
+            ai_provider=object(),
+        )
+        response = await service.find_contacts(
+            CompanyContactSearchRequest(
+                name="Acme", website="https://acme.example",
+                domain="acme.example",
+                evidence_urls=["https://acme.example/contacto"],
+            )
+        )
+        self.assertEqual(response.outcome, "NO_CONTACTS_FOUND")
+        self.assertFalse(response.diagnostics["retryable"])
+
+    def testExternalCandidateBelongingAndExactTokens(self):
+        from app.company_contact_service import CompanyContactService
+        from app.schemas import (
+            CompanyContactCandidate,
+            CompanyContactSearchRequest,
+        )
+        from app.search.base import SearchResult
+
+        service = CompanyContactService(retriever=object())
+        request = CompanyContactSearchRequest(
+            name="Acme", domain="acme.example"
+        )
+        diagnostics = {"rejected_external_fields": 0}
+
+        def candidate(**overrides):
+            data = dict(
+                first_name="Ana", last_name="Pérez",
+                job_title="Gerente de Operaciones",
+                email="ana.perez@acme.example",
+                phone="+18095550100",
+                linkedin_url="https://www.linkedin.com/in/ana-perez",
+                source_index=0, relevance_score=88,
+            )
+            data.update(overrides)
+            return CompanyContactCandidate(**data)
+
+        # Same name, unrelated company: rejected outright.
+        unrelated = [SearchResult(
+            title="Ana Pérez - Gerente de Operaciones",
+            url="https://otra.example/equipo",
+            snippet="Ana Pérez, Gerente de Operaciones en Otra SA. "
+                    "ana.perez@acme.example +1 809 555 0100",
+        )]
+        # Email domain matches, so belonging is evidenced;
+        # remove it and the candidate must be rejected.
+        self.assertIsNone(service._validate_candidate(
+            candidate(email=None), unrelated, "acme.example",
+            diagnostics, request,
+        ))
+        # First name only in evidence: insufficient.
+        partial = [SearchResult(
+            title="Ana - Acme",
+            url="https://directorio.example/acme",
+            snippet="Ana trabaja en Acme.",
+        )]
+        self.assertIsNone(service._validate_candidate(
+            candidate(email=None, phone=None, linkedin_url=None),
+            partial, "acme.example", diagnostics, request,
+        ))
+        # Email as substring of a longer address: not a token.
+        substring = [SearchResult(
+            title="Ana Pérez - Acme",
+            url="https://directorio.example/acme",
+            snippet="Ana Pérez, Gerente de Operaciones en Acme. "
+                    "xana.perez@acme.example",
+        )]
+        contact = service._validate_candidate(
+            candidate(phone=None, linkedin_url=None),
+            substring, "acme.example", diagnostics, request,
+        )
+        self.assertIsNotNone(contact)
+        self.assertIsNone(contact.email)
+        # Unsupported title and LinkedIn are dropped.
+        weak = [SearchResult(
+            title="Ana Pérez - Acme",
+            url="https://directorio.example/acme",
+            snippet="Ana Pérez trabaja en Acme.",
+        )]
+        contact = service._validate_candidate(
+            candidate(email=None, phone=None),
+            weak, "acme.example", diagnostics, request,
+        )
+        self.assertIsNotNone(contact)
+        self.assertIsNone(contact.job_title)
+        self.assertIsNone(contact.linkedin_url)
+        self.assertEqual(
+            contact.verification_status, UNVERIFIED_SUGGESTION
+        )
 
 
 if __name__ == "__main__":
