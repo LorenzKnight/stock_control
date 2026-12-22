@@ -4,6 +4,11 @@
 <?php
 // Asset versions
 $stylesVersion = filemtime($_SERVER['DOCUMENT_ROOT'] . '/css/styles.css');
+// styles.css only @imports sys-admin.css without a version,
+// so a sys-admin.css-only change would keep serving the
+// cached copy next to freshly versioned JS. Version it
+// explicitly below (after styles.css, so it wins).
+$sysAdminStylesVersion = filemtime($_SERVER['DOCUMENT_ROOT'] . '/css/sys-admin.css');
 $functionsVersion = filemtime($_SERVER['DOCUMENT_ROOT'] . '/js/functions.js');
 $aiSalesVersion = filemtime($_SERVER['DOCUMENT_ROOT'] . '/js/sys-admin/aiSales.js');
 $actionsVersion = filemtime($_SERVER['DOCUMENT_ROOT'] . '/js/actions.js');
@@ -22,6 +27,7 @@ $checkPermissionVersion = filemtime($_SERVER['DOCUMENT_ROOT'] . '/js/checkPermis
 	<meta name="description" content="">
 	<meta name="viewport" content="width=device-width, initial-scale=1">
 	<link rel="stylesheet" href="css/styles.css?v=<?= $stylesVersion ?>">
+	<link rel="stylesheet" href="css/sys-admin.css?v=<?= $sysAdminStylesVersion ?>">
 	<script defer src="js/functions.js?v=<?= $functionsVersion ?>"></script>
 	<script defer src="js/sys-admin/aiSales.js?v=<?= $aiSalesVersion ?>"></script>
 	<script defer src="js/actions.js?v=<?= $actionsVersion ?>"></script>

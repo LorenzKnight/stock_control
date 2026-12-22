@@ -454,6 +454,65 @@ class ProductionGateTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("analysis_validated_partial", codes(response))
 
 
+    async def testOneluxAutoAccessoriesLegalTradingAndDemonyms(self):
+        retrieval = RetrievalResult(
+            start_url="https://oneluxcar.com/",
+            pages=(
+                page(
+                    "https://oneluxcar.com/", "Onelux | Accesorios",
+                    "JAAG Accesorios opera Onelux como importador y "
+                    "distribuidor mayorista de accesorios para vehiculos "
+                    "para minoristas e instaladores en Republica "
+                    "Dominicana, Panama y el Caribe.",
+                ),
+                page(
+                    "https://oneluxcar.com/nosotros", "Nosotros",
+                    "Onelux distribuye accesorios automotrices a "
+                    "minoristas e instaladores.",
+                    "about",
+                ),
+                page(
+                    "https://oneluxcar.com/contactos", "Contactos",
+                    "Onelux, Santo Domingo, Republica Dominicana. "
+                    "Direccion comercial y telefono de contacto.",
+                    "contact",
+                ),
+            ),
+            robots_status="allowed",
+        )
+        analysis = CompanyResearchAnalysis(
+            status="verified", outcome="VERIFIED",
+            summary=(
+                "JAAG Accessory, operating as Onelux, is a wholesaler "
+                "and importer of automotive accessories serving "
+                "retailers and installers in the Dominican Republic, "
+                "Panama and the wider Caribbean for Panamanian and "
+                "Dominican customers."
+            ),
+            verified_name="JAAG Accessory",
+            verified_country="Dominican Republic",
+            verified_country_code="DO",
+            verified_city="Santo Domingo",
+            verified_activity="wholesale distribution of automotive accessories",
+            claims=[CompanyResearchClaim(
+                text="Onelux distributes automotive accessories wholesale.",
+                status="verified", source_indexes=[0],
+            )],
+            source_indexes=[0, 1, 2],
+        )
+        service, ai = make_service(retrieval, [], analysis)
+        response = await service.research_company(CompanyResearchRequest(
+            name="Onelux", website="https://oneluxcar.com",
+            domain="oneluxcar.com", country="Dominican Republic",
+            city="Santo Domingo", execution_profile="async_research",
+        ))
+        ai.generate_structured.assert_awaited_once()
+        self.assertEqual(response.status, "verified")
+        self.assertEqual(response.verified_name, "JAAG Accessory")
+        self.assertEqual(response.verified_country, "Dominican Republic")
+        self.assertIsNotNone(response.verified_activity)
+
+
 class NegativeGateTest(unittest.IsolatedAsyncioTestCase):
     async def testParkedOfficialDoesNotReachAi(self):
         retrieval = RetrievalResult(

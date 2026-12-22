@@ -1569,18 +1569,641 @@ window.loadAiSales = async function () {
 				'<circle cx="12" cy="12" r="9"></circle>' +
 				'<path d="M12 7v5l3 2"></path>'
 		};
-		return `<svg class="ai-sales-research-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${paths[name] || paths.unknown}</svg>`;
+		return `<svg class="ai-sales-research-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${paths[name] || paths.unknown}</svg>`;
 	}
 
 	// Normalized key for de-duplicating warnings, claims
 	// and unknowns that repeat across sections.
 	function researchDedupeKey(value) {
 		return String(value ?? '')
-			.trim()
+			.normalize('NFKD')
+			.replace(/[\u0300-\u036f]/g, '')
 			.toLowerCase()
-			.replace(/\s+/g, ' ')
-			.replace(/[.\s]+$/, '');
+			.replace(/[^a-z0-9]+/g, ' ')
+			.trim();
 	}
+
+	// ---- Identity consistency contract (mirrors PHP
+	// SalesResearchIdentity) ----
+	// Persisted rows may spell fields verified_city/city,
+	// state/status, strength none/unknown, and a verified
+	// claim can exist while identity_fields still says
+	// unknown/inferred.  Indicators therefore derive from
+	// identity_fields + claims + columns, unknowns naming a
+	// verified field are pruned, and claims/unknowns/sources
+	// are de-duplicated on normalized keys.
+	const RESEARCH_FIELD_ALIASES = {
+		verified_name: [
+			'verified_name', 'name', 'company_name', 'legal_name',
+			'trading_name', 'company', 'identity_name'
+		],
+		country: ['country', 'verified_country', 'nation', 'country_name'],
+		country_code: [
+			'country_code', 'verified_country_code',
+			'iso_country_code', 'iso_code'
+		],
+		city: [
+			'city', 'verified_city', 'headquarters_city',
+			'location_city', 'municipality', 'town'
+		],
+		industry: ['industry', 'verified_industry', 'sector', 'vertical'],
+		business_activity: [
+			'business_activity', 'verified_activity',
+			'verified_business_activity', 'activity', 'operations',
+			'business_operations', 'business'
+		],
+		language: ['language', 'verified_language', 'primary_language'],
+		description: ['description', 'verified_description', 'summary']
+	};
+
+	function researchFold(value) {
+		return String(value ?? '')
+			.normalize('NFKD')
+			.replace(/[\u0300-\u036f]/g, '')
+			.toLowerCase();
+	}
+
+	function canonicalResearchField(field) {
+		const candidate = researchFold(field)
+			.replace(/[^a-z0-9]+/g, '_')
+			.replace(/^_+|_+$/g, '');
+		if (!candidate) {
+			return null;
+		}
+		for (const [canonical, aliases] of Object.entries(
+			RESEARCH_FIELD_ALIASES
+		)) {
+			if (aliases.includes(candidate)) {
+				return canonical;
+			}
+		}
+		return null;
+	}
+
+	const RESEARCH_UNKNOWN_FIELD_NOUNS = [
+		['verified_name', [
+			'company name', 'verified name', 'legal name',
+			'trading name', 'nombre de la empresa',
+			'nombre verificado', 'nombre legal', 'foretagsnamn'
+		]],
+		['country_code', ['country code', 'codigo de pais', 'landskod']],
+		['country', ['country', 'pais', 'land']],
+		['city', ['city', 'ciudad', 'stad', 'municipality', 'municipio']],
+		['business_activity', [
+			'business activity', 'activity', 'operations',
+			'actividad', 'verksamhet'
+		]],
+		['industry', ['industry', 'industria', 'sector', 'bransch']],
+		['language', ['language', 'idioma', 'sprak']]
+	];
+
+	const RESEARCH_UNKNOWN_NEGATIONS = [
+		'could not', "couldn't", 'cannot', 'can not',
+		'not established', 'not confirmed', 'not verified',
+		'not reconfirmed', 'unknown', 'unconfirmed', 'unverified',
+		'no se pudo', 'no pudo', 'sin confirmar', 'no confirmado',
+		'no confirmada', 'desconocid', 'okand', 'inte faststalld'
+	];
+
+	// Field an unknown statement explicitly names, if any.
+	// "Legal identity not reconfirmed" stays general.
+	function researchUnknownField(text) {
+		const folded = researchFold(text);
+		if (!RESEARCH_UNKNOWN_NEGATIONS.some(
+			marker => folded.includes(marker)
+		)) {
+			return null;
+		}
+		for (const [field, nouns] of RESEARCH_UNKNOWN_FIELD_NOUNS) {
+			if (nouns.some(noun => new RegExp(
+				`\\b${noun.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`
+			).test(folded))) {
+				return field;
+			}
+		}
+		return null;
+	}
+
+	function canonicalResearchClaimField(field, text = '') {
+		const canonical = canonicalResearchField(field);
+		if (canonical) {
+			return canonical;
+		}
+		const unknownField = researchUnknownField(text);
+		if (unknownField) {
+			return unknownField;
+		}
+		const labelled = researchFold(text).match(
+			/^(?:verified\s+)?(name|country(?:\s+code)?|city|activity|industry|language)\s*[:-]/
+		);
+		if (labelled) {
+			const labelledField = canonicalResearchField(
+				labelled[1].replace(/\s+/g, '_')
+			);
+			if (labelledField) {
+				return labelledField;
+			}
+		}
+		const candidate = researchFold(field)
+			.replace(/[^a-z0-9]+/g, '_')
+			.replace(/^_+|_+$/g, '');
+		return candidate ? candidate.slice(0, 100) : 'general';
+	}
+
+	function researchClaimLabelValue(text) {
+		const match = String(text || '').trim().match(/^[^:]{1,60}:\s*(.+)$/);
+		if (!match) {
+			return null;
+		}
+		const value = match[1].trim().replace(/\.+$/, '');
+		return value || null;
+	}
+
+	function researchSourceUrlKey(value) {
+		const safeUrl = safeResearchSourceUrl(value);
+		if (!safeUrl) {
+			return researchDedupeKey(value);
+		}
+		try {
+			const url = new URL(safeUrl);
+			const host = url.hostname.toLowerCase().replace(/^www\./, '');
+			const path = url.pathname.replace(/\/+$/, '');
+			return host + path + (url.search || '');
+		} catch (error) {
+			return researchDedupeKey(value);
+		}
+	}
+
+	function dedupeResearchUrls(urls) {
+		const seen = new Set();
+		const deduped = [];
+		(urls || []).forEach(url => {
+			const safeUrl = safeResearchSourceUrl(url);
+			if (!safeUrl) {
+				return;
+			}
+			const key = researchSourceUrlKey(safeUrl);
+			if (seen.has(key)) {
+				return;
+			}
+			seen.add(key);
+			deduped.push(safeUrl);
+		});
+		return deduped;
+	}
+
+	function normalizeResearchState(value, hasValue) {
+		let state = String(value || '').trim().toLowerCase();
+		if (state === 'confirmed') {
+			state = 'verified';
+		}
+		if (['uncertain', 'unverified'].includes(state)) {
+			state = 'unknown';
+		}
+		if (!['verified', 'inferred', 'unknown'].includes(state)) {
+			state = hasValue ? 'inferred' : 'unknown';
+		}
+		return state;
+	}
+
+	function normalizeResearchStrength(value, state) {
+		let strength = String(value || '').trim().toLowerCase();
+		if (![
+			'manual', 'official', 'external', 'inferred', 'unknown'
+		].includes(strength)) {
+			strength = state === 'verified' ? 'external' : state;
+		}
+		if (state === 'unknown') {
+			strength = 'unknown';
+		}
+		if (state === 'verified'
+			&& ['unknown', 'inferred'].includes(strength)) {
+			strength = 'external';
+		}
+		if (state === 'inferred' && strength === 'unknown') {
+			strength = 'inferred';
+		}
+		return strength;
+	}
+
+	function researchProvenanceState(state, strength, indexes, urls) {
+		// Verified requires field-specific provenance.  A stored
+		// value, legacy VERIFIED source or unsupported verified
+		// assertion is inferred; explicit manual strength in a
+		// stored entry is provenance, external claims never mint
+		// it here because PHP already reconciles on read/write.
+		if (state === 'verified'
+			&& strength !== 'manual'
+			&& !(Array.isArray(indexes) && indexes.length > 0)
+			&& !(Array.isArray(urls) && urls.length > 0)) {
+			return { state: 'inferred', strength: 'inferred' };
+		}
+		return { state, strength };
+	}
+
+	function researchClaimSupportsValue(text, value) {
+		if (!value) {
+			return false;
+		}
+		const label = researchClaimLabelValue(text);
+		if (label) {
+			return researchDedupeKey(label)
+				=== researchDedupeKey(value);
+		}
+		const claimTokens = researchDedupeKey(text)
+			.split(' ').filter(Boolean);
+		const valueTokens = researchDedupeKey(value)
+			.split(' ').filter(Boolean);
+		if (!valueTokens.length
+			|| valueTokens.length > claimTokens.length) {
+			return false;
+		}
+		const negations = new Set([
+			'not', 'no', 'never', 'formerly', 'previously',
+			'outside', 'nunca', 'antes', 'fuera', 'inte',
+			'aldrig', 'tidigare'
+		]);
+		for (let start = 0;
+			start <= claimTokens.length - valueTokens.length;
+			start++) {
+			if (!valueTokens.every(
+				(token, offset) => claimTokens[start + offset] === token
+			)) {
+				continue;
+			}
+			const before = claimTokens.slice(
+				Math.max(0, start - 4),
+				start
+			);
+			if (!before.some(token => negations.has(token))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	function researchRank(entry) {
+		const states = { unknown: 0, inferred: 1, verified: 2 };
+		const strengths = {
+			unknown: 0, none: 0, inferred: 1, external: 2,
+			official: 3, manual: 4
+		};
+		return (states[entry.state] || 0) * 10
+			+ (strengths[entry.strength] || 0);
+	}
+
+	function normalizeResearchClaims(claims) {
+		const normalized = [];
+		(Array.isArray(claims) ? claims : []).forEach(claim => {
+			const entry = typeof claim === 'string'
+				? { text: claim }
+				: claim;
+			if (!entry || typeof entry !== 'object') {
+				return;
+			}
+			const text = String(
+				entry.text || entry.claim || entry.value
+				|| entry.statement || ''
+			).trim();
+			if (!text) {
+				return;
+			}
+			let status = normalizeResearchState(
+				entry.status || entry.state || entry.confidence
+				|| entry.level || entry.verification,
+				true
+			);
+			let strength = normalizeResearchStrength(
+				entry.strength,
+				status
+			);
+			const sourceIndexes = Array.isArray(entry.source_indexes)
+				? entry.source_indexes
+				: [];
+			const sourceUrls = status === 'unknown'
+				? []
+				: dedupeResearchUrls(
+					Array.isArray(entry.source_urls)
+						&& entry.source_urls.length > 0
+						? entry.source_urls
+						: [entry.source_url || entry.url]
+				);
+			({ state: status, strength } = researchProvenanceState(
+				status,
+				strength,
+				sourceIndexes,
+				sourceUrls
+			));
+			normalized.push({
+				field: canonicalResearchClaimField(
+					entry.field || entry.name || entry.attribute,
+					text
+				),
+				text,
+				status,
+				strength,
+				source_indexes: sourceIndexes,
+				source_urls: sourceUrls
+			});
+		});
+		return normalized;
+	}
+
+	// Reconcile identity_fields + claims + unknowns + columns
+	// into one consistent set (see contract above).
+	function reconcileResearchIdentity(company) {
+		const researchEvidence = parseResearchEvidence(company);
+		const claims = normalizeResearchClaims(researchEvidence.claims);
+
+		const entries = {};
+		researchEvidence.identity_fields.forEach(entry => {
+			if (!entry || typeof entry !== 'object') {
+				return;
+			}
+			const field = canonicalResearchField(
+				entry.field || entry.name || entry.attribute
+			);
+			if (!field) {
+				return;
+			}
+			const value = String(entry.value || entry.text || '').trim()
+				|| null;
+			let state = normalizeResearchState(
+				entry.state || entry.status,
+				Boolean(value)
+			);
+			if (!value) {
+				state = 'unknown';
+			}
+			const sourceIndexes = Array.isArray(entry.source_indexes)
+				? entry.source_indexes
+				: [];
+			const sourceUrls = dedupeResearchUrls(
+				entry.source_urls || []
+			);
+			let strength = normalizeResearchStrength(
+				entry.strength,
+				state
+			);
+			({ state, strength } = researchProvenanceState(
+				state,
+				strength,
+				sourceIndexes,
+				sourceUrls
+			));
+			const candidate = {
+				field,
+				value,
+				state,
+				strength,
+				source_indexes: sourceIndexes,
+				source_urls: sourceUrls
+			};
+			if (!entries[field]
+				|| researchRank(candidate) > researchRank(entries[field])) {
+				entries[field] = candidate;
+			}
+		});
+		// A legacy VERIFIED identity source is not field-specific
+		// provenance and never promotes flat fields here.
+
+		let manualFields = company.manually_verified_fields;
+		if (typeof manualFields === 'string') {
+			try {
+				manualFields = JSON.parse(manualFields);
+			} catch (error) {
+				manualFields = [];
+			}
+		}
+		manualFields = (Array.isArray(manualFields) ? manualFields : [])
+			.map(field => canonicalResearchField(field))
+			.filter(Boolean);
+		claims.forEach(claim => {
+			if (manualFields.includes(claim.field)
+				&& researchClaimSupportsValue(
+					claim.text,
+					company[claim.field] || null
+				)) {
+				claim.status = 'verified';
+				claim.strength = 'manual';
+			}
+		});
+
+		const fields = RESEARCH_IDENTITY_FIELDS.map(field => {
+			const columnValue = company[field] || null;
+			const entry = entries[field] || null;
+			const fieldClaims = claims.filter(
+				claim => claim.field === field
+					&& claim.status !== 'unknown'
+			);
+			let value = columnValue || entry?.value || null;
+			if (!value) {
+				for (const claim of fieldClaims) {
+					value = researchClaimLabelValue(claim.text);
+					if (!value
+						&& [
+							'verified_name', 'country', 'country_code',
+							'city', 'industry', 'language'
+						].includes(field)
+						&& claim.text.length <= 60) {
+						value = claim.text;
+					}
+					if (value) {
+						break;
+					}
+				}
+			}
+			if (manualFields.includes(field) && value) {
+				return {
+					field,
+					value,
+					state: 'verified',
+					strength: 'manual',
+					source_urls: []
+				};
+			}
+			let best = null;
+			const consider = candidate => {
+				if (!best || researchRank(candidate) > researchRank(best)) {
+					best = candidate;
+				}
+			};
+			if (entry?.value) {
+				const compatible = !columnValue
+					|| researchDedupeKey(entry.value)
+						=== researchDedupeKey(value);
+				consider({
+					state: compatible ? entry.state : 'inferred',
+					strength: compatible ? entry.strength : 'inferred',
+					source_urls: entry.source_urls
+				});
+			}
+			fieldClaims.forEach(claim => {
+				const compatible = !value
+					|| researchClaimSupportsValue(claim.text, value);
+				if (compatible) {
+					consider({
+						state: claim.status,
+						strength: claim.strength,
+						source_urls: claim.source_urls
+					});
+				}
+			});
+			if (columnValue) {
+				// A stored flat value is not evidence for itself.
+				consider({
+					state: 'inferred',
+					strength: 'inferred',
+					source_urls: []
+				});
+			}
+			if (!value || !best) {
+				return {
+					field,
+					value: null,
+					state: 'unknown',
+					strength: 'unknown',
+					source_urls: []
+				};
+			}
+			if (best.state === 'unknown') {
+				best = { ...best, state: 'inferred', strength: 'inferred' };
+			}
+			const sourceUrls = dedupeResearchUrls([
+				...(entry?.source_urls || []),
+				...fieldClaims.flatMap(claim => claim.source_urls)
+			]);
+			return {
+				field,
+				value,
+				state: best.state,
+				strength: normalizeResearchStrength(
+					best.strength,
+					best.state
+				),
+				source_urls: sourceUrls
+			};
+		});
+
+		const established = new Set();
+		fields.forEach(entry => {
+			if (entry.state === 'verified' && entry.value) {
+				established.add(entry.field);
+			}
+		});
+
+		const keptClaims = [];
+		const seenClaims = new Set();
+		claims.forEach(claim => {
+			if (claim.status === 'unknown') {
+				const unknownField = researchUnknownField(claim.text)
+					|| (RESEARCH_IDENTITY_FIELDS.includes(claim.field)
+						? claim.field
+						: null);
+				if (unknownField && established.has(unknownField)) {
+					return;
+				}
+			}
+			const key = claim.status + '|' + researchDedupeKey(claim.text);
+			if (seenClaims.has(key)) {
+				return;
+			}
+			seenClaims.add(key);
+			keptClaims.push(claim);
+		});
+
+		const unknowns = [];
+		const seenUnknowns = new Set();
+		researchEvidence.unknowns.forEach(unknown => {
+			const text = researchUnknownText(unknown);
+			const field = researchUnknownField(text);
+			if (!text || (field && established.has(field))) {
+				return;
+			}
+			const key = researchDedupeKey(text);
+			if (seenUnknowns.has(key)) {
+				return;
+			}
+			seenUnknowns.add(key);
+			unknowns.push(text);
+		});
+		unknowns.forEach(text => {
+			const key = 'unknown|' + researchDedupeKey(text);
+			if (!seenClaims.has(key)) {
+				seenClaims.add(key);
+				keptClaims.push({
+					field: canonicalResearchClaimField(null, text),
+					text,
+					status: 'unknown',
+					strength: 'unknown',
+					source_indexes: [],
+					source_urls: []
+				});
+			}
+		});
+
+		return {
+			fields,
+			claims: keptClaims,
+			unknowns,
+			established
+		};
+	}
+
+	// Stale qualification: research insufficient/failed/
+	// pending/researching, or latest research newer than the
+	// qualification.  Server flag wins when present; score
+	// and qualified_at are always preserved.
+	function qualificationStaleness(company) {
+		const researchEvidence = parseResearchEvidence(company);
+		const attemptedAt =
+			researchEvidence.latest_attempt?.attempted_at || null;
+		const candidates = [
+			company.latest_research_at,
+			company.researched_at,
+			attemptedAt
+		].filter(Boolean);
+		let latest = null;
+		let latestTime = null;
+		candidates.forEach(candidate => {
+			const time = Date.parse(
+				String(candidate).replace(' ', 'T')
+			);
+			if (Number.isFinite(time)
+				&& (latestTime === null || time > latestTime)) {
+				latestTime = time;
+				latest = candidate;
+			}
+		});
+		const hasScore = company.qualification_score !== null
+			&& company.qualification_score !== undefined
+			&& company.qualification_score !== ''
+			&& Number.isFinite(Number(company.qualification_score));
+		if (!hasScore) {
+			return { stale: false, latest };
+		}
+		if (typeof company.qualification_stale === 'boolean') {
+			return { stale: company.qualification_stale, latest };
+		}
+		const researchStatus = String(
+			company.research_status || ''
+		).toUpperCase();
+		if ([
+			'INSUFFICIENT_EVIDENCE', 'FAILED', 'PENDING', 'RESEARCHING'
+		].includes(researchStatus)) {
+			return { stale: true, latest };
+		}
+		const qualifiedTime = company.qualified_at
+			? Date.parse(String(company.qualified_at).replace(' ', 'T'))
+			: NaN;
+		return {
+			stale: Number.isFinite(qualifiedTime)
+				&& latestTime !== null
+				&& qualifiedTime < latestTime,
+			latest
+		};
+	}
+
 
 	function formatResearchDuration(key, value) {
 		const number = Number(value);
@@ -1602,12 +2225,127 @@ window.loadAiSales = async function () {
 		return '';
 	}
 
-	// Structured diagnostics: understandable reasons first,
-	// then counters/durations/failures, collapsed behind a
-	// native <details> so the card stays scannable and the
-	// toggle is keyboard accessible. Duplicate reasons and
-	// detail rows are shown once. Everything is escaped;
-	// the server already sanitized the payload.
+	// Diagnostic codes are machine identifiers, never user
+	// text: map each known code (and known code families)
+	// to a localized, understandable message. The raw code
+	// is shown only inside the expanded technical details.
+	// Unknown codes get a localized generic message and
+	// keep the server message in the technical details, so
+	// no information is lost and the UI never mixes an
+	// English server sentence into an ES/SV card.
+	const RESEARCH_DIAGNOSTIC_ALIASES = {
+		official_website_not_found: 'diag_no_official_website',
+		official_website_timeout:
+			'diag_official_retrieval_timeout',
+		claims_rejected: 'diag_analysis_rejected',
+		ai_name_rejected: 'diag_name_mismatch',
+		ssl_failed: 'diag_tls_failed',
+		certificate_failed: 'diag_tls_failed',
+		robots_disallowed_path: 'diag_robots_disallowed',
+		total_byte_budget_exceeded: 'diag_budget_exceeded',
+		total_text_budget_exceeded: 'diag_budget_exceeded',
+		response_headers_too_large: 'diag_response_too_large',
+		unsupported_content_encoding:
+			'diag_unsupported_content',
+		unsupported_scheme: 'diag_unsupported_content',
+		redirect_loop: 'diag_redirect_problem',
+		too_many_redirects: 'diag_redirect_problem',
+		insecure_redirect: 'diag_redirect_problem',
+		blocked_host: 'diag_blocked_source',
+		host_not_allowed: 'diag_blocked_source',
+		non_public_address: 'diag_blocked_source',
+		invalid_host: 'diag_invalid_address',
+		invalid_url: 'diag_invalid_address',
+		non_standard_port_not_allowed: 'diag_invalid_address',
+		url_credentials_not_allowed: 'diag_invalid_address'
+	};
+
+	function researchDiagnosticMessage(code) {
+		const normalized = String(code || '')
+			.trim()
+			.toLowerCase();
+		if (!normalized) {
+			return null;
+		}
+		const httpMatch = normalized.match(
+			/^(?:robots_)?http_(\d{3})$/
+		);
+		if (httpMatch) {
+			return {
+				known: true,
+				message: researchTr(
+					'diag_http_status',
+					'A source answered with HTTP status {status}.'
+				).replace('{status}', httpMatch[1])
+			};
+		}
+		const key =
+			RESEARCH_DIAGNOSTIC_ALIASES[normalized] ||
+			`diag_${normalized}`;
+		const localized = researchTr(key, '');
+		if (localized) {
+			return { known: true, message: localized };
+		}
+		if (/_timeout$/.test(normalized)) {
+			return {
+				known: true,
+				message: researchTr(
+					'diag_request_timeout',
+					'Retrieving a source timed out.'
+				)
+			};
+		}
+		if (/_budget_(exceeded|exhausted)$/.test(normalized)) {
+			return {
+				known: true,
+				message: researchTr(
+					'diag_budget_exceeded',
+					'The research exceeded its size or time budget.'
+				)
+			};
+		}
+		return {
+			known: false,
+			message: researchTr(
+				'diag_generic',
+				'Part of the research could not be completed. See the technical details.'
+			)
+		};
+	}
+
+	// Localized label for a diagnostic detail key; unknown
+	// keys keep their raw identifier (technical details).
+	function researchDiagnosticDetailLabel(key) {
+		return researchTr(`detail_${key}`, '');
+	}
+
+	function researchDiagnosticDetailValue(key, value) {
+		if (typeof value === 'boolean') {
+			return researchTr(
+				value ? 'diag_value_yes' : 'diag_value_no',
+				value ? 'yes' : 'no'
+			);
+		}
+		if (key === 'failure_class') {
+			return researchTr(
+				`failure_class_${value}`,
+				String(value)
+			);
+		}
+		if (key === 'ai_status') {
+			return researchTr(`ai_status_${value}`, String(value));
+		}
+		return String(value);
+	}
+
+	// Structured diagnostics: understandable localized
+	// reasons first, then an expanded technical-details
+	// section with the raw codes, counters and durations,
+	// collapsed behind a native <details> so the card
+	// stays scannable and the toggle is keyboard
+	// accessible. Duplicate reasons and detail rows are
+	// shown once. Everything is escaped; the server
+	// already sanitized the payload.
 	function researchDiagnosticsHtml(diagnostics) {
 		if (
 			!diagnostics ||
@@ -1620,33 +2358,59 @@ window.loadAiSales = async function () {
 			? diagnostics.reasons
 			: [];
 		const seenReasons = new Set();
-		const reasonItems = reasons
-			.map(reason => {
-				if (!reason || typeof reason !== 'object') {
-					return '';
-				}
-				const message = String(
-					reason.message || ''
-				).trim();
-				if (!message) {
-					return '';
-				}
-				const code = String(reason.code || '').trim();
-				const dedupeKey =
-					researchDedupeKey(message) +
-					'|' +
-					researchDedupeKey(code);
-				if (seenReasons.has(dedupeKey)) {
-					return '';
-				}
-				seenReasons.add(dedupeKey);
-				return `<li class="ai-sales-research-diagnostic-reason">${researchIcon('warning')}<span>${escapeHtml(message)}${
-					code
-						? ` <span class="ai-sales-research-code">${escapeHtml(code)}</span>`
+		const reasonItems = [];
+		const codeItems = [];
+		const seenCodes = new Set();
+		const pushCodeItem = (code, serverMessage) => {
+			const normalized = String(code || '').trim();
+			if (!normalized || seenCodes.has(normalized)) {
+				return;
+			}
+			seenCodes.add(normalized);
+			codeItems.push(
+				`<li><span class="ai-sales-research-code">${escapeHtml(normalized)}</span>${
+					serverMessage
+						? ` <span>${escapeHtml(serverMessage)}</span>`
 						: ''
-				}</span></li>`;
-			})
-			.filter(Boolean);
+				}</li>`
+			);
+		};
+		reasons.forEach(reason => {
+			if (!reason || typeof reason !== 'object') {
+				return;
+			}
+			const serverMessage = String(
+				reason.message || ''
+			).trim();
+			const code = String(reason.code || '').trim();
+			const mapped = researchDiagnosticMessage(code);
+			// A code always wins over the (English) server
+			// sentence; without a code the server message
+			// is the only information available.
+			const message = mapped
+				? mapped.message
+				: serverMessage;
+			if (!message) {
+				return;
+			}
+			// Same warning under two codes is one warning.
+			const dedupeKey = researchDedupeKey(message);
+			if (seenReasons.has(dedupeKey)) {
+				return;
+			}
+			seenReasons.add(dedupeKey);
+			reasonItems.push(
+				`<li class="ai-sales-research-diagnostic-reason">${researchIcon('warning')}<span>${escapeHtml(message)}</span></li>`
+			);
+			if (code) {
+				pushCodeItem(
+					code,
+					mapped && !mapped.known
+						? serverMessage
+						: ''
+				);
+			}
+		});
 
 		const detailItems = [];
 		const seenDetails = new Set();
@@ -1684,12 +2448,47 @@ window.loadAiSales = async function () {
 			}
 			return '';
 		};
+		const pushKeyValue = (key, value) => {
+			// Code-valued fields: localized message in the
+			// detail row, raw code in the code list.
+			if (
+				['code', 'failure_code', 'gate_code'].includes(
+					key
+				) &&
+				typeof value === 'string' &&
+				value.trim() !== ''
+			) {
+				const mapped = researchDiagnosticMessage(value);
+				const label =
+					researchDiagnosticDetailLabel(key) || key;
+				pushDetail(
+					`${label}: ${mapped ? mapped.message : value}`
+				);
+				pushCodeItem(value.trim(), '');
+				return;
+			}
+			const rendered = renderValue(value);
+			if (rendered === '') {
+				return;
+			}
+			const label =
+				researchDiagnosticDetailLabel(key) || key;
+			const shown =
+				typeof value === 'boolean' ||
+				key === 'failure_class' ||
+				key === 'ai_status'
+					? researchDiagnosticDetailValue(key, value)
+					: rendered;
+			pushDetail(
+				`${label}: ${shown}` +
+					formatResearchDuration(key, value)
+			);
+		};
 		Object.entries(diagnostics).forEach(
 			([key, value]) => {
 				if (
 					[
 						'reasons',
-						'code',
 						'message',
 						// Control field, never display text.
 						'retryable'
@@ -1707,17 +2506,47 @@ window.loadAiSales = async function () {
 						) {
 							return;
 						}
+						const stageName = String(
+							stage.stage || ''
+						).trim();
+						const stageLabel = stageName
+							? researchTr(
+									`stage_${stageName}`,
+									stageName
+								)
+							: researchTr(
+									'research_diagnostics',
+									'Research diagnostics'
+								);
+						const statusLabel = researchTr(
+							`stage_status_${stage.status || ''}`,
+							String(stage.status || '')
+						);
 						const parts = [
-							`${stage.stage || 'stage'}: ${stage.status || ''}`
+							statusLabel
+								? `${stageLabel}: ${statusLabel}`
+								: stageLabel
 						];
 						if (Number(stage.retrieved_count) > 0) {
 							parts.push(
-								`retrieved ${stage.retrieved_count}`
+								researchTr(
+									'diag_stage_retrieved',
+									'retrieved {count}'
+								).replace(
+									'{count}',
+									String(stage.retrieved_count)
+								)
 							);
 						}
 						if (Number(stage.rejected_count) > 0) {
 							parts.push(
-								`rejected ${stage.rejected_count}`
+								researchTr(
+									'diag_stage_rejected',
+									'rejected {count}'
+								).replace(
+									'{count}',
+									String(stage.rejected_count)
+								)
 							);
 						}
 						const stageDuration =
@@ -1725,22 +2554,39 @@ window.loadAiSales = async function () {
 							stage.elapsed_ms;
 						if (Number(stageDuration) > 0) {
 							parts.push(
-								`duration_ms: ${stageDuration}` +
-									formatResearchDuration(
-										'duration_ms',
-										stageDuration
-									)
+								researchTr(
+									'diag_stage_duration',
+									'duration {duration}'
+								).replace(
+									'{duration}',
+									`${stageDuration} ms` +
+										formatResearchDuration(
+											'duration_ms',
+											stageDuration
+										)
+								)
 							);
 						}
+						pushDetail(parts.join(' · '));
 						if (
 							Array.isArray(stage.codes) &&
 							stage.codes.length > 0
 						) {
-							parts.push(
-								[...new Set(stage.codes)].join(', ')
+							[...new Set(stage.codes)].forEach(
+								stageCode => {
+									if (
+										stageCode &&
+										stageCode !== 'ok' &&
+										stageCode !== 'not_run'
+									) {
+										pushCodeItem(
+											String(stageCode),
+											''
+										);
+									}
+								}
 							);
 						}
-						pushDetail(parts.join(' · '));
 					});
 					return;
 				}
@@ -1750,14 +2596,6 @@ window.loadAiSales = async function () {
 					// event list out of the card.
 					return;
 				}
-				const rendered = renderValue(value);
-				if (rendered !== '') {
-					pushDetail(
-						`${key}: ${rendered}` +
-							formatResearchDuration(key, value)
-					);
-					return;
-				}
 				if (
 					value &&
 					typeof value === 'object' &&
@@ -1765,32 +2603,36 @@ window.loadAiSales = async function () {
 				) {
 					Object.entries(value).forEach(
 						([subKey, subValue]) => {
-							const subRendered =
-								renderValue(subValue);
-							if (subRendered !== '') {
-								pushDetail(
-									`${key}.${subKey}: ${subRendered}` +
-										formatResearchDuration(
-											subKey,
-											subValue
-										)
-								);
+							if (
+								subValue &&
+								typeof subValue === 'object'
+							) {
+								return;
 							}
+							pushKeyValue(
+								`${key}.${subKey}`,
+								subValue
+							);
 						}
 					);
+					return;
 				}
+				pushKeyValue(key, value);
 			}
 		);
 
+		const technicalItems = [
+			...codeItems,
+			...detailItems
+		].slice(0, 20);
 		if (
 			reasonItems.length === 0 &&
-			detailItems.length === 0
+			technicalItems.length === 0
 		) {
 			return '';
 		}
 		const total =
-			reasonItems.length +
-			Math.min(detailItems.length, 20);
+			reasonItems.length + technicalItems.length;
 		return `
 			<details class="ai-sales-research-diagnostics">
 				<summary>
@@ -1809,17 +2651,14 @@ window.loadAiSales = async function () {
 							: ''
 					}
 					${
-						detailItems.length > 0
-							? `<ul class="ai-sales-research-diagnostic-details">${detailItems
-									.slice(0, 20)
-									.join('')}</ul>`
+						technicalItems.length > 0
+							? `<h5 class="ai-sales-research-diagnostic-technical-title">${escapeHtml(researchTr('diag_technical_details', 'Technical details'))}</h5><ul class="ai-sales-research-diagnostic-details">${technicalItems.join('')}</ul>`
 							: ''
 					}
 				</div>
 			</details>
 		`;
 	}
-
 	function renderResearchDiagnostics(company) {
 		const researchEvidence =
 			parseResearchEvidence(company);
@@ -2974,24 +3813,85 @@ window.loadAiSales = async function () {
 		return `<span class="ai-sales-research-state is-${normalizedState}">${researchIcon(icon)}<span>${escapeHtml(stateLabel)}${strengthLabel ? ` · ${escapeHtml(strengthLabel)}` : ''}</span></span>`;
 	}
 
+	// Unknowns produced by the agent include fixed English
+	// sentences; map those exact sentences to localized
+	// messages so an ES/SV card never mixes languages.
+	// Free-form AI unknowns are content and pass through.
+	const RESEARCH_UNKNOWN_MESSAGES = {
+		'Verified company name could not be established from the evidence.':
+			'unknown_verified_name',
+		'Verified country could not be established from the evidence.':
+			'unknown_verified_country',
+		'Verified city could not be established from the evidence.':
+			'unknown_verified_city',
+		'Verified activity could not be established from the evidence.':
+			'unknown_verified_activity',
+		'Some proposed claims could not be verified from the evidence and were removed.':
+			'unknown_claims_removed',
+		'Research timed out before the analysis could be completed.':
+			'unknown_research_timeout',
+		'The official website content appears parked or placeholder, so it is not company evidence.':
+			'diag_official_content_parked',
+		'Official content was retrieved but could not be related to this company, its domain brand, industry or geography.':
+			'diag_official_content_unrelated',
+		'Official content was retrieved but contained too little relevant text to research the company.':
+			'diag_official_text_too_thin',
+		'Official search snippets contained too little relevant text to research the company.':
+			'diag_official_snippet_too_thin',
+		'Only uncorroborated external evidence was found; identity could not be established safely.':
+			'diag_external_uncorroborated_only'
+	};
+
 	function researchUnknownText(unknown) {
+		let text = '';
 		if (typeof unknown === 'string') {
-			return unknown.trim();
-		}
-		if (unknown && typeof unknown === 'object') {
-			return String(
+			text = unknown.trim();
+		} else if (unknown && typeof unknown === 'object') {
+			text = String(
 				unknown.text || unknown.field || ''
 			).trim();
 		}
-		return '';
+		const key = RESEARCH_UNKNOWN_MESSAGES[text];
+		return key ? researchTr(key, text) : text;
+	}
+
+	// One claim row; each source chip is shown once across
+	// all claims (shownSourceKeys), never repeated per claim.
+	function renderResearchClaimItem(claim, shownSourceKeys) {
+		const sourceLinks = dedupeResearchUrls(claim.source_urls || [])
+			.filter(url => {
+				const key = researchSourceUrlKey(url);
+				if (shownSourceKeys.has(key)) {
+					return false;
+				}
+				shownSourceKeys.add(key);
+				return true;
+			})
+			.map(url => renderResearchSourceLink(url))
+			.filter(Boolean)
+			.join('');
+		const fieldLabel = RESEARCH_IDENTITY_FIELDS.includes(claim.field)
+			? researchIdentityFieldLabel(claim.field)
+			: claim.field && claim.field !== 'general'
+				? String(claim.field)
+				: '';
+		return `
+			<li class="ai-sales-research-claim is-${claim.status}">
+				<span class="ai-sales-research-claim-icon">${researchIcon(claim.status === 'verified' ? 'check' : claim.status === 'inferred' ? 'inferred' : 'unknown')}</span>
+				<span class="ai-sales-research-claim-body">
+					<span class="ai-sales-research-claim-text">${fieldLabel ? `<span class="ai-sales-research-claim-field">${escapeHtml(fieldLabel)}</span> ` : ''}${escapeHtml(claim.text)}</span>
+					${sourceLinks ? `<span class="ai-sales-research-claim-sources">${sourceLinks}</span>` : ''}
+				</span>
+			</li>`;
 	}
 
 	function renderResearchClaims(
 		company,
 		excludeUnknownKeys = new Set()
 	) {
-		const researchEvidence =
-			parseResearchEvidence(company);
+		// Reconciled claims: canonical fields, unknowns that
+		// contradict verified fields pruned, duplicates gone.
+		const reconciled = reconcileResearchIdentity(company);
 		const groups = [
 			{
 				status: 'verified',
@@ -3006,97 +3906,20 @@ window.loadAiSales = async function () {
 				label: researchTr('state_unknown', 'Unknown')
 			}
 		];
-		const seen = new Set();
+		const shownSourceKeys = new Set();
 		const sections = groups
 			.map(group => {
-				const items = [];
-				researchEvidence.claims
-					.filter(
-						claim =>
-							claim &&
-							typeof claim === 'object' &&
-							String(
-								claim.status || 'inferred'
-							).toLowerCase() === group.status
+				const items = reconciled.claims
+					.filter(claim => claim.status === group.status)
+					.filter(claim =>
+						group.status !== 'unknown'
+						|| !excludeUnknownKeys.has(
+							researchDedupeKey(claim.text)
+						)
 					)
-					.forEach(claim => {
-						const text = String(
-							claim.text || claim.value || ''
-						).trim();
-						if (!text) {
-							return;
-						}
-						const dedupeKey =
-							group.status +
-							'|' +
-							researchDedupeKey(claim.field) +
-							'|' +
-							researchDedupeKey(text);
-						if (seen.has(dedupeKey)) {
-							return;
-						}
-						seen.add(dedupeKey);
-						if (
-							group.status === 'unknown' &&
-							excludeUnknownKeys.has(
-								researchDedupeKey(text)
-							)
-						) {
-							return;
-						}
-						const claimSourceUrls =
-							Array.isArray(claim.source_urls) &&
-							claim.source_urls.length > 0
-								? claim.source_urls
-								: [claim.source_url || claim.url];
-						const sourceLinks = [
-							...new Set(claimSourceUrls)
-						]
-							.map(url =>
-								renderResearchSourceLink(url)
-							)
-							.filter(Boolean)
-							.join('');
-						const fieldLabel = claim.field
-							? RESEARCH_IDENTITY_FIELDS.includes(
-									claim.field
-								)
-								? researchIdentityFieldLabel(
-										claim.field
-									)
-								: String(claim.field)
-							: '';
-						items.push(`
-							<li class="ai-sales-research-claim is-${group.status}">
-								<span class="ai-sales-research-claim-icon">${researchIcon(group.status === 'verified' ? 'check' : group.status === 'inferred' ? 'inferred' : 'unknown')}</span>
-								<span class="ai-sales-research-claim-body">
-									<span class="ai-sales-research-claim-text">${fieldLabel ? `<span class="ai-sales-research-claim-field">${escapeHtml(fieldLabel)}</span> ` : ''}${escapeHtml(text)}</span>
-									${sourceLinks ? `<span class="ai-sales-research-claim-sources">${sourceLinks}</span>` : ''}
-								</span>
-							</li>`);
-					});
-				if (group.status === 'unknown') {
-					researchEvidence.unknowns.forEach(unknown => {
-						const text = researchUnknownText(unknown);
-						const dedupeKey =
-							'unknown||' + researchDedupeKey(text);
-						if (
-							!text ||
-							seen.has(dedupeKey) ||
-							excludeUnknownKeys.has(
-								researchDedupeKey(text)
-							)
-						) {
-							return;
-						}
-						seen.add(dedupeKey);
-						items.push(`
-							<li class="ai-sales-research-claim is-unknown">
-								<span class="ai-sales-research-claim-icon">${researchIcon('unknown')}</span>
-								<span class="ai-sales-research-claim-body"><span class="ai-sales-research-claim-text">${escapeHtml(text)}</span></span>
-							</li>`);
-					});
-				}
+					.map(claim =>
+						renderResearchClaimItem(claim, shownSourceKeys)
+					);
 				if (items.length === 0) {
 					return '';
 				}
@@ -3130,18 +3953,24 @@ window.loadAiSales = async function () {
 			}
 			const url = entry.url || entry.source_url;
 			const safeUrl = safeResearchSourceUrl(url);
-			if (!safeUrl || byUrl.has(safeUrl)) {
+			if (!safeUrl || byUrl.has(researchSourceUrlKey(safeUrl))) {
 				return;
 			}
-			byUrl.set(safeUrl, {
+			byUrl.set(researchSourceUrlKey(safeUrl), {
 				url: safeUrl,
 				title:
 					entry.title ||
 					researchSourceDomain(url) ||
 					safeUrl,
 				meta: [
-					entry.source_type,
-					entry.page_kind,
+					entry.source_type ? researchTr(
+						'source_' + String(entry.source_type).toLowerCase(),
+						String(entry.source_type).replaceAll('_', ' ')
+					) : null,
+					entry.page_kind ? researchTr(
+						'page_' + String(entry.page_kind).toLowerCase(),
+						String(entry.page_kind).replaceAll('_', ' ')
+					) : null,
 					entry.corroborated === true
 						? researchTr('corroborated', 'corroborated')
 						: null
@@ -3157,10 +3986,10 @@ window.loadAiSales = async function () {
 							? source.url || source.source_url
 							: null;
 				const safeUrl = safeResearchSourceUrl(url);
-				if (!safeUrl || byUrl.has(safeUrl)) {
+				if (!safeUrl || byUrl.has(researchSourceUrlKey(safeUrl))) {
 					return;
 				}
-				byUrl.set(safeUrl, {
+				byUrl.set(researchSourceUrlKey(safeUrl), {
 					url: safeUrl,
 					title:
 						(source &&
@@ -3244,95 +4073,13 @@ window.loadAiSales = async function () {
 
 	// Per-field identity state: stored identity_fields when
 	// present, otherwise derived from the company columns
-	// (manual fields verified/manual, verified_name
-	// verified/external, other present values inferred,
-	// absent values unknown) so legacy rows stay
+	// (manual fields verified/manual; unsupported flat or
+	// legacy values inferred, absent values unknown) so rows stay
 	// distinguishable per field.
 	function researchIdentityFields(company) {
-		const researchEvidence =
-			parseResearchEvidence(company);
-		const stored = {};
-		researchEvidence.identity_fields.forEach(entry => {
-			if (
-				entry &&
-				typeof entry === 'object' &&
-				RESEARCH_IDENTITY_FIELDS.includes(entry.field) &&
-				!stored[entry.field]
-			) {
-				stored[entry.field] = entry;
-			}
-		});
-		let manualFields = company.manually_verified_fields;
-		if (typeof manualFields === 'string') {
-			try {
-				manualFields = JSON.parse(manualFields);
-			} catch (error) {
-				manualFields = [];
-			}
-		}
-		if (!Array.isArray(manualFields)) {
-			manualFields = [];
-		}
-		return RESEARCH_IDENTITY_FIELDS.map(field => {
-			const columnValue = company[field] || null;
-			if (manualFields.includes(field) && columnValue) {
-				return {
-					field,
-					value: columnValue,
-					state: 'verified',
-					strength: 'manual',
-					source_urls: []
-				};
-			}
-			const entry = stored[field];
-			if (entry) {
-				return {
-					field,
-					value: columnValue || entry.value || null,
-					state: ['verified', 'inferred', 'unknown'].includes(
-						entry.state
-					)
-						? entry.state
-						: columnValue
-							? 'inferred'
-							: 'unknown',
-					strength: [
-						'manual',
-						'official',
-						'external',
-						'inferred',
-						'unknown'
-					].includes(entry.strength)
-						? entry.strength
-						: 'unknown',
-					source_urls: Array.isArray(entry.source_urls)
-						? entry.source_urls
-						: []
-				};
-			}
-			if (!columnValue) {
-				return {
-					field,
-					value: null,
-					state: 'unknown',
-					strength: 'unknown',
-					source_urls: []
-				};
-			}
-			return {
-				field,
-				value: columnValue,
-				state:
-					field === 'verified_name'
-						? 'verified'
-						: 'inferred',
-				strength:
-					field === 'verified_name'
-						? 'external'
-						: 'inferred',
-				source_urls: []
-			};
-		});
+		// Derived from identity_fields + claims + columns so
+		// the grid never contradicts a verified claim.
+		return reconcileResearchIdentity(company).fields;
 	}
 
 	function renderResearchIdentityFields(company) {
@@ -3346,9 +4093,9 @@ window.loadAiSales = async function () {
 					entry.field !== 'description'
 			)
 			.map(entry => {
-				const sourceLinks = [
-					...new Set(entry.source_urls || [])
-				]
+				const sourceLinks = dedupeResearchUrls(
+					entry.source_urls || []
+				)
 					.map(url => renderResearchSourceLink(url, true))
 					.filter(Boolean)
 					.join('');
@@ -3374,40 +4121,56 @@ window.loadAiSales = async function () {
 	}
 
 	function hasPreviousVerifiedResearch(company) {
-		const researchEvidence =
-			parseResearchEvidence(company);
-		return (
-			researchEvidence.identity_fields.some(
-				entry =>
-					entry && entry.state === 'verified' && entry.value
-			) ||
-			researchEvidence.claims.some(
-				claim =>
-					claim &&
-					String(claim.status || '').toLowerCase() ===
-						'verified'
-			)
+		const reconciled = reconcileResearchIdentity(company);
+		return reconciled.fields.some(
+			entry => entry.state === 'verified' && entry.value
+		) || reconciled.claims.some(
+			claim => claim.status === 'verified'
 		);
 	}
 
-	function latestAttemptUnknownKeys(company) {
+	// Latest-attempt unknowns that survive pruning against
+	// the previous verified identity, de-duplicated.
+	function latestAttemptUnknowns(company) {
 		const attempt =
 			parseResearchEvidence(company).latest_attempt;
-		const unknowns =
-			attempt && Array.isArray(attempt.unknowns)
-				? attempt.unknowns
-				: [];
+		if (!attempt || typeof attempt !== 'object') {
+			return [];
+		}
+		const established =
+			reconcileResearchIdentity(company).established;
+		const seen = new Set();
+		return (Array.isArray(attempt.unknowns)
+			? attempt.unknowns
+			: []
+		)
+			.map(unknown => researchUnknownText(unknown))
+			.filter(text => {
+				const field = researchUnknownField(text);
+				const key = researchDedupeKey(text);
+				if (!text || seen.has(key)
+					|| (field && established.has(field))) {
+					return false;
+				}
+				seen.add(key);
+				return true;
+			});
+	}
+
+	function latestAttemptUnknownKeys(company) {
 		return new Set(
-			unknowns
-				.map(unknown =>
-					researchDedupeKey(researchUnknownText(unknown))
-				)
+			latestAttemptUnknowns(company)
+				.map(text => researchDedupeKey(text))
 				.filter(Boolean)
 		);
 	}
 
 	// Latest insufficient attempt, kept visually separate
-	// from the preserved previous research above it.
+	// from the preserved previous research above it.  Its
+	// unknowns never contradict the previous verified
+	// identity, and any partial verified findings of the
+	// attempt are shown here, de-duplicated against the
+	// previous claims and their sources.
 	function renderLatestResearchAttempt(
 		company,
 		diagnosticsHtml = ''
@@ -3425,28 +4188,70 @@ window.loadAiSales = async function () {
 		if (!hasPreviousVerifiedResearch(company)) {
 			return '';
 		}
-		const seen = new Set();
-		const unknownItems = (
-			Array.isArray(attempt.unknowns)
-				? attempt.unknowns
-				: []
-		)
-			.map(unknown => researchUnknownText(unknown))
-			.filter(text => {
-				const key = researchDedupeKey(text);
-				if (!text || seen.has(key)) {
-					return false;
-				}
-				seen.add(key);
-				return true;
-			})
-			.map(
-				text => `
+		const previous = reconcileResearchIdentity(company);
+		const previousClaimKeys = new Set(
+			previous.claims.map(claim =>
+				claim.status + '|' + researchDedupeKey(claim.text)
+			)
+		);
+		const shownSourceKeys = new Set(
+			previous.claims.flatMap(claim =>
+				(claim.source_urls || []).map(
+					url => researchSourceUrlKey(url)
+				)
+			)
+		);
+		const attemptClaims = normalizeResearchClaims(attempt.claims)
+			.filter(claim => claim.status !== 'unknown')
+			.filter(claim => !previousClaimKeys.has(
+				claim.status + '|' + researchDedupeKey(claim.text)
+			));
+		// Verified identity entries of the attempt without a
+		// claim still surface as findings.
+		const claimedFields = new Set(
+			attemptClaims.map(claim => claim.field)
+		);
+		(Array.isArray(attempt.identity_fields)
+			? attempt.identity_fields
+			: []
+		).forEach(entry => {
+			if (!entry || typeof entry !== 'object') {
+				return;
+			}
+			const field = canonicalResearchField(entry.field);
+			const value = String(entry.value || '').trim();
+			const state = normalizeResearchState(
+				entry.state || entry.status,
+				Boolean(value)
+			);
+			if (!field || !value || state !== 'verified'
+				|| claimedFields.has(field)
+				|| previous.established.has(field)) {
+				return;
+			}
+			claimedFields.add(field);
+			attemptClaims.push({
+				field,
+				text: `${researchIdentityFieldLabel(field)}: ${value}`,
+				status: 'verified',
+				strength: normalizeResearchStrength(
+					entry.strength,
+					'verified'
+				),
+				source_urls: dedupeResearchUrls(entry.source_urls || [])
+			});
+		});
+		const findingItems = attemptClaims
+			.map(claim =>
+				renderResearchClaimItem(claim, shownSourceKeys)
+			)
+			.join('');
+		const unknownItems = latestAttemptUnknowns(company)
+			.map(text => `
 					<li class="ai-sales-research-claim is-unknown">
 						<span class="ai-sales-research-claim-icon">${researchIcon('unknown')}</span>
 						<span class="ai-sales-research-claim-body"><span class="ai-sales-research-claim-text">${escapeHtml(text)}</span></span>
-					</li>`
-			)
+					</li>`)
 			.join('');
 		return `
 			<div class="ai-sales-research-latest">
@@ -3454,6 +4259,7 @@ window.loadAiSales = async function () {
 					<h4>${researchIcon('clock')}<span>${escapeHtml(researchTr('latest_attempt', 'Latest research attempt'))}</span></h4>
 					${attempt.attempted_at ? `<time>${escapeHtml(researchTr('attempted_at', 'Attempted'))} ${escapeHtml(attempt.attempted_at)}</time>` : ''}
 				</div>
+				${findingItems ? `<ul class="ai-sales-research-claim-list">${findingItems}</ul>` : ''}
 				${unknownItems ? `<p class="ai-sales-research-latest-note">${escapeHtml(researchTr('latest_unknowns', 'Still unknown after the latest attempt'))}</p><ul class="ai-sales-research-claim-list">${unknownItems}</ul>` : ''}
 				${diagnosticsHtml}
 			</div>`;
@@ -3907,6 +4713,21 @@ window.loadAiSales = async function () {
 		}
 	}
 
+	// Qualification level is a stored enum; display it
+	// localized instead of the raw HIGH/MEDIUM/LOW code.
+	function qualificationLevelLabel(level) {
+		const normalized = String(level || '')
+			.trim()
+			.toLowerCase();
+		if (!normalized) {
+			return '';
+		}
+		return researchTr(
+			`level_${normalized}`,
+			String(level).toUpperCase()
+		);
+	}
+
 	function getQualificationLevelBubble(level) {
 		// Green is reserved for verified evidence; a high
 		// qualification level is blue, never green.
@@ -3943,39 +4764,45 @@ window.loadAiSales = async function () {
 				${body}
 			</section>`;
 
-		if (researchStatus !== 'COMPLETED') {
-			const hasPreviousScore =
-				company.qualification_score !== null &&
-				company.qualification_score !== undefined &&
-				company.qualification_score !== '' &&
-				Number.isFinite(
-					Number(company.qualification_score)
-				);
-			// A score from before an insufficient-evidence
-			// attempt stays visible, but only as historical
-			// and stale — never as the current result.
-			if (
-				researchStatus === 'INSUFFICIENT_EVIDENCE' &&
-				hasPreviousScore
-			) {
-				const level = String(
-					company.qualification_level || ''
-				).toUpperCase();
-				return shell(`
-					${header(`<span class="bubble bubble-warning">${escapeHtml(researchTr('qualification_stale_badge', 'STALE'))}</span>`)}
-					<div class="ai-sales-qualification-stale">
-						<div class="ai-sales-qualification-stale-score">
-							<span>${escapeHtml(researchTr('previous_qualification', 'Previous qualification'))}</span>
-							<strong>${escapeHtml(Number(company.qualification_score))}<small> / 100</small></strong>
-							${level ? `<span class="bubble bubble-neutral">${escapeHtml(level)}</span>` : ''}
-						</div>
-						<div class="ai-sales-qualification-stale-note">
-							<p><strong>${escapeHtml(researchTr('qualification_stale', 'Historical score — stale, not current.'))}</strong></p>
-							<p>${escapeHtml(researchTr('qualification_not_rerun', 'Qualification was not re-run because the latest research found insufficient verified evidence.'))}</p>
-							${company.qualified_at ? `<p class="ai-sales-qualification-date">${escapeHtml(researchTr('qualified_at', 'Qualified'))}: ${escapeHtml(company.qualified_at)}</p>` : ''}
-						</div>
+		// A previous score stays visible only as historical
+		// and stale whenever the latest research is
+		// insufficient, failed, pending/researching, or newer
+		// than the qualification — never as the current
+		// result.  Score, level and qualified_at are kept.
+		const staleness = qualificationStaleness(company);
+		const staleHtml = () => {
+			const level = String(
+				company.qualification_level || ''
+			).toUpperCase();
+			const reason = researchStatus === 'INSUFFICIENT_EVIDENCE'
+				? researchTr('qualification_not_rerun', 'Qualification was not re-run because the latest research found insufficient verified evidence.')
+				: researchStatus === 'FAILED'
+					? researchTr('qualification_stale_failed', 'Qualification was not re-run because the latest research did not complete.')
+					: researchTr('qualification_stale_newer', 'A newer research run superseded this qualification.');
+			return `
+				<div class="ai-sales-qualification-stale">
+					<div class="ai-sales-qualification-stale-score">
+						<span>${escapeHtml(researchTr('previous_qualification', 'Previous qualification'))}</span>
+						<strong>${escapeHtml(Number(company.qualification_score))}<small> / 100</small></strong>
+						${level ? `<span class="bubble bubble-neutral">${escapeHtml(qualificationLevelLabel(level))}</span>` : ''}
 					</div>
-				`);
+					<div class="ai-sales-qualification-stale-note">
+						<p><strong>${escapeHtml(researchTr('qualification_stale', 'Historical score — stale, not current.'))}</strong></p>
+						<p>${escapeHtml(reason)}</p>
+						${company.qualified_at ? `<p class="ai-sales-qualification-date">${escapeHtml(researchTr('qualified_at', 'Qualified'))}: ${escapeHtml(company.qualified_at)}</p>` : ''}
+						${staleness.latest ? `<p class="ai-sales-qualification-date">${escapeHtml(researchTr('researched_at', 'Researched'))}: ${escapeHtml(staleness.latest)}</p>` : ''}
+					</div>
+				</div>`;
+		};
+		const staleShell = extra => shell(`
+			${header(`<span class="bubble bubble-warning">${escapeHtml(researchTr('qualification_stale_badge', 'STALE'))}</span>`)}
+			${staleHtml()}
+			${extra || ''}
+		`);
+
+		if (researchStatus !== 'COMPLETED') {
+			if (staleness.stale) {
+				return staleShell();
 			}
 			return shell(`
 				${header(`<span class="bubble bubble-neutral">${escapeHtml(researchTr('status_waiting', 'WAITING'))}</span>`)}
@@ -3994,30 +4821,43 @@ window.loadAiSales = async function () {
 					</span>
 					<span class="ai-sales-research-progress-bar" aria-hidden="true"><span></span></span>
 				</div>
+				${staleness.stale ? staleHtml() : ''}
 			`);
 		}
 
 		if (status === 'FAILED') {
+			const retry = `
+				<div class="ai-sales-research-actions">
+					<button type="button" class="ai-sales-research-btn ai-sales-research-btn--primary button-style-agree" data-qualify-company-id="${Number(company.sales_company_id)}">
+						${researchIcon('refresh')}
+						<span>${escapeHtml(researchTr('retry_qualification', 'Retry qualification'))}</span>
+					</button>
+				</div>`;
+			if (staleness.stale) {
+				return staleShell(retry);
+			}
 			return shell(`
 				${header(`<span class="${getQualificationStatusBubble(status)}">${escapeHtml(researchTr('status_failed', 'FAILED'))}</span>`)}
 				<div class="ai-sales-research-alert ai-sales-research-alert--error" role="alert">
 					${researchIcon('warning')}
 					<p>${escapeHtml(researchTr('qualification_failed', 'Company qualification could not be completed.'))}</p>
 				</div>
-				<div class="ai-sales-research-actions">
-					<button type="button" class="ai-sales-research-btn ai-sales-research-btn--primary button-style-agree" data-qualify-company-id="${Number(company.sales_company_id)}">
-						${researchIcon('refresh')}
-						<span>${escapeHtml(researchTr('retry_qualification', 'Retry qualification'))}</span>
-					</button>
-				</div>
+				${retry}
 			`);
 		}
 
 		if (status === 'PENDING') {
+			if (staleness.stale) {
+				return staleShell();
+			}
 			return shell(`
 				${header(`<span class="${getQualificationStatusBubble(status)}">${escapeHtml(researchTr('status_pending', 'PENDING'))}</span>`)}
 				<p class="ai-sales-qualification-message">${escapeHtml(researchTr('qualification_waiting', 'Waiting for automatic qualification.'))}</p>
 			`);
+		}
+
+		if (staleness.stale) {
+			return staleShell();
 		}
 
 		const score = Number(company.qualification_score ?? 0);
@@ -4034,7 +4874,7 @@ window.loadAiSales = async function () {
 				</div>
 				<div class="ai-sales-qualification-level">
 					<span>${escapeHtml(researchTr('qualification_level', 'Qualification'))}</span>
-					<div class="${getQualificationLevelBubble(level)}">${escapeHtml(level || '-')}</div>
+					<div class="${getQualificationLevelBubble(level)}">${escapeHtml(qualificationLevelLabel(level) || '-')}</div>
 				</div>
 			</div>
 			${company.qualification_reason ? `<div class="ai-sales-qualification-reason"><strong>${escapeHtml(researchTr('qualification_reason', 'Reason'))}</strong><p>${escapeHtml(company.qualification_reason)}</p></div>` : ''}
@@ -4135,7 +4975,7 @@ window.loadAiSales = async function () {
 			<div class="ai-sales-detail-layout">
 				<div class="ai-sales-company-header">
 					<div class="ai-sales-company-icon">
-						<svg
+						<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 							viewBox="0 0 24 24"
 							fill="none"
 							stroke="currentColor"
@@ -4173,7 +5013,7 @@ window.loadAiSales = async function () {
 
 						<div class="ai-sales-company-meta">
 							<span class="ai-sales-message-meta-item">
-								<svg
+								<svg class="ai-sales-icon" width="20" height="17" aria-hidden="true" focusable="false"
 									viewBox="0 0 24 20"
 									fill="none"
 									stroke="currentColor"
@@ -4191,7 +5031,7 @@ window.loadAiSales = async function () {
 							</span>
 
 							<span class="ai-sales-message-meta-item">
-								<svg
+								<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 									viewBox="0 0 24 24"
 									fill="none"
 									stroke="currentColor"
@@ -4228,7 +5068,7 @@ window.loadAiSales = async function () {
 						</div>
 
 						<span class="ai-sales-message-meta-item">
-							<svg
+							<svg class="ai-sales-icon" width="20" height="17" aria-hidden="true" focusable="false"
 								viewBox="0 0 24 20"
 								fill="none"
 								stroke="currentColor"
@@ -4273,7 +5113,7 @@ window.loadAiSales = async function () {
 					<section class="ai-sales-card">
 						<h3 class="ai-sales-card-title">
 							<span class="ai-sales-message-meta-item">
-								<svg
+								<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 									style="width: 20px; height: 20px;"
 									viewBox="0 0 24 24"
 									fill="none"
@@ -4709,7 +5549,7 @@ window.loadAiSales = async function () {
 				leadsContainer.innerHTML = `
 					<h3 class="ai-sales-card-title">
 						<span class="ai-sales-message-meta-item">
-							<svg
+							<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 								style="width: 20px; height: 20px;"
 								viewBox="0 0 24 24"
 								fill="none"
@@ -4738,7 +5578,7 @@ window.loadAiSales = async function () {
 			leadsContainer.innerHTML = `
 				<h3 class="ai-sales-card-title">
 					<span class="ai-sales-message-meta-item">
-						<svg
+						<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 							style="width: 20px; height: 20px;"
 							viewBox="0 0 24 24"
 							fill="none"
@@ -4875,7 +5715,7 @@ window.loadAiSales = async function () {
 			leadsContainer.innerHTML = `
 				<h3 class="ai-sales-card-title">
 					<span class="ai-sales-message-meta-item">
-						<svg
+						<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 							style="width: 20px; height: 20px;"
 							viewBox="0 0 24 24"
 							fill="none"
@@ -4942,7 +5782,7 @@ window.loadAiSales = async function () {
 				conversationsContainer.innerHTML = `
 					<h3>
 						<span class="ai-sales-message-meta-item">
-							<svg
+							<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 								viewBox="0 0 24 24"
 								fill="none"
 								stroke="currentColor"
@@ -4969,7 +5809,7 @@ window.loadAiSales = async function () {
 			conversationsContainer.innerHTML = `
 				<h3>
 					<span class="ai-sales-message-meta-item">
-						<svg
+						<svg class="ai-sales-icon" width="25" height="25" aria-hidden="true" focusable="false"
 							style="width: 25px; height: 25px;"
 							viewBox="0 0 24 24"
 							fill="none"
@@ -4994,7 +5834,7 @@ window.loadAiSales = async function () {
 					<div class="ai-sales-conversation">
 						<div class="ai-sales-conversation-header">
 							<div class="ai-sales-conversation-icon">
-								<svg
+								<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 									viewBox="0 0 24 24"
 									fill="none"
 									stroke="currentColor"
@@ -5034,7 +5874,7 @@ window.loadAiSales = async function () {
 								
 									<small>
 										<span class="ai-sales-message-meta-item">
-											<svg
+											<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 												viewBox="0 0 24 24"
 												fill="none"
 												stroke="currentColor"
@@ -5302,7 +6142,7 @@ window.loadAiSales = async function () {
 							${
 								message.sender_type === 'AI'
 									? `
-										<svg
+										<svg class="ai-sales-icon" width="20" height="18" aria-hidden="true" focusable="false"
 											viewBox="0 0 24 22"
 											fill="none"
 											stroke="currentColor"
@@ -5325,7 +6165,7 @@ window.loadAiSales = async function () {
 										</svg>
 									`
 									: `
-										<svg
+										<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 											viewBox="0 0 24 24"
 											fill="none"
 											stroke="currentColor"
@@ -5382,7 +6222,7 @@ window.loadAiSales = async function () {
 									message.ai_generated
 										? `
 											<span class="ai-sales-message-meta-item">
-												<svg
+												<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 													viewBox="0 0 24 24"
 													fill="none"
 													stroke="currentColor"
@@ -5404,7 +6244,7 @@ window.loadAiSales = async function () {
 									message.status === 'SENT'
 										? `
 											<span class="ai-sales-message-meta-item">
-												<svg
+												<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 													viewBox="0 0 24 24"
 													fill="none"
 													stroke="currentColor"
@@ -5424,7 +6264,7 @@ window.loadAiSales = async function () {
 									message.sent_at
 										? `
 											<span class="ai-sales-message-meta-item">
-												<svg
+												<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 													viewBox="0 0 24 24"
 													fill="none"
 													stroke="currentColor"
@@ -5445,7 +6285,7 @@ window.loadAiSales = async function () {
 									message.received_at
 										? `
 											<span class="ai-sales-message-meta-item">
-												<svg
+												<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 													viewBox="0 0 24 24"
 													fill="none"
 													stroke="currentColor"
@@ -5932,7 +6772,7 @@ window.loadAiSales = async function () {
 		contactsContainer.innerHTML = `
 			<h3 class="ai-sales-card-title">
 				<span class="ai-sales-message-meta-item">
-					<svg
+					<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 						style="width: 20px; height: 20px;"
 						viewBox="0 0 24 24"
 						fill="none"
@@ -5981,7 +6821,7 @@ window.loadAiSales = async function () {
 					<div class="ai-sales-card-title ai-sales-contacts-header">
 
 						<span class="ai-sales-message-meta-item">
-							<svg
+							<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 								style="width: 20px; height: 20px;"
 								viewBox="0 0 24 24"
 								fill="none"
@@ -6064,7 +6904,7 @@ window.loadAiSales = async function () {
 
 							<p class="ai-sales-contact-value">
 								<span class="ai-sales-message-meta-item">
-									<svg
+									<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 										viewBox="0 0 24 24"
 										fill="none"
 										stroke="currentColor"
@@ -6094,7 +6934,7 @@ window.loadAiSales = async function () {
 
 							<p class="ai-sales-contact-value">
 								<span class="ai-sales-message-meta-item">
-									<svg
+									<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 										viewBox="0 0 24 24"
 										fill="none"
 										stroke="currentColor"
@@ -6340,7 +7180,7 @@ window.loadAiSales = async function () {
 				contactsContainer.innerHTML = `
 					<div class="ai-sales-card-title ai-sales-contacts-header">
 						<span class="ai-sales-message-meta-item">
-							<svg
+							<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 								style="width: 20px; height: 20px;"
 								viewBox="0 0 24 24"
 								fill="none"
@@ -6397,7 +7237,7 @@ window.loadAiSales = async function () {
 				contactsContainer.innerHTML = `
 					<div class="ai-sales-card-title ai-sales-contacts-header">
 						<span class="ai-sales-message-meta-item">
-							<svg
+							<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 								style="width: 20px; height: 20px;"
 								viewBox="0 0 24 24"
 								fill="none"
@@ -6438,7 +7278,7 @@ window.loadAiSales = async function () {
 			contactsContainer.innerHTML = `
 				<div class="ai-sales-card-title ai-sales-contacts-header">
 					<span class="ai-sales-message-meta-item">
-						<svg
+						<svg class="ai-sales-icon" width="20" height="20" aria-hidden="true" focusable="false"
 							style="width: 20px; height: 20px;"
 							viewBox="0 0 24 24"
 							fill="none"

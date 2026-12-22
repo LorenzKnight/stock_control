@@ -856,6 +856,46 @@ class AiSalesAgentClient
 		}
 
 
+		// One identity contract: derive per-field indicators
+		// from identity_fields + claims + flat values, prune
+		// unknowns contradicting verified fields, canonicalize
+		// claim fields and de-duplicate claims/unknowns.  A
+		// verified claim fills a flat field the agent left null
+		// and upgrades an unknown/inferred grid entry.
+		$reconciled =
+			SalesResearchIdentity::reconcile(
+				$identityFields,
+				$this->researchClaims(
+					$data
+				),
+				$this->researchUnknowns(
+					$data
+				),
+				$identity,
+				[],
+				false
+			);
+		$identityFields =
+			$reconciled["identity_fields"];
+		foreach ($reconciled["values"] as $field => $value) {
+			if ($value !== null) {
+				$identity[$field] = $value;
+			}
+		}
+		$identity["country_code"] =
+			$this->normalizeCountryCode(
+				$identity["country_code"]
+			);
+		if ($identity["language"] !== null) {
+			$identity["language"] =
+				strtolower(
+					$identity["language"]
+				);
+		}
+		$claims = $reconciled["claims"];
+		$unknowns = $reconciled["unknowns"];
+
+
 		$evidence =
 			$this->researchEvidence(
 				$data
@@ -869,16 +909,13 @@ class AiSalesAgentClient
 		if ($sources === []) {
 			// Legacy/evidence-only payloads: the evidence
 			// URLs are the sources.
-			foreach ($evidence as $entry) {
-				$url = $entry["url"] ?? null;
-
-				if (
-					$url !== null &&
-					!in_array($url, $sources, true)
-				) {
-					$sources[] = $url;
-				}
-			}
+			$sources = SalesResearchIdentity::dedupeUrls(
+				array_map(
+					static fn (array $entry) =>
+						$entry["url"] ?? null,
+					$evidence
+				)
+			);
 		}
 
 
@@ -952,14 +989,10 @@ class AiSalesAgentClient
 				$sources,
 
 			"claims" =>
-				$this->researchClaims(
-					$data
-				),
+				$claims,
 
 			"unknowns" =>
-				$this->researchUnknowns(
-					$data
-				),
+				$unknowns,
 
 			"evidence" =>
 				$evidence,
@@ -1182,7 +1215,7 @@ class AiSalesAgentClient
 	 * {field, value, state, strength, source_indexes,
 	 *  source_urls}. Fields the agent did not report are
 	 * synthesized from the flat values (verified_name is
-	 * verified/external, other flat values inferred, absent
+	 * inferred (a flat verified_name is not evidence), absent
 	 * values unknown) so legacy payloads stay
 	 * distinguishable per field.
 	 */
@@ -1215,10 +1248,7 @@ class AiSalesAgentClient
 					)
 				);
 
-			if (
-				$field === null ||
-				isset($reported[$field])
-			) {
+			if ($field === null) {
 				continue;
 			}
 
@@ -1282,7 +1312,8 @@ class AiSalesAgentClient
 						"official",
 						"external",
 						"inferred",
-						"unknown"
+						"unknown",
+						"none"
 					],
 					true
 				)
@@ -1297,12 +1328,21 @@ class AiSalesAgentClient
 			if ($strength === "manual") {
 				$strength = "official";
 			}
+			// Verified requires field-specific provenance;
+			// an unsupported verified entry is inferred, so it
+			// cannot outrank a supported entry for the field.
+			if ($state === "verified"
+				&& $this->researchSourceIndexes($entry) === []
+				&& $this->researchSourceUrls($entry, $data) === []) {
+				$state = "inferred";
+				$strength = "inferred";
+			}
 
 			if ($state === "unknown") {
 				$strength = "unknown";
 			}
 
-			$reported[$field] = [
+			$candidate = [
 				"field" =>
 					$field,
 
@@ -1326,6 +1366,15 @@ class AiSalesAgentClient
 						$data
 					)
 			];
+			if (
+				!isset($reported[$field]) ||
+				SalesResearchIdentity::rank($candidate) >
+					SalesResearchIdentity::rank(
+						$reported[$field]
+					)
+			) {
+				$reported[$field] = $candidate;
+			}
 		}
 
 
@@ -1348,10 +1397,6 @@ class AiSalesAgentClient
 			if ($value === null) {
 				$state = "unknown";
 				$strength = "unknown";
-
-			} elseif ($field === "verified_name") {
-				$state = "verified";
-				$strength = "external";
 
 			} else {
 				$state = "inferred";
@@ -1386,51 +1431,8 @@ class AiSalesAgentClient
 	private function canonicalIdentityField(
 		?string $field
 	): ?string {
-		if ($field === null) {
-			return null;
-		}
-
-		$field =
-			strtolower(
-				trim(
-					$field
-				)
-			);
-
-		if (
-			isset(
-				self::RESEARCH_IDENTITY_FIELDS[$field]
-			)
-		) {
-			return $field;
-		}
-
-		if ($field === "name") {
-			return "verified_name";
-		}
-
-		if ($field === "name") {
-			return "verified_name";
-		}
-
-		foreach (
-			self::RESEARCH_FIELD_ALIASES
-				as $canonical => $aliases
-		) {
-			if (
-				in_array(
-					$field,
-					$aliases,
-					true
-				)
-			) {
-				return $canonical;
-			}
-		}
-
-		return null;
+		return SalesResearchIdentity::canonicalField($field);
 	}
-
 
 	/** Source indexes of an entry, deduplicated, order kept. */
 	private function researchSourceIndexes(
@@ -1532,12 +1534,27 @@ class AiSalesAgentClient
 			}
 		}
 
+		$evidenceByIndex = [];
+		if (isset($data["evidence"]) && is_array($data["evidence"])) {
+			foreach ($data["evidence"] as $position => $evidenceEntry) {
+				if (!is_array($evidenceEntry)) {
+					continue;
+				}
+				$evidenceIndex =
+					isset($evidenceEntry["index"])
+					&& is_numeric($evidenceEntry["index"])
+						? (int)$evidenceEntry["index"]
+						: $position;
+				$evidenceByIndex[$evidenceIndex] ??= $evidenceEntry;
+			}
+		}
+
 		foreach (
 			$this->researchSourceIndexes($entry)
 				as $index
 		) {
 			$evidenceEntry =
-				$data["evidence"][$index] ?? null;
+				$evidenceByIndex[$index] ?? null;
 
 			$candidate =
 				is_array($evidenceEntry)
@@ -1735,14 +1752,7 @@ class AiSalesAgentClient
 					);
 			}
 
-			if (
-				$url !== null &&
-				!in_array(
-					$url,
-					$sources,
-					true
-				)
-			) {
+			if ($url !== null) {
 				$sources[] = $url;
 			}
 
@@ -1751,7 +1761,11 @@ class AiSalesAgentClient
 			}
 		}
 
-		return $sources;
+		return array_slice(
+			SalesResearchIdentity::dedupeUrls($sources),
+			0,
+			50
+		);
 	}
 
 
@@ -1901,6 +1915,13 @@ class AiSalesAgentClient
 				"text" =>
 					$text,
 
+				"strength" =>
+					is_string($entry["strength"] ?? null)
+						? strtolower(
+								trim($entry["strength"])
+							)
+						: null,
+
 				"status" =>
 					$this->researchClaimStatus(
 						$entry["status"]
@@ -1933,6 +1954,7 @@ class AiSalesAgentClient
 		array $data
 	): array {
 		$unknowns = [];
+		$seenUnknowns = [];
 
 		foreach (
 			$this->researchArrayField(
@@ -1970,15 +1992,14 @@ class AiSalesAgentClient
 					);
 			}
 
-			if (
-				$text !== null &&
-				!in_array(
-					$text,
-					$unknowns,
-					true
-				)
-			) {
-				$unknowns[] = $text;
+			if ($text !== null) {
+				$key =
+					SalesResearchIdentity::dedupeKey($text);
+
+				if (!isset($seenUnknowns[$key])) {
+					$seenUnknowns[$key] = true;
+					$unknowns[] = $text;
+				}
 			}
 
 			if (count($unknowns) >= 100) {

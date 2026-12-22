@@ -35,9 +35,94 @@ class SalesCompanyService
 			return [];
 		}
 
-		return array_values(
-			$result["data"]
+		return array_map(
+			fn (array $company): array =>
+				$this->enrichCompany($company),
+			array_values(
+				$result["data"]
+			)
 		);
+	}
+
+
+	/** Flat identity values of a company row, canonical keys. */
+	private function flatValues(array $company): array
+	{
+		$values = [];
+		foreach (array_keys(self::IDENTITY_FIELDS) as $field) {
+			$values[$field] =
+				$this->nullableString($company[$field] ?? null);
+		}
+		return $values;
+	}
+
+
+	/** Flat identity values of a research payload (aliases folded). */
+	private function researchFlatValues(array $research): array
+	{
+		$aliases = [
+			"country" => ["country", "verified_country"],
+			"country_code" => ["country_code", "verified_country_code"],
+			"city" => ["city", "verified_city"],
+			"industry" => ["industry", "verified_industry"],
+			"business_activity" => [
+				"business_activity", "verified_activity",
+				"verified_business_activity", "activity"
+			],
+			"language" => ["language", "verified_language"],
+			"description" => ["description", "verified_description"]
+		];
+		$values = [];
+		foreach (array_keys(self::IDENTITY_FIELDS) as $field) {
+			$values[$field] = null;
+			foreach ($aliases[$field] ?? [$field] as $alias) {
+				$value = $this->nullableString($research[$alias] ?? null);
+				if ($value !== null) {
+					$values[$field] = $value;
+					break;
+				}
+			}
+		}
+		return $values;
+	}
+
+
+	/**
+	 * Read-side identity consistency: persisted evidence is
+	 * reconciled (identity_fields + claims + columns) so rows
+	 * written before the contract was enforced still render a
+	 * grid that agrees with their verified claims, unknowns
+	 * never contradict verified fields, and a qualification
+	 * score older than the latest research (or left behind by
+	 * an insufficient/failed run) is flagged stale while its
+	 * score and time are preserved.
+	 */
+	private function enrichCompany(array $company): array
+	{
+		$evidence = $company["research_evidence"] ?? null;
+		$wasString = is_string($evidence);
+		$decoded = $this->storedResearchEvidence($company);
+		if ($decoded !== []) {
+			$reconciled = SalesResearchIdentity::reconcileEvidence(
+				$decoded,
+				$this->flatValues($company),
+				$this->manuallyVerifiedFields($company),
+				$this->nullableString($company["identity_source"] ?? null)
+			);
+			$company["research_evidence"] = $wasString
+				? $this->encodeJson(
+					$reconciled,
+					"Could not encode company research evidence."
+				)
+				: $reconciled;
+		}
+		$staleness = SalesResearchIdentity::qualificationStaleness(
+			$company
+		);
+		$company["qualification_stale"] = $staleness["stale"];
+		$company["latest_research_at"] =
+			$staleness["latest_research_at"];
+		return $company;
 	}
 
 
@@ -406,37 +491,54 @@ class SalesCompanyService
 					$company
 				);
 
+			// The attempt itself is reconciled first: canonical
+			// claim fields, verified claims upgrade its grid,
+			// unknowns contradicting its verified fields are
+			// pruned and duplicates collapse.
+			$attemptReconciled = SalesResearchIdentity::reconcile(
+				is_array($research["identity_fields"] ?? null)
+					? $research["identity_fields"]
+					: [],
+				$this->researchList($research, "claims"),
+				$this->researchList($research, "unknowns"),
+				$this->researchFlatValues($research),
+				[],
+				false
+			);
+
 			$attempt = [
 				"outcome" =>
 					"INSUFFICIENT_EVIDENCE",
 
 				"claims" =>
-					$this->researchList(
-						$research,
-						"claims"
-					),
+					$attemptReconciled["claims"],
 
 				"unknowns" =>
-					$this->researchList(
-						$research,
-						"unknowns"
-					),
+					$attemptReconciled["unknowns"],
 
 				"evidence" =>
-					$this->researchList(
-						$research,
-						"evidence"
+					SalesResearchIdentity::dedupeEvidence(
+						$this->researchList(
+							$research,
+							"evidence"
+						)
 					),
 
 				"identity_fields" =>
-					$this->incomingIdentityFields(
-						$research
-					),
+					$attemptReconciled["identity_fields"],
 
 				"sources" =>
-					$this->researchList(
-						$research,
-						"sources"
+					SalesResearchIdentity::dedupeUrls(
+						array_map(
+							static fn ($source) => is_array($source)
+								? ($source["url"]
+									?? $source["source_url"] ?? null)
+								: $source,
+							$this->researchList(
+								$research,
+								"sources"
+							)
+						)
 					),
 
 				"model" =>
@@ -496,6 +598,19 @@ class SalesCompanyService
 					$existingModel;
 			}
 
+			// Previous verified evidence and the latest attempt
+			// are stored reconciled against each other: latest
+			// unknowns never contradict the previous verified
+			// identity, and the previous grid agrees with its
+			// verified claims.  Qualification score/time are
+			// untouched (stale presentation is derived).
+			$stored = SalesResearchIdentity::reconcileEvidence(
+				$stored,
+				$this->flatValues($company),
+				$this->manuallyVerifiedFields($company),
+				$this->nullableString($company["identity_source"] ?? null)
+			);
+
 			$this->repository->updateResearch(
 				$salesCompanyId,
 				[
@@ -538,6 +653,23 @@ class SalesCompanyService
 				$identity["identity_fields"],
 				$identity["retained_identity_fields"]
 			);
+
+		// Final identity contract on the merged collection:
+		// canonical claim fields, unknowns pruned against the
+		// resolved verified identity, claims/unknowns/evidence/
+		// sources de-duplicated.  The qualification score/time
+		// are preserved; being older than this research makes
+		// it stale by derivation, never by deletion.
+		$mergedEvidence = SalesResearchIdentity::reconcileEvidence(
+			$merged["evidence"],
+			$this->flatValues($identity),
+			$this->manuallyVerifiedFields($company),
+			$this->nullableString($identity["identity_source"] ?? null)
+		);
+		$merged["evidence"] = $mergedEvidence;
+		$merged["sources"] = SalesResearchIdentity::dedupeUrls(
+			$merged["sources"]
+		);
 
 		$encodedSources =
 			$this->encodeJson(
@@ -794,67 +926,32 @@ class SalesCompanyService
 			);
 
 
-		$identityFields =
-			$this->existingIdentityFields(
-				$company
-			);
-
-		foreach ($identityFields as $position => $entry) {
-			$field = $entry["field"];
-
-			if (isset($corrections[$field])) {
-				$identityFields[$position] = [
-					"field" =>
-						$field,
-
-					"value" =>
-						$corrections[$field],
-
-					"state" =>
-						"verified",
-
-					"strength" =>
-						"manual",
-
-					"source_indexes" =>
-						[],
-
-					"source_urls" =>
-						[]
-				];
-			}
-		}
-
-
 		$stored =
 			$this->storedResearchEvidence(
 				$company
 			);
 
-		$stored["claims"] =
-			is_array($stored["claims"] ?? null)
-				? array_values(
-					$stored["claims"]
-				)
-				: [];
+		foreach (["claims", "unknowns", "evidence"] as $key) {
+			$stored[$key] =
+				is_array($stored[$key] ?? null)
+					? array_values($stored[$key])
+					: [];
+		}
 
-		$stored["unknowns"] =
-			is_array($stored["unknowns"] ?? null)
-				? array_values(
-					$stored["unknowns"]
-				)
-				: [];
-
-		$stored["evidence"] =
-			is_array($stored["evidence"] ?? null)
-				? array_values(
-					$stored["evidence"]
-				)
-				: [];
-
-		$stored["identity_fields"] =
-			$identityFields;
-
+		// Corrected fields are verified/manual and unknowns
+		// contradicting them are pruned from previous and
+		// latest evidence alike.
+		$correctedFlat = array_merge(
+			$this->flatValues($company),
+			$corrections
+		);
+		$stored = SalesResearchIdentity::reconcileEvidence(
+			$stored,
+			$correctedFlat,
+			$manualFields,
+			"MANUAL"
+		);
+		$identityFields = $stored["identity_fields"];
 
 		$update = $corrections;
 
@@ -1060,13 +1157,12 @@ class SalesCompanyService
 
 		foreach ($fields as $field) {
 			if (is_string($field)) {
-				$field =
-					trim(
-						$field
-					);
+				$canonical =
+					SalesResearchIdentity::canonicalField($field);
 
-				if ($field !== '') {
-					$normalized[] = $field;
+				if ($canonical !== null
+					&& !in_array($canonical, $normalized, true)) {
+					$normalized[] = $canonical;
 				}
 			}
 		}
@@ -1111,37 +1207,25 @@ class SalesCompanyService
 	private function hasVerifiedEvidence(
 		array $stored
 	): bool {
-		$identityFields =
-			$stored["identity_fields"] ?? [];
-
-		if (is_array($identityFields)) {
-			foreach ($identityFields as $entry) {
-				if (
-					is_array($entry) &&
-					($entry["state"] ?? null) ===
-						"verified" &&
-					$this->nullableString(
-						$entry["value"] ?? null
-					) !== null
-				) {
-					return true;
-				}
+		foreach (
+			SalesResearchIdentity::normalizeIdentityFields(
+				$stored["identity_fields"] ?? [],
+				true
+			) as $entry
+		) {
+			if ($entry["state"] === "verified"
+				&& $entry["value"] !== null) {
+				return true;
 			}
 		}
 
-		$claims =
-			$stored["claims"] ?? [];
-
+		$claims = $stored["claims"] ?? [];
 		if (is_array($claims)) {
 			foreach ($claims as $claim) {
-				if (
-					is_array($claim) &&
-					strtolower(
-						(string)(
-							$claim["status"] ?? ''
-						)
-					) === "verified"
-				) {
+				if (is_array($claim)
+					&& strtolower(trim((string)(
+						$claim["status"] ?? $claim["state"] ?? ''
+					))) === "verified") {
 					return true;
 				}
 			}
@@ -1149,7 +1233,6 @@ class SalesCompanyService
 
 		return false;
 	}
-
 
 	private function researchList(
 		array $research,
@@ -1165,134 +1248,6 @@ class SalesCompanyService
 			: [];
 	}
 
-
-	/**
-	 * Normalize one identity_fields list (stored or
-	 * incoming) to canonical entries keyed by field.
-	 * Unknown fields/states/strengths are dropped or
-	 * degraded, never trusted as-is; an incoming "manual"
-	 * strength is downgraded unless $allowManual (stored
-	 * data written by the manual correction path).
-	 */
-	private function normalizeIdentityFieldEntries(
-		mixed $entries,
-		bool $allowManual
-	): array {
-		$normalized = [];
-
-		if (!is_array($entries)) {
-			return $normalized;
-		}
-
-		foreach ($entries as $entry) {
-			if (!is_array($entry)) {
-				continue;
-			}
-
-			$field =
-				$this->nullableString(
-					$entry["field"] ?? null
-				);
-
-			if (
-				$field === null ||
-				!isset(
-					self::IDENTITY_FIELDS[$field]
-				) ||
-				isset($normalized[$field])
-			) {
-				continue;
-			}
-
-			$value =
-				$this->nullableString(
-					$entry["value"] ?? null
-				);
-
-			$state =
-				strtolower(
-					trim(
-						(string)(
-							$entry["state"] ?? ''
-						)
-					)
-				);
-
-			if (
-				!isset(
-					self::STATE_RANK[$state]
-				)
-			) {
-				$state =
-					$value !== null
-						? "inferred"
-						: "unknown";
-			}
-
-			if ($value === null) {
-				$state = "unknown";
-			}
-
-			$strength =
-				strtolower(
-					trim(
-						(string)(
-							$entry["strength"] ?? ''
-						)
-					)
-				);
-
-			if (
-				!isset(
-					self::STRENGTH_RANK[$strength]
-				)
-			) {
-				$strength =
-					$state === "verified"
-						? "external"
-						: $state;
-			}
-
-			if (
-				$strength === "manual" &&
-				!$allowManual
-			) {
-				$strength = "official";
-			}
-
-			if ($state === "unknown") {
-				$strength = "unknown";
-			}
-
-			$normalized[$field] = [
-				"field" =>
-					$field,
-
-				"value" =>
-					$value,
-
-				"state" =>
-					$state,
-
-				"strength" =>
-					$strength,
-
-				"source_indexes" =>
-					$this->normalizeSourceIndexes(
-						$entry["source_indexes"]
-							?? []
-					),
-
-				"source_urls" =>
-					$this->normalizeSourceUrls(
-						$entry["source_urls"]
-							?? []
-					)
-			];
-		}
-
-		return $normalized;
-	}
 
 
 	private function normalizeSourceIndexes(
@@ -1333,206 +1288,45 @@ class SalesCompanyService
 		if (!is_array($urls)) {
 			return [];
 		}
-
-		$normalized = [];
-
-		foreach ($urls as $url) {
-			if (!is_string($url)) {
-				continue;
-			}
-
-			$scheme =
-				strtolower(
-					(string)parse_url(
-						trim($url),
-						PHP_URL_SCHEME
-					)
-				);
-
-			if (
-				in_array(
-					$scheme,
-					[
-						"http",
-						"https"
-					],
-					true
-				) &&
-				!in_array(
-					trim($url),
-					$normalized,
-					true
-				)
-			) {
-				$normalized[] =
-					trim($url);
-			}
-		}
-
 		return array_slice(
-			$normalized,
+			SalesResearchIdentity::dedupeUrls($urls),
 			0,
 			50
 		);
 	}
 
-
 	/**
 	 * Per-field identity state already persisted for the
 	 * company: stored identity_fields where present, with
 	 * values re-anchored to the columns, otherwise derived
-	 * from the columns and identity_source (manual fields
-	 * are verified/manual, a verified identity's present
-	 * fields verified/external, anything else present is
-	 * inferred, absent is unknown).
+	 * from the columns (manual fields are verified/manual;
+	 * a legacy VERIFIED identity source is not field-specific
+	 * provenance, so unsupported present fields are inferred
+	 * and absent fields unknown).
 	 *
 	 * @return array<int, array> canonical order
 	 */
 	private function existingIdentityFields(
 		array $company
 	): array {
-		$stored =
-			$this->normalizeIdentityFieldEntries(
-				$this->storedResearchEvidence(
-					$company
-				)["identity_fields"] ?? [],
-				true
-			);
-
-		$manualFields =
-			$this->manuallyVerifiedFields(
-				$company
-			);
-
-		$identitySource =
-			strtoupper(
-				trim(
-					(string)(
-						$company["identity_source"]
-						?? ''
-					)
-				)
-			);
-
-		$fields = [];
-
-		foreach (
-			array_keys(
-				self::IDENTITY_FIELDS
-			) as $field
-		) {
-			$columnValue =
-				$this->nullableString(
-					$company[$field] ?? null
-				);
-
-			if (
-				in_array(
-					$field,
-					$manualFields,
-					true
-				) &&
-				$columnValue !== null
-			) {
-				$fields[] = [
-					"field" =>
-						$field,
-
-					"value" =>
-						$columnValue,
-
-					"state" =>
-						"verified",
-
-					"strength" =>
-						"manual",
-
-					"source_indexes" =>
-						[],
-
-					"source_urls" =>
-						[]
-				];
-
-				continue;
-			}
-
-			if (isset($stored[$field])) {
-				$entry =
-					$stored[$field];
-
-				// The column is the value of record; a
-				// stored entry describing another value
-				// no longer proves this one.
-				if (
-					$entry["value"] !==
-						$columnValue
-				) {
-					$entry["value"] =
-						$columnValue;
-
-					if ($columnValue === null) {
-						$entry["state"] =
-							"unknown";
-						$entry["strength"] =
-							"unknown";
-
-					} elseif (
-						$entry["state"] ===
-							"unknown"
-					) {
-						$entry["state"] =
-							"inferred";
-						$entry["strength"] =
-							"inferred";
-					}
-				}
-
-				$fields[] = $entry;
-
-				continue;
-			}
-
-			if ($columnValue === null) {
-				$state = "unknown";
-				$strength = "unknown";
-
-			} elseif (
-				$field === "verified_name" ||
-				$identitySource === "VERIFIED"
-			) {
-				$state = "verified";
-				$strength = "external";
-
-			} else {
-				$state = "inferred";
-				$strength = "inferred";
-			}
-
-			$fields[] = [
-				"field" =>
-					$field,
-
-				"value" =>
-					$columnValue,
-
-				"state" =>
-					$state,
-
-				"strength" =>
-					$strength,
-
-				"source_indexes" =>
-					[],
-
-				"source_urls" =>
-					[]
-			];
-		}
-
-		return $fields;
+		$stored = $this->storedResearchEvidence($company);
+		$storedFields = is_array($stored["identity_fields"] ?? null)
+			? $stored["identity_fields"]
+			: [];
+		$reconciled = SalesResearchIdentity::reconcile(
+			$storedFields,
+			is_array($stored["claims"] ?? null)
+				? $stored["claims"]
+				: [],
+			is_array($stored["unknowns"] ?? null)
+				? $stored["unknowns"]
+				: [],
+			$this->flatValues($company),
+			$this->manuallyVerifiedFields($company),
+			true
+		);
+		return $reconciled["identity_fields"];
 	}
-
 
 	/**
 	 * Incoming per-field identity state: the agent's
@@ -1540,98 +1334,27 @@ class SalesCompanyService
 	 * flat research fields otherwise (verified_name is
 	 * verified/external, other present fields inferred,
 	 * absent unknown). A flat value fills a reported entry
-	 * that carries none, at inferred strength at most,
-	 * except verified_name.
+	 * that carries none, at inferred strength at most:
+	 * a flat verified_name without field evidence is not
+	 * verified.
 	 *
 	 * @return array<int, array> canonical order
 	 */
 	private function incomingIdentityFields(
 		array $research
 	): array {
-		$reported =
-			$this->normalizeIdentityFieldEntries(
-				$research["identity_fields"] ?? [],
-				false
-			);
-
-		$fields = [];
-
-		foreach (
-			array_keys(
-				self::IDENTITY_FIELDS
-			) as $field
-		) {
-			$flatValue =
-				$this->nullableString(
-					$research[$field] ?? null
-				);
-
-			if (isset($reported[$field])) {
-				$entry =
-					$reported[$field];
-
-				if (
-					$entry["value"] === null &&
-					$flatValue !== null
-				) {
-					$entry["value"] =
-						$flatValue;
-
-					$entry["state"] =
-						$field ===
-							"verified_name"
-							? "verified"
-							: "inferred";
-
-					$entry["strength"] =
-						$field ===
-							"verified_name"
-							? "external"
-							: "inferred";
-				}
-
-				$fields[] = $entry;
-
-				continue;
-			}
-
-			if ($flatValue === null) {
-				$state = "unknown";
-				$strength = "unknown";
-
-			} elseif ($field === "verified_name") {
-				$state = "verified";
-				$strength = "external";
-
-			} else {
-				$state = "inferred";
-				$strength = "inferred";
-			}
-
-			$fields[] = [
-				"field" =>
-					$field,
-
-				"value" =>
-					$flatValue,
-
-				"state" =>
-					$state,
-
-				"strength" =>
-					$strength,
-
-				"source_indexes" =>
-					[],
-
-				"source_urls" =>
-					[]
-			];
-		}
-
-		return $fields;
+		$reconciled = SalesResearchIdentity::reconcile(
+			is_array($research["identity_fields"] ?? null)
+				? $research["identity_fields"]
+				: [],
+			$this->researchList($research, "claims"),
+			$this->researchList($research, "unknowns"),
+			$this->researchFlatValues($research),
+			[],
+			false
+		);
+		return $reconciled["identity_fields"];
 	}
-
 
 	/** Comparable evidence rank: state first, then strength. */
 	private function identityRank(
@@ -2131,7 +1854,12 @@ class SalesCompanyService
 				!is_array($claim) ||
 				!isset(
 					$retainedByField[
-						(string)($claim["field"] ?? '')
+						SalesResearchIdentity::canonicalClaimField(
+							is_string($claim["field"] ?? null)
+								? $claim["field"]
+								: null,
+							(string)($claim["text"] ?? '')
+						)
 					]
 				) ||
 				isset($claimKeys[$this->claimKey($claim)])
@@ -2244,18 +1972,20 @@ class SalesCompanyService
 	private function claimKey(
 		array $claim
 	): string {
+		$text = (string)(
+			$claim["text"] ?? $claim["value"] ?? ''
+		);
 		return implode(
 			"\x1f",
 			[
-				(string)($claim["field"] ?? ''),
-				(string)($claim["status"] ?? ''),
-				trim(
-					(string)(
-						$claim["text"] ??
-						$claim["value"] ??
-						''
-					)
-				)
+				SalesResearchIdentity::canonicalClaimField(
+					is_string($claim["field"] ?? null)
+						? $claim["field"]
+						: null,
+					$text
+				),
+				strtolower(trim((string)($claim["status"] ?? ''))),
+				SalesResearchIdentity::dedupeKey($text)
 			]
 		);
 	}

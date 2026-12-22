@@ -9,7 +9,7 @@
     "npm": "11.7.0"
   },
   "scripts": {
-    "test": "node ../tests/Js/WsBridgeValidationTest.js && node ../tests/Js/WsRealIntegrationTest.js && node ../tests/Js/AiSalesRegenLifecycleTest.js && node ../tests/Js/AiSalesProspectSearchTest.js && node ../tests/Js/AiSalesResearchIdentityTest.js && node ../tests/Js/AiSalesResearchJobTest.js && node ../tests/Js/AiSalesResearchCardTest.js"
+    "test": "node ../tests/Js/WsBridgeValidationTest.js && node ../tests/Js/WsRealIntegrationTest.js && node ../tests/Js/AiSalesRegenLifecycleTest.js && node ../tests/Js/AiSalesProspectSearchTest.js && node ../tests/Js/AiSalesResearchIdentityTest.js && node ../tests/Js/AiSalesResearchJobTest.js && node ../tests/Js/AiSalesResearchCardTest.js && node ../tests/Js/AiSalesResearchConsistencyTest.js"
   },
   "license": "ISC",
   "type": "commonjs",
