@@ -229,10 +229,18 @@ final class SalesResearchViewModelTest extends TestCase
 			$nameSource['url']
 		);
 		// Duplicate variants resolved to the same single id.
-		$countryClaim = $vm['claims']['verified'][0];
-		$this->assertCount(1, $countryClaim['source_ids']);
+		$countryClaims = array_values(array_filter(
+			$vm['claims']['verified'],
+			static fn ($c) => $c['field'] === 'country'
+		));
+		$this->assertNotEmpty($countryClaims);
+		$this->assertCount(1, $countryClaims[0]['source_ids']);
 		// Latest index 0 is its own namespace, not historical.
-		$latestField = $vm['latest_attempt']['fields'][0];
+		$latestByField = [];
+		foreach ($vm['latest_attempt']['fields'] as $entry) {
+			$latestByField[$entry['field']] = $entry;
+		}
+		$latestField = $latestByField['country'];
 		$latestSource = $byId[$latestField['source_ids'][0]];
 		$this->assertStringContainsString(
 			'other.example.com',
