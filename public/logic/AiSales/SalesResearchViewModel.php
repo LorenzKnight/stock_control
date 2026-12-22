@@ -166,11 +166,12 @@ final class SalesResearchViewModel
 			$latestIndexUrls
 		);
 		if ($latestAttempt !== null) {
-			$latestAttempt = self::dedupeLatestAttempt(
-				$latestAttempt,
-				$fields,
-				$claims
-			);
+			[$latestAttempt, $fields, $claims] =
+				self::dedupeLatestAttempt(
+					$latestAttempt,
+					$fields,
+					$claims
+				);
 		}
 		$diagnostics = self::shapeDiagnostics(
 			$reconciled,
@@ -292,9 +293,11 @@ final class SalesResearchViewModel
 	}
 
 	/**
-	 * Claims grouped by state, de-duplicated across states by
-	 * field + normalized text (strongest state wins, so a
-	 * verified fact is never also listed as inferred).
+	 * Claims grouped by state, de-duplicated only when the
+	 * canonical field, normalized value and verification
+	 * state all match.  A weaker-state claim is a distinct
+	 * presentation fact: it is never folded into, and its
+	 * provenance never merges into, a stronger-state claim.
 	 */
 	private static function shapeClaims(
 		array $claims,
@@ -314,10 +317,15 @@ final class SalesResearchViewModel
 			$state = self::state(
 				$claim['status'] ?? $claim['state'] ?? null
 			);
-			$field = self::nullableString($claim['field'] ?? null)
-				?? 'general';
-			$key = $field . '|'
-				. SalesResearchIdentity::dedupeKey($text);
+			$field = SalesResearchIdentity::canonicalClaimField(
+				self::nullableString($claim['field'] ?? null),
+				$text
+			);
+			$key = self::factKey(
+				$field,
+				self::claimValueKey($field, $text),
+				$state
+			);
 			$sourceIds = self::resolveSourceIds(
 				$claim,
 				$registerSource,
@@ -334,24 +342,12 @@ final class SalesResearchViewModel
 				'source_ids' => $sourceIds,
 				'attempt' => $attempt
 			];
-			if (!isset($byKey[$key])
-				|| self::STATE_RANK[$state]
-					> self::STATE_RANK[$byKey[$key]['status']]) {
-				if (isset($byKey[$key])) {
-					$shaped['source_ids'] = array_values(array_unique(
-						array_merge(
-							$byKey[$key]['source_ids'],
-							$sourceIds
-						)
-					));
-				}
+			if (!isset($byKey[$key])) {
 				$byKey[$key] = $shaped;
 			} else {
-				$byKey[$key]['source_ids'] = array_values(
-					array_unique(array_merge(
-						$byKey[$key]['source_ids'],
-						$sourceIds
-					))
+				$byKey[$key]['source_ids'] = self::mergeSourceIds(
+					$byKey[$key]['source_ids'],
+					$sourceIds
 				);
 			}
 		}
@@ -366,10 +362,72 @@ final class SalesResearchViewModel
 		'Some proposed claims could not be verified from the evidence and were removed.';
 
 	/**
+	 * Canonical presentation identity of a fact: canonical
+	 * field + normalized value + verification state.  Text
+	 * prefixes are never part of the identity, so distinct
+	 * commercial facts that merely share a prefix (Onelux
+	 * vs Oneluxcar, Santo Domingo vs Santo Domingo Este)
+	 * are always preserved.
+	 */
+	private static function factKey(
+		string $field,
+		string $normalizedValue,
+		string $state
+	): string {
+		$canonical = SalesResearchIdentity::canonicalField($field)
+			?? $field;
+		return $canonical . '|' . $normalizedValue . '|' . $state;
+	}
+
+	/**
+	 * Normalized claim value: a labelled claim for its own
+	 * canonical field ("Verified city: Santo Domingo")
+	 * carries the value after the label; any other claim
+	 * text is the value itself.
+	 */
+	private static function claimValueKey(
+		string $field,
+		string $text
+	): string {
+		if (preg_match(
+			'/^([a-z][a-z ]{0,40})\s*:\s*(.+)$/i',
+			trim($text),
+			$matches
+		) === 1) {
+			$labelField = SalesResearchIdentity::canonicalField(
+				str_replace(
+					' ',
+					'_',
+					mb_strtolower(trim($matches[1]))
+				)
+			);
+			$canonical = SalesResearchIdentity::canonicalField($field)
+				?? $field;
+			if ($labelField !== null && $labelField === $canonical) {
+				return SalesResearchIdentity::dedupeKey($matches[2]);
+			}
+		}
+		return SalesResearchIdentity::dedupeKey($text);
+	}
+
+	private static function mergeSourceIds(
+		array $existing,
+		array $additional
+	): array {
+		return array_values(array_unique(array_merge(
+			$existing,
+			$additional
+		)));
+	}
+
+	/**
 	 * Fold display-redundant claims into the identity field
-	 * they repeat.  Distinct facts are preserved; only the
-	 * presentation list shrinks, source ids merge into the
-	 * field so claim-to-source relationships survive.
+	 * they repeat (same canonical field and normalized
+	 * value).  Provenance merges only when the claim
+	 * independently supports the field value at the same
+	 * verification state: an inferred claim, or a claim
+	 * about another field, never merges its sources into a
+	 * verified field.
 	 */
 	private static function dedupePresentationClaims(
 		array $fields,
@@ -378,8 +436,12 @@ final class SalesResearchViewModel
 		$fieldIndexByKey = [];
 		foreach ($fields as $index => $field) {
 			if (($field['value'] ?? null) !== null) {
-				$fieldIndexByKey[SalesResearchIdentity::dedupeKey(
-					(string)$field['value']
+				$fieldIndexByKey[self::factKey(
+					(string)$field['field'],
+					SalesResearchIdentity::dedupeKey(
+						(string)$field['value']
+					),
+					''
 				)] = $index;
 			}
 		}
@@ -389,26 +451,23 @@ final class SalesResearchViewModel
 				if ($claim['text'] === self::REMOVED_CLAIMS_NOTICE) {
 					continue;
 				}
-				$textKey = SalesResearchIdentity::dedupeKey(
-					$claim['text']
-				);
-				// "Verified city: Santo Domingo" repeats the
-				// city field value after its label.
-				$bareKey = preg_replace(
-					'/^verified [a-z ]+ /',
-					'',
-					$textKey
-				);
-				$match = $fieldIndexByKey[$textKey]
-					?? $fieldIndexByKey[$bareKey]
-					?? null;
-				if ($match !== null && $status !== 'unknown') {
-					$fields[$match]['source_ids'] = array_values(
-						array_unique(array_merge(
-							$fields[$match]['source_ids'],
-							$claim['source_ids']
-						))
-					);
+				$match = $status === 'unknown' ? null
+					: ($fieldIndexByKey[self::factKey(
+						(string)$claim['field'],
+						self::claimValueKey(
+							(string)$claim['field'],
+							(string)$claim['text']
+						),
+						''
+					)] ?? null);
+				if ($match !== null) {
+					if ($status === $fields[$match]['state']) {
+						$fields[$match]['source_ids'] =
+							self::mergeSourceIds(
+								$fields[$match]['source_ids'],
+								$claim['source_ids']
+							);
+					}
 					continue;
 				}
 				$kept[] = $claim;
@@ -420,8 +479,15 @@ final class SalesResearchViewModel
 
 	/**
 	 * The latest attempt must not re-display facts already
-	 * shown in the retained research above it; only what the
-	 * attempt adds (or still cannot confirm) is listed.
+	 * shown in the retained research above it.  A latest
+	 * claim is redundant only when canonical field,
+	 * normalized value and verification state all match a
+	 * shown field or claim; its supporting evidence then
+	 * merges into that shown fact.  Distinct facts sharing
+	 * a text prefix, a value under another field, or the
+	 * same value at a weaker state are preserved as-is.
+	 *
+	 * @return array{0: array, 1: array, 2: array}
 	 */
 	private static function dedupeLatestAttempt(
 		array $latestAttempt,
@@ -429,70 +495,103 @@ final class SalesResearchViewModel
 		array $claims
 	): array {
 		$shown = [];
-		foreach ($fields as $field) {
+		foreach ($fields as $index => $field) {
 			if (($field['value'] ?? null) !== null) {
-				$shown[SalesResearchIdentity::dedupeKey(
-					(string)$field['value']
-				)] = true;
+				$shown[self::factKey(
+					(string)$field['field'],
+					SalesResearchIdentity::dedupeKey(
+						(string)$field['value']
+					),
+					(string)$field['state']
+				)] = ['kind' => 'field', 'index' => $index];
 			}
 		}
-		foreach ($claims as $group) {
-			foreach ($group as $claim) {
-				$shown[SalesResearchIdentity::dedupeKey(
-					$claim['text']
-				)] = true;
+		foreach ($claims as $status => $group) {
+			foreach ($group as $index => $claim) {
+				$key = self::factKey(
+					(string)$claim['field'],
+					self::claimValueKey(
+						(string)$claim['field'],
+						(string)$claim['text']
+					),
+					(string)$status
+				);
+				if (!isset($shown[$key])) {
+					$shown[$key] = [
+						'kind' => 'claim',
+						'status' => (string)$status,
+						'index' => $index
+					];
+				}
 			}
 		}
 		foreach (['verified', 'inferred', 'unknown'] as $status) {
-			$latestAttempt['claims'][$status] = array_values(
-				array_filter(
-					$latestAttempt['claims'][$status] ?? [],
-					static function ($claim) use ($shown) {
-						if ($claim['text']
-							=== self::REMOVED_CLAIMS_NOTICE) {
-							return false;
-						}
-						$key = SalesResearchIdentity::dedupeKey(
-							$claim['text']
+			$kept = [];
+			foreach ($latestAttempt['claims'][$status] ?? [] as $claim) {
+				if ($claim['text'] === self::REMOVED_CLAIMS_NOTICE) {
+					continue;
+				}
+				$key = self::factKey(
+					(string)$claim['field'],
+					self::claimValueKey(
+						(string)$claim['field'],
+						(string)$claim['text']
+					),
+					$status
+				);
+				$target = $shown[$key] ?? null;
+				if ($target === null) {
+					$kept[] = $claim;
+					continue;
+				}
+				if ($target['kind'] === 'field') {
+					$fields[$target['index']]['source_ids'] =
+						self::mergeSourceIds(
+							$fields[$target['index']]['source_ids'],
+							$claim['source_ids']
 						);
-						$bare = preg_replace(
-							'/^verified [a-z ]+ /',
-							'',
-							$key
+				} else {
+					$claims[$target['status']][$target['index']]
+						['source_ids'] = self::mergeSourceIds(
+							$claims[$target['status']]
+								[$target['index']]['source_ids'],
+							$claim['source_ids']
 						);
-						if (isset($shown[$key])
-							|| isset($shown[$bare])) {
-							return false;
-						}
-						// Trading-name alias of the shown
-						// verified name (Onelux vs Oneluxcar)
-						// adds no new fact.
-						foreach (array_keys($shown) as $shownKey) {
-							if ($bare !== ''
-								&& (str_starts_with($shownKey, $bare)
-									|| str_starts_with($bare, $shownKey))
-								&& min(strlen($bare), strlen($shownKey)) >= 4) {
-								return false;
-							}
-						}
-						return true;
-					}
-				)
-			);
+				}
+			}
+			$latestAttempt['claims'][$status] = $kept;
+		}
+		$shownUnknowns = [];
+		foreach ($claims['unknown'] ?? [] as $claim) {
+			$shownUnknowns[self::factKey(
+				(string)$claim['field'],
+				SalesResearchIdentity::dedupeKey(
+					(string)$claim['text']
+				),
+				'unknown'
+			)] = true;
 		}
 		$latestAttempt['unknowns'] = array_values(array_filter(
 			$latestAttempt['unknowns'] ?? [],
-			static function ($unknown) use ($shown) {
+			static function ($unknown) use ($shownUnknowns) {
 				$text = is_array($unknown)
 					? (string)($unknown['text'] ?? '')
 					: (string)$unknown;
-				return $text !== self::REMOVED_CLAIMS_NOTICE
-					&& !isset($shown[
-						SalesResearchIdentity::dedupeKey($text)
-					]);
+				if ($text === self::REMOVED_CLAIMS_NOTICE) {
+					return false;
+				}
+				$key = self::factKey(
+					SalesResearchIdentity::canonicalClaimField(
+						null,
+						$text
+					),
+					SalesResearchIdentity::dedupeKey($text),
+					'unknown'
+				);
+				return !isset($shownUnknowns[$key]);
 			}
 		));
-		return $latestAttempt;
+		return [$latestAttempt, $fields, $claims];
 	}
 
 	private static function shapeLatestAttempt(
