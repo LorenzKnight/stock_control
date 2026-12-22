@@ -287,6 +287,7 @@ class SalesCompanyRepository
 			$sql,
 			"UPDATE sales_companies
 			SET research_status = 'RESEARCHING',
+				research_claim_token = NULL,
 				updated_at = CURRENT_TIMESTAMP
 			WHERE sales_company_id = $1
 			AND (

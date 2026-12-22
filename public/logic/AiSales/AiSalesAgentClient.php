@@ -192,8 +192,40 @@ class AiSalesAgentClient
             $httpCode < 200 ||
             $httpCode >= 300
         ) {
-            throw new \RuntimeException(
-                "AI Sales Agent returned HTTP {$httpCode}."
+            // Preserve structured diagnostics from the
+            // error body (sanitized, secret-free) so async
+            // workers can persist an understandable reason;
+            // the message itself never carries the body.
+            $errorData = json_decode(
+                (string)$response,
+                true
+            );
+            $diagnostics = null;
+            if (is_array($errorData)) {
+                $diagnostics =
+                    SalesResearchDiagnostics::normalize(
+                        $errorData["diagnostics"] ?? null
+                    );
+                if ($diagnostics === null) {
+                    $diagnostics =
+                        SalesResearchDiagnostics::normalize(
+                            array_intersect_key(
+                                $errorData,
+                                array_flip([
+                                    "code",
+                                    "reason_code",
+                                    "reason",
+                                    "message",
+                                    "reasons",
+                                ])
+                            )
+                        );
+                }
+            }
+            throw new AiSalesAgentRequestException(
+                "AI Sales Agent returned HTTP {$httpCode}.",
+                $httpCode,
+                $diagnostics
             );
         }
 
@@ -452,10 +484,33 @@ class AiSalesAgentClient
     }
 
 
+	/**
+	 * Execution profile for asynchronous research-only
+	 * re-runs: the Python agent bounds itself to <= 90s
+	 * under this profile, so the PHP worker timeout is
+	 * 100s (90s of work plus transport slack). The
+	 * synchronous initial workflow sends no profile and
+	 * keeps its 32s cap inside the 52s endpoint budget.
+	 */
+	public const ASYNC_RESEARCH_PROFILE = 'async_research';
+
+	public const ASYNC_RESEARCH_TIMEOUT_SECONDS = 100;
+
 	public function researchCompany(
 		array $company,
-		?int $timeout = null
+		?int $timeout = null,
+		?string $executionProfile = null
 	): array {
+		if (
+			$executionProfile !== null &&
+			$executionProfile !==
+				self::ASYNC_RESEARCH_PROFILE
+		) {
+			throw new \InvalidArgumentException(
+				"Unknown research execution profile."
+			);
+		}
+
 		$companyName =
 			trim(
 				(string)(
@@ -470,6 +525,42 @@ class AiSalesAgentClient
 		}
 
 
+		$payload = $this->researchPayload(
+			$company,
+			$companyName,
+			$executionProfile
+		);
+
+		$data =
+			$this->postJson(
+				$this->resolveEndpointUrl(
+					"research-company"
+				),
+				$payload,
+				$this->researchTimeout(
+					$timeout,
+					$executionProfile
+				)
+			);
+
+
+		return $this->validateResearchResponse(
+			$data
+		);
+	}
+
+
+	/**
+	 * Research request payload. The synchronous initial
+	 * workflow sends no execution_profile (agent default
+	 * sync budgets); the async worker sends
+	 * execution_profile=async_research.
+	 */
+	private function researchPayload(
+		array $company,
+		string $companyName,
+		?string $executionProfile
+	): array {
 		$manuallyVerifiedFields =
 			$company["manually_verified_fields"]
 				?? [];
@@ -543,33 +634,30 @@ class AiSalesAgentClient
 				)
 		];
 
-
-		$data =
-			$this->postJson(
-				$this->resolveEndpointUrl(
-					"research-company"
-				),
-				$payload,
-				// Python bounds research to <= 28s; 32s
-				// adds transport slack and is the hard cap
-				// even if a caller asks for more, so the
-				// synchronous workflow deadline holds.
-				max(
-					1,
-					min(
-						$timeout ??
-						AiSalesWorkflowBudget::RESEARCH_TIMEOUT_SECONDS,
-						AiSalesWorkflowBudget::RESEARCH_TIMEOUT_SECONDS
-					)
-				)
-			);
-
-
-		return $this->validateResearchResponse(
-			$data
-		);
+		if ($executionProfile !== null) {
+			$payload["execution_profile"] =
+				$executionProfile;
+		}
+		return $payload;
 	}
 
+	/**
+	 * Hard timeout cap per profile: 32s synchronous
+	 * (Python <= 28s + slack, inside the 52s endpoint
+	 * budget), 100s async (Python <= 90s + slack). A
+	 * caller asking for more is capped; asking for less
+	 * is honored.
+	 */
+	private function researchTimeout(
+		?int $timeout,
+		?string $executionProfile
+	): int {
+		$cap = $executionProfile ===
+			self::ASYNC_RESEARCH_PROFILE
+			? self::ASYNC_RESEARCH_TIMEOUT_SECONDS
+			: AiSalesWorkflowBudget::RESEARCH_TIMEOUT_SECONDS;
+		return max(1, min($timeout ?? $cap, $cap));
+	}
 
 	/**
 	 * Validate and normalize a research-company response.
@@ -881,8 +969,78 @@ class AiSalesAgentClient
 					$data,
 					"model",
 					255
+				),
+
+			// Structured, sanitized diagnostics (reason
+			// codes/messages, counters, stage notes) or
+			// null for legacy responses that carry none.
+			// An insufficient outcome always gets an
+			// understandable reason, even when the agent
+			// sent no diagnostics at all.
+			"diagnostics" =>
+				$this->researchDiagnostics(
+					$data,
+					$outcome
 				)
 		];
+	}
+
+
+	/**
+	 * Diagnostics from a research response: the structured
+	 * `diagnostics` object when present, otherwise any
+	 * top-level reason carriers, normalized and sanitized.
+	 * INSUFFICIENT_EVIDENCE always yields a reason so the UI
+	 * can explain the outcome; COMPLETED without diagnostics
+	 * stays null (legacy shape).
+	 */
+	private function researchDiagnostics(
+		array $data,
+		string $outcome
+	): ?array {
+		$fallback = $outcome ===
+			"INSUFFICIENT_EVIDENCE"
+			? 'insufficient_evidence'
+			: null;
+		$diagnostics =
+			SalesResearchDiagnostics::normalize(
+				$data["diagnostics"] ?? null,
+				$fallback
+			);
+
+		if ($diagnostics === null) {
+			$diagnostics =
+				SalesResearchDiagnostics::normalize(
+					array_intersect_key(
+						$data,
+						array_flip([
+							"code",
+							"reason_code",
+							"reason",
+							"message",
+							"reasons",
+						])
+					),
+					$fallback
+				);
+		}
+
+		if (
+			$outcome === "INSUFFICIENT_EVIDENCE" &&
+			(
+				$diagnostics === null ||
+				empty($diagnostics["reasons"])
+			)
+		) {
+			$diagnostics = SalesResearchDiagnostics::merge(
+				$diagnostics,
+				SalesResearchDiagnostics::forReason(
+					'insufficient_evidence'
+				)
+			);
+		}
+
+		return $diagnostics;
 	}
 
 

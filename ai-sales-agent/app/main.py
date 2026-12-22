@@ -7,6 +7,7 @@ from fastapi import (
     Header,
     HTTPException,
 )
+from fastapi.responses import JSONResponse
 
 from .company_discovery_service import (
     CompanyDiscoveryService,
@@ -212,6 +213,25 @@ async def research_company(
         )
 
     except Exception as error:
+        diagnostics = getattr(error, "diagnostics", None)
+        if diagnostics is not None:
+            # Secret-free structured diagnostics at the top level of
+            # the error body; the message stays generic and the
+            # failure remains a retryable provider failure.
+            logger.error(
+                "AI Sales research-company failed: %s", type(error).__name__
+            )
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "detail": "AI Sales agent request failed.",
+                    "diagnostics": (
+                        diagnostics.model_dump()
+                        if hasattr(diagnostics, "model_dump")
+                        else diagnostics
+                    ),
+                },
+            )
         raise agent_failure("research-company", error) from None
 
 

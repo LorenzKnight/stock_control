@@ -54,7 +54,8 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 	{
 		$result = pg_query(
 			self::$connection,
-			'TRUNCATE activity_history, sales_discovery_jobs, ' .
+			'TRUNCATE activity_history, sales_research_jobs, ' .
+			'sales_discovery_jobs, ' .
 			'sales_ai_draft_jobs, ' .
 			'sales_message_reads, sales_messages, ' .
 			'sales_activities, sales_conversations, ' .
@@ -453,7 +454,8 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 
 		$dropAiTables = 'DROP TABLE IF EXISTS ' .
-			'sales_discovery_jobs, sales_ai_draft_jobs, ' .
+			'sales_research_jobs, sales_discovery_jobs, ' .
+			'sales_ai_draft_jobs, ' .
 			'sales_message_reads, ' .
 			'sales_messages, sales_activities, ' .
 			'sales_conversations, sales_leads, ' .
@@ -1101,7 +1103,8 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 
 		$dropAiTables = 'DROP TABLE IF EXISTS ' .
-			'sales_discovery_jobs, sales_ai_draft_jobs, ' .
+			'sales_research_jobs, sales_discovery_jobs, ' .
+			'sales_ai_draft_jobs, ' .
 			'sales_message_reads, ' .
 			'sales_messages, sales_activities, ' .
 			'sales_conversations, sales_leads, ' .
@@ -1345,7 +1348,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				file_put_contents(
 					$tree .
 					'/.conf/postgresql/migrations/' .
-					'004_runner_rollback_probe.sql',
+					'005_runner_rollback_probe.sql',
 					"CREATE TABLE runner_rollback_probe " .
 					"(id INTEGER);\nSELECT 1 / 0;\n"
 				);
@@ -1356,7 +1359,8 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		};
 
 		$dropAiTables = 'DROP TABLE IF EXISTS ' .
-			'sales_discovery_jobs, sales_ai_draft_jobs, ' .
+			'sales_research_jobs, sales_discovery_jobs, ' .
+			'sales_ai_draft_jobs, ' .
 			'sales_message_reads, ' .
 			'sales_messages, sales_activities, ' .
 			'sales_conversations, sales_leads, ' .
@@ -1438,6 +1442,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 					'001_ai_sales_p1.sql',
 					'002_ai_sales_discovery_jobs.sql',
 					'003_ai_sales_verified_research.sql',
+					'004_ai_sales_research_jobs.sql',
 				],
 				array_column($rows, 'version')
 			);
@@ -1483,7 +1488,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				'SELECT count(*) FROM schema_migrations'
 			);
 			$this->assertSame(
-				'3',
+				'4',
 				pg_fetch_result($count, 0, 0)
 			);
 			[$exit, $output] = $run($runner, true);
@@ -1524,7 +1529,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$count = pg_query(
 				self::$connection,
 				'SELECT count(*) FROM schema_migrations ' .
-				"WHERE version LIKE '004_%'"
+				"WHERE version LIKE '005_%'"
 			);
 			$this->assertSame(
 				'0',
@@ -1537,7 +1542,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 					'/.conf/postgresql/migrations/' .
 						'001_ai_sales_p1.sql',
 					'/.conf/postgresql/migrations/' .
-						'004_runner_rollback_probe.sql',
+						'005_runner_rollback_probe.sql',
 				] as $file) {
 					if (file_exists($tree . $file)) {
 						unlink($tree . $file);
@@ -7694,6 +7699,1107 @@ WORKER
 			'Slow Co',
 			$row['result_payload']
 		);
+	}
+
+	// ---- Asynchronous research-only re-run jobs ----
+
+	private function seedResearchProspect(): array
+	{
+		$userId = $this->insertReturningId(
+			"INSERT INTO users (name) " .
+			"VALUES ('Research Owner') RETURNING user_id"
+		);
+		$otherId = $this->insertReturningId(
+			"INSERT INTO users (name) " .
+			"VALUES ('Research Other') RETURNING user_id"
+		);
+		$evidence = json_encode([
+			'claims' => [
+				[
+					'field' => 'verified_name',
+					'text' => 'Onelux, S.R.L.',
+					'status' => 'verified',
+					'source_indexes' => [0],
+					'source_urls' => [
+						'https://onelux.example.com/about',
+					],
+					'source_url' =>
+						'https://onelux.example.com/about',
+				],
+			],
+			'unknowns' => [],
+			'evidence' => [
+				[
+					'index' => 0,
+					'url' =>
+						'https://onelux.example.com/about',
+					'source_type' => 'official',
+					'title' => 'About',
+					'page_kind' => 'about',
+					'retrieved' => true,
+					'corroborated' => true,
+					'field' => 'verified_name',
+					'text' => 'Onelux, S.R.L.',
+					'source_url' =>
+						'https://onelux.example.com/about',
+					'domain' => 'onelux.example.com',
+				],
+			],
+			'identity_fields' => [
+				[
+					'field' => 'verified_name',
+					'value' => 'Onelux, S.R.L.',
+					'state' => 'verified',
+					'strength' => 'official',
+					'source_indexes' => [0],
+					'source_urls' => [
+						'https://onelux.example.com/about',
+					],
+				],
+				[
+					'field' => 'city',
+					'value' => 'Santiago',
+					'state' => 'verified',
+					'strength' => 'manual',
+					'source_indexes' => [],
+					'source_urls' => [],
+				],
+			],
+		]);
+		$result = pg_query_params(
+			self::$connection,
+			'INSERT INTO sales_companies (' .
+			'company_name, website, domain, country, ' .
+			'country_code, city, industry, ' .
+			'research_status, research_summary, ' .
+			'verified_name, identity_source, ' .
+			'manually_verified_fields, research_evidence, ' .
+			'research_model, qualification_status, ' .
+			'qualification_score, qualification_level, ' .
+			'qualification_reason, contact_search_status, ' .
+			'created_by) VALUES (' .
+			"'Onelux', 'https://onelux.example.com', " .
+			"'onelux.example.com', 'Dominican Republic', " .
+			"'DO', 'Santiago', 'Lighting', 'COMPLETED', " .
+			"'Previous verified summary.', " .
+			"'Onelux, S.R.L.', 'MANUAL', " .
+			"'[\"city\"]'::jsonb, $1::jsonb, 'research-model-1', " .
+			"'COMPLETED', 88, 'HIGH', 'Strong fit.', " .
+			"'COMPLETED', $2) " .
+			'RETURNING sales_company_id',
+			[$evidence, $userId]
+		);
+		$this->assertNotFalse(
+			$result,
+			pg_last_error(self::$connection)
+		);
+		$companyId = (int)pg_fetch_result($result, 0, 0);
+
+		$contactId = $this->insertReturningId(
+			'INSERT INTO sales_contacts (' .
+			'sales_company_id, first_name, email, ' .
+			'is_primary, created_by) VALUES (' .
+			"{$companyId}, 'Ana', 'ana@onelux.example.com', " .
+			"TRUE, {$userId}) " .
+			'RETURNING sales_contact_id'
+		);
+		$leadId = $this->insertReturningId(
+			'INSERT INTO sales_leads (' .
+			'sales_company_id, primary_contact_id, stage, ' .
+			"score, created_by) VALUES ({$companyId}, " .
+			"{$contactId}, 'CONTACTED', 88, {$userId}) " .
+			'RETURNING sales_lead_id'
+		);
+		$conversationId = $this->insertReturningId(
+			'INSERT INTO sales_conversations (' .
+			"sales_lead_id, channel, status) VALUES " .
+			"({$leadId}, 'EMAIL', 'OPEN') " .
+			'RETURNING conversation_id'
+		);
+		$this->insertReturningId(
+			'INSERT INTO sales_messages (' .
+			'conversation_id, direction, sender_type, ' .
+			"message, status) VALUES ({$conversationId}, " .
+			"'OUTBOUND', 'AI', 'Hello Ana.', 'SENT') " .
+			'RETURNING sales_message_id'
+		);
+
+		return [
+			'user_id' => $userId,
+			'other_id' => $otherId,
+			'company_id' => $companyId,
+		];
+	}
+
+	private function fakeResearchClient(
+		callable $handler
+	): AiSalesAgentClient {
+		return new class($handler) extends AiSalesAgentClient {
+			public array $calls = [];
+
+			public function __construct(
+				private $handler
+			) {
+			}
+
+			public function researchCompany(
+				array $company,
+				?int $timeout = null,
+				?string $executionProfile = null
+			): array {
+				$this->calls[] = [
+					$timeout,
+					$executionProfile,
+				];
+				return ($this->handler)($company);
+			}
+
+			public function qualifyCompany(
+				array $company,
+				?int $timeout = null
+			): array {
+				throw new LogicException(
+					'Research-only job must not qualify.'
+				);
+			}
+
+			public function findCompanyContacts(
+				array $company,
+				?int $timeout = null
+			): array {
+				throw new LogicException(
+					'Research-only job must not search contacts.'
+				);
+			}
+		};
+	}
+
+	private function researchProcessor(
+		AiSalesAgentClient $client,
+		?array &$audit = null
+	): \App\AiSales\SalesResearchJobProcessor {
+		$companies = new SalesCompanyRepository();
+		return new \App\AiSales\SalesResearchJobProcessor(
+			new \App\AiSales\SalesResearchJobRepository(),
+			$companies,
+			new \App\AiSales\SalesCompanyService(
+				$companies
+			),
+			$client,
+			function (...$args) use (&$audit) {
+				$audit[] = $args;
+			}
+		);
+	}
+
+	private function researchCompanyRow(int $companyId): array
+	{
+		$result = pg_query_params(
+			self::$connection,
+			'SELECT * FROM sales_companies ' .
+			'WHERE sales_company_id = $1',
+			[$companyId]
+		);
+		$row = pg_fetch_assoc($result);
+		$this->assertNotFalse($row);
+		return $row;
+	}
+
+	private function downstreamCounts(): array
+	{
+		$counts = [];
+		foreach (
+			[
+				'sales_contacts',
+				'sales_leads',
+				'sales_conversations',
+				'sales_messages',
+			] as $table
+		) {
+			$counts[$table] = (int)pg_fetch_result(
+				pg_query(
+					self::$connection,
+					"SELECT count(*) FROM {$table}"
+				),
+				0,
+				0
+			);
+		}
+		return $counts;
+	}
+
+	public function testResearchJobIdempotencyIsolationAndActiveDedupe(): void
+	{
+		$seed = $this->seedResearchProspect();
+		$repo =
+			new \App\AiSales\SalesResearchJobRepository();
+
+		$job = $repo->enqueue(
+			$seed['user_id'],
+			$seed['company_id'],
+			'research-key-1'
+		);
+		$this->assertTrue($job['created']);
+		$this->assertSame('PENDING', $job['status']);
+		$this->assertSame(
+			'async_research',
+			$job['request_payload']['execution_profile']
+		);
+		$this->assertTrue(
+			$job['request_payload']['research_only']
+		);
+
+		// Idempotent replay returns the same job.
+		$again = $repo->enqueue(
+			$seed['user_id'],
+			$seed['company_id'],
+			'research-key-1'
+		);
+		$this->assertFalse($again['created']);
+		$this->assertSame(
+			$job['sales_research_job_id'],
+			$again['sales_research_job_id']
+		);
+
+		// Duplicate click with a fresh key returns the
+		// active job instead of queueing a second run.
+		$duplicate = $repo->enqueue(
+			$seed['user_id'],
+			$seed['company_id'],
+			'research-key-2'
+		);
+		$this->assertFalse($duplicate['created']);
+		$this->assertSame(
+			$job['sales_research_job_id'],
+			$duplicate['sales_research_job_id']
+		);
+
+		// Same key, different company: 409 mismatch.
+		$otherCompanyId = $this->insertReturningId(
+			"INSERT INTO sales_companies (company_name, " .
+			"research_status) VALUES ('Other Co', " .
+			"'COMPLETED') RETURNING sales_company_id"
+		);
+		try {
+			$repo->enqueue(
+				$seed['user_id'],
+				$otherCompanyId,
+				'research-key-1'
+			);
+			$this->fail('Payload mismatch must be rejected.');
+		} catch (DomainException $error) {
+			$this->assertSame(409, $error->getCode());
+		}
+
+		// Cross-account: the active job blocks another
+		// user with a generic 409, and reads are invisible.
+		try {
+			$repo->enqueue(
+				$seed['other_id'],
+				$seed['company_id'],
+				'research-key-other'
+			);
+			$this->fail('Active job must block other users.');
+		} catch (DomainException $error) {
+			$this->assertSame(409, $error->getCode());
+			$this->assertStringNotContainsString(
+				(string)$job['sales_research_job_id'],
+				$error->getMessage()
+			);
+		}
+		$this->assertNull(
+			$repo->findForUser(
+				$job['sales_research_job_id'],
+				$seed['other_id']
+			)
+		);
+		$this->assertNull(
+			$repo->findLatestForUserCompany(
+				$seed['other_id'],
+				$seed['company_id']
+			)
+		);
+		$this->assertSame(
+			$job['sales_research_job_id'],
+			$repo->findLatestForUserCompany(
+				$seed['user_id'],
+				$seed['company_id']
+			)['sales_research_job_id']
+		);
+
+		$count = (int)pg_fetch_result(
+			pg_query(
+				self::$connection,
+				'SELECT count(*) FROM sales_research_jobs'
+			),
+			0,
+			0
+		);
+		$this->assertSame(1, $count);
+	}
+
+	public function testResearchProcessorInsufficientPreservesEverything(): void
+	{
+		$seed = $this->seedResearchProspect();
+		$before = $this->downstreamCounts();
+		$repo =
+			new \App\AiSales\SalesResearchJobRepository();
+		$job = $repo->enqueue(
+			$seed['user_id'],
+			$seed['company_id'],
+			'research-insufficient-1'
+		);
+
+		$client = $this->fakeResearchClient(
+			fn(array $company) => [
+				'outcome' => 'INSUFFICIENT_EVIDENCE',
+				'summary' => null,
+				'claims' => [],
+				'unknowns' => ['Legal identity'],
+				'evidence' => [],
+				'sources' => [],
+				'model' => 'research-model-2',
+				'diagnostics' => [
+					'execution_profile' =>
+						'async_research',
+					'total_budget_seconds' => 90.0,
+					'retrieved_count' => 9,
+					'accepted_evidence_count' => 0,
+					'rejected_count' => 9,
+					'events' => [
+						[
+							'stage' =>
+								'evidence_validation',
+							'status' => 'rejected',
+							'code' =>
+								'no_accepted_evidence',
+							'count' => 9,
+						],
+					],
+				],
+			]
+		);
+		$audit = [];
+		$stats = $this->researchProcessor(
+			$client,
+			$audit
+		)->process(5);
+
+		$this->assertSame(
+			[[100, 'async_research']],
+			$client->calls,
+			'Worker timeout is 100s with async profile.'
+		);
+		$this->assertSame(1, $stats['completed']);
+		$this->assertSame(
+			1,
+			$stats['insufficient_evidence']
+		);
+		$this->assertSame(0, $stats['failed']);
+		$this->assertCount(1, $audit);
+
+		$done = $repo->findForUser(
+			$job['sales_research_job_id'],
+			$seed['user_id']
+		);
+		$this->assertSame('COMPLETED', $done['status']);
+		$this->assertSame(
+			'INSUFFICIENT_EVIDENCE',
+			$done['outcome']
+		);
+		$this->assertSame(
+			9,
+			$done['diagnostics']['retrieved_count']
+		);
+		$this->assertContains(
+			'no_accepted_evidence',
+			array_column(
+				$done['diagnostics']['reasons'],
+				'code'
+			)
+		);
+		$this->assertNull($done['claim_token']);
+
+		$company = $this->researchCompanyRow(
+			$seed['company_id']
+		);
+		$this->assertSame(
+			'INSUFFICIENT_EVIDENCE',
+			$company['research_status']
+		);
+		// Historical/manual/scores preserved.
+		$this->assertSame(
+			'Previous verified summary.',
+			$company['research_summary']
+		);
+		$this->assertSame(
+			'Onelux, S.R.L.',
+			$company['verified_name']
+		);
+		$this->assertSame('Santiago', $company['city']);
+		$this->assertSame(
+			'88',
+			(string)$company['qualification_score']
+		);
+		$this->assertSame(
+			'HIGH',
+			$company['qualification_level']
+		);
+		$this->assertNull(
+			$company['research_claim_token']
+		);
+		$evidence = json_decode(
+			$company['research_evidence'],
+			true
+		);
+		$this->assertSame(
+			'Onelux, S.R.L.',
+			$evidence['claims'][0]['text'],
+			'Previous verified evidence stays on top.'
+		);
+		$this->assertSame(
+			['Legal identity'],
+			$evidence['latest_attempt']['unknowns']
+		);
+		$this->assertSame(
+			9,
+			$evidence['latest_attempt']['diagnostics']
+				['retrieved_count']
+		);
+		$this->assertSame(
+			$before,
+			$this->downstreamCounts(),
+			'No downstream records created or removed.'
+		);
+
+		// A second worker run is a no-op (no duplicate
+		// audit, no re-research).
+		$this->researchProcessor($client, $audit)
+			->process(5);
+		$this->assertCount(1, $audit);
+		$this->assertCount(1, $client->calls);
+	}
+
+	public function testResearchProcessorCompletedPreservesManualFields(): void
+	{
+		$seed = $this->seedResearchProspect();
+		$before = $this->downstreamCounts();
+		$repo =
+			new \App\AiSales\SalesResearchJobRepository();
+		$repo->enqueue(
+			$seed['user_id'],
+			$seed['company_id'],
+			'research-completed-1'
+		);
+
+		$client = $this->fakeResearchClient(
+			fn(array $company) => [
+				'outcome' => 'COMPLETED',
+				'summary' => 'Fresh verified summary.',
+				'verified_name' => 'Onelux, S.R.L.',
+				'country' => 'Dominican Republic',
+				'country_code' => 'DO',
+				// Manual city must win over this.
+				'city' => 'Santo Domingo',
+				'industry' => 'Lighting',
+				'claims' => [],
+				'unknowns' => [],
+				'evidence' => [],
+				'sources' => [
+					'https://onelux.example.com/about',
+				],
+				'model' => 'research-model-2',
+				'diagnostics' => [
+					'execution_profile' =>
+						'async_research',
+					'retrieved_count' => 4,
+					'accepted_evidence_count' => 3,
+				],
+			]
+		);
+		$stats = $this->researchProcessor($client)
+			->process(5);
+		$this->assertSame(1, $stats['completed']);
+		$this->assertSame(
+			0,
+			$stats['insufficient_evidence']
+		);
+
+		$company = $this->researchCompanyRow(
+			$seed['company_id']
+		);
+		$this->assertSame(
+			'COMPLETED',
+			$company['research_status']
+		);
+		$this->assertSame(
+			'Fresh verified summary.',
+			$company['research_summary']
+		);
+		$this->assertSame(
+			'Santiago',
+			$company['city'],
+			'Manually verified city is never overwritten.'
+		);
+		$this->assertSame(
+			'88',
+			(string)$company['qualification_score'],
+			'Scores are not recomputed by a re-run.'
+		);
+		$evidence = json_decode(
+			$company['research_evidence'],
+			true
+		);
+		$this->assertSame(
+			4,
+			$evidence['diagnostics']['retrieved_count']
+		);
+		$this->assertSame(
+			$before,
+			$this->downstreamCounts()
+		);
+	}
+
+	public function testResearchJobRetriesRestoreStatusThenFailTerminally(): void
+	{
+		$seed = $this->seedResearchProspect();
+		$repo =
+			new \App\AiSales\SalesResearchJobRepository();
+		$job = $repo->enqueue(
+			$seed['user_id'],
+			$seed['company_id'],
+			'research-timeout-1'
+		);
+		$client = $this->fakeResearchClient(
+			function (array $company) {
+				throw new \App\AiSales\AiSalesAgentTimeoutException(
+					'timed out after 100s'
+				);
+			}
+		);
+		$processor = $this->researchProcessor($client);
+
+		$stats = $processor->process(5);
+		$this->assertSame(1, $stats['retried']);
+		$row = $repo->findForUser(
+			$job['sales_research_job_id'],
+			$seed['user_id']
+		);
+		$this->assertSame('PENDING', $row['status']);
+		$this->assertSame(1, $row['attempts']);
+		$this->assertSame(
+			'research_timeout',
+			$row['diagnostics']['reasons'][0]['code']
+		);
+		$company = $this->researchCompanyRow(
+			$seed['company_id']
+		);
+		$this->assertSame(
+			'COMPLETED',
+			$company['research_status'],
+			'Pre-run status restored between attempts.'
+		);
+		$this->assertSame(
+			'Previous verified summary.',
+			$company['research_summary']
+		);
+		$this->assertNull(
+			$company['research_claim_token']
+		);
+
+		// Backoff gate: not due yet, worker finds nothing.
+		$stats = $processor->process(5);
+		$this->assertSame(0, $stats['claimed']);
+
+		for ($attempt = 2; $attempt <= 3; $attempt++) {
+			pg_query_params(
+				self::$connection,
+				'UPDATE sales_research_jobs SET ' .
+				'next_attempt_at = CURRENT_TIMESTAMP ' .
+				'WHERE sales_research_job_id = $1',
+				[$job['sales_research_job_id']]
+			);
+			$processor->process(5);
+		}
+		$row = $repo->findForUser(
+			$job['sales_research_job_id'],
+			$seed['user_id']
+		);
+		$this->assertSame('FAILED', $row['status']);
+		$this->assertSame(3, $row['attempts']);
+		$this->assertNull($row['outcome']);
+		$view =
+			\App\AiSales\SalesResearchJobRepository::publicView(
+				$row
+			);
+		$this->assertStringContainsString(
+			'timed out',
+			$view['error']
+		);
+		$company = $this->researchCompanyRow(
+			$seed['company_id']
+		);
+		$this->assertSame(
+			'COMPLETED',
+			$company['research_status'],
+			'Terminal failure keeps previous outcome visible.'
+		);
+	}
+
+	public function testResearchJobBusyCompanyDefersWithoutAttempt(): void
+	{
+		$seed = $this->seedResearchProspect();
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_companies SET ' .
+			"qualification_status = 'QUALIFYING', " .
+			'updated_at = CURRENT_TIMESTAMP ' .
+			'WHERE sales_company_id = $1',
+			[$seed['company_id']]
+		);
+		$repo =
+			new \App\AiSales\SalesResearchJobRepository();
+		$job = $repo->enqueue(
+			$seed['user_id'],
+			$seed['company_id'],
+			'research-busy-1'
+		);
+		$client = $this->fakeResearchClient(
+			fn(array $company) => [
+				'outcome' => 'COMPLETED',
+				'summary' => 'Summary.',
+				'claims' => [],
+				'unknowns' => [],
+				'evidence' => [],
+				'sources' => [],
+			]
+		);
+		$processor = $this->researchProcessor($client);
+
+		$stats = $processor->process(5);
+		$this->assertSame(1, $stats['deferred']);
+		$this->assertCount(0, $client->calls);
+		$row = $repo->findForUser(
+			$job['sales_research_job_id'],
+			$seed['user_id']
+		);
+		$this->assertSame('PENDING', $row['status']);
+		$this->assertSame(
+			0,
+			$row['attempts'],
+			'Busy deferral consumes no attempt.'
+		);
+		$this->assertSame(
+			'company_busy',
+			$row['diagnostics']['reasons'][0]['code']
+		);
+
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_companies SET ' .
+			"qualification_status = 'COMPLETED' " .
+			'WHERE sales_company_id = $1',
+			[$seed['company_id']]
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_research_jobs SET ' .
+			'next_attempt_at = CURRENT_TIMESTAMP ' .
+			'WHERE sales_research_job_id = $1',
+			[$job['sales_research_job_id']]
+		);
+		$stats = $processor->process(5);
+		$this->assertSame(1, $stats['completed']);
+	}
+
+	public function testResearchJobStaleRecoveryAndFencing(): void
+	{
+		$seed = $this->seedResearchProspect();
+		$repo =
+			new \App\AiSales\SalesResearchJobRepository();
+		$job = $repo->enqueue(
+			$seed['user_id'],
+			$seed['company_id'],
+			'research-stale-1'
+		);
+		$jobId = $job['sales_research_job_id'];
+
+		$claimed = $repo->claimNext('token-a');
+		$this->assertSame(
+			$jobId,
+			$claimed['sales_research_job_id']
+		);
+		$this->assertNull(
+			$repo->claimNext('token-b'),
+			'Second worker must not claim the same job.'
+		);
+		$company = $repo->claimCompany($jobId, 'token-a');
+		$this->assertNotNull($company);
+		$this->assertSame(
+			'COMPLETED',
+			$company['previous_research_status']
+		);
+		$row = $this->researchCompanyRow(
+			$seed['company_id']
+		);
+		$this->assertSame(
+			'RESEARCHING',
+			$row['research_status']
+		);
+		$this->assertSame(
+			'token-a',
+			$row['research_claim_token']
+		);
+
+		// Simulate a crashed worker: claim and company
+		// both look abandoned.
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_research_jobs SET claimed_at = ' .
+			"CURRENT_TIMESTAMP - INTERVAL '2 hours' " .
+			'WHERE sales_research_job_id = $1',
+			[$jobId]
+		);
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_companies SET updated_at = ' .
+			"CURRENT_TIMESTAMP - INTERVAL '2 hours' " .
+			'WHERE sales_company_id = $1',
+			[$seed['company_id']]
+		);
+		$this->assertSame(1, $repo->recoverAbandoned());
+		$recovered = $repo->findForUser(
+			$jobId,
+			$seed['user_id']
+		);
+		$this->assertSame('PENDING', $recovered['status']);
+		$this->assertSame(1, $recovered['attempts']);
+		$this->assertSame(
+			'worker_interrupted',
+			$recovered['diagnostics']['reasons'][0]['code']
+		);
+		$row = $this->researchCompanyRow(
+			$seed['company_id']
+		);
+		$this->assertSame(
+			'COMPLETED',
+			$row['research_status'],
+			'Recovery restores the pre-run status.'
+		);
+		$this->assertNull($row['research_claim_token']);
+
+		// The crashed worker is fenced out of every
+		// transition.
+		$persisted = false;
+		$this->assertFalse(
+			$repo->finalize(
+				$jobId,
+				'token-a',
+				'COMPLETED',
+				null,
+				function () use (&$persisted) {
+					$persisted = true;
+				}
+			)
+		);
+		$this->assertFalse($persisted);
+		$this->assertNull(
+			$repo->recordFailure(
+				$jobId,
+				'token-a',
+				'late failure'
+			)
+		);
+		$this->assertNull(
+			$repo->claimCompany($jobId, 'token-a')
+		);
+
+		// A new worker claims and finalizes; the old
+		// token stays fenced afterwards.
+		$repo->claimNext('token-b');
+		$this->assertNotNull(
+			$repo->claimCompany($jobId, 'token-b')
+		);
+		$this->assertTrue(
+			$repo->finalize(
+				$jobId,
+				'token-b',
+				'INSUFFICIENT_EVIDENCE',
+				\App\AiSales\SalesResearchDiagnostics::forReason(
+					'insufficient_evidence'
+				),
+				function (array $locked) use ($seed) {
+					$companies =
+						new SalesCompanyRepository();
+					(new \App\AiSales\SalesCompanyService(
+						$companies
+					))->completeResearch(
+						$seed['company_id'],
+						$locked,
+						[
+							'outcome' =>
+								'INSUFFICIENT_EVIDENCE',
+							'summary' => null,
+							'claims' => [],
+							'unknowns' => ['Identity'],
+							'evidence' => [],
+							'sources' => [],
+						]
+					);
+				}
+			)
+		);
+		$done = $repo->findForUser(
+			$jobId,
+			$seed['user_id']
+		);
+		$this->assertSame('COMPLETED', $done['status']);
+		$this->assertSame(
+			'INSUFFICIENT_EVIDENCE',
+			$done['outcome']
+		);
+		$this->assertFalse(
+			$repo->finalize(
+				$jobId,
+				'token-a',
+				'COMPLETED',
+				null,
+				function () use (&$persisted) {
+					$persisted = true;
+				}
+			)
+		);
+		$this->assertFalse($persisted);
+	}
+
+	public function testResearchConcurrentClaimIndependentConnections(): void
+	{
+		$seed = $this->seedResearchProspect();
+		$repo =
+			new \App\AiSales\SalesResearchJobRepository();
+		$job = $repo->enqueue(
+			$seed['user_id'],
+			$seed['company_id'],
+			'research-concurrent-1'
+		);
+		$first = self::connect();
+		$second = self::connect();
+		try {
+			$firstPid = pg_fetch_result(
+				pg_query($first, 'SELECT pg_backend_pid()'),
+				0,
+				0
+			);
+			$secondPid = pg_fetch_result(
+				pg_query($second, 'SELECT pg_backend_pid()'),
+				0,
+				0
+			);
+			$this->assertNotSame($firstPid, $secondPid);
+			pg_query($first, 'BEGIN');
+			pg_query_params(
+				$first,
+				'SELECT sales_research_job_id ' .
+				'FROM sales_research_jobs ' .
+				'WHERE sales_research_job_id = $1 ' .
+				'FOR UPDATE',
+				[$job['sales_research_job_id']]
+			);
+			$secondRepo =
+				new \App\AiSales\SalesResearchJobRepository(
+					$second
+				);
+			$this->assertNull(
+				$secondRepo->claimNext('token-second'),
+				'Locked job must be skipped, not claimed twice.'
+			);
+			pg_query($first, 'ROLLBACK');
+			$claimed =
+				$secondRepo->claimNext('token-second');
+			$this->assertSame(
+				$job['sales_research_job_id'],
+				$claimed['sales_research_job_id']
+			);
+			$firstRepo =
+				new \App\AiSales\SalesResearchJobRepository(
+					$first
+				);
+			$this->assertNull(
+				$firstRepo->claimNext('token-first')
+			);
+		} finally {
+			@pg_query($first, 'ROLLBACK');
+			pg_close($first);
+			pg_close($second);
+		}
+	}
+
+	public function testResearchDefinitiveFailureKeepsDiagnostics(): void
+	{
+		$seed = $this->seedResearchProspect();
+		$repo =
+			new \App\AiSales\SalesResearchJobRepository();
+		$job = $repo->enqueue(
+			$seed['user_id'],
+			$seed['company_id'],
+			'research-definitive-1'
+		);
+		$client = $this->fakeResearchClient(
+			function (array $company) {
+				throw new \App\AiSales\AiSalesAgentRequestException(
+					'AI Sales Agent returned HTTP 422.',
+					422,
+					[
+						'reasons' => [
+							[
+								'code' =>
+									'invalid_company',
+								'message' =>
+									'Company data invalid.',
+							],
+						],
+					]
+				);
+			}
+		);
+		$stats = $this->researchProcessor($client)
+			->process(5);
+		$this->assertSame(1, $stats['failed']);
+		$row = $repo->findForUser(
+			$job['sales_research_job_id'],
+			$seed['user_id']
+		);
+		$this->assertSame('FAILED', $row['status']);
+		$this->assertSame(1, $row['attempts']);
+		$this->assertSame(
+			422,
+			$row['diagnostics']['http_status']
+		);
+		$this->assertContains(
+			'invalid_company',
+			array_column(
+				$row['diagnostics']['reasons'],
+				'code'
+			)
+		);
+		$company = $this->researchCompanyRow(
+			$seed['company_id']
+		);
+		$this->assertSame(
+			'COMPLETED',
+			$company['research_status']
+		);
+	}
+
+	public function testMigration004UpgradesAndConvergesWithDump(): void
+	{
+		$migration = file_get_contents(
+			dirname(__DIR__, 3) .
+			'/.conf/postgresql/migrations/' .
+			'004_ai_sales_research_jobs.sql'
+		);
+		$this->assertNotFalse($migration);
+
+		try {
+			// Simulate a pre-004 database.
+			$this->assertNotFalse(pg_query(
+				self::$connection,
+				'DROP TABLE IF EXISTS ' .
+				'sales_research_jobs CASCADE'
+			));
+			$this->assertNotFalse(pg_query(
+				self::$connection,
+				'ALTER TABLE sales_companies ' .
+				'DROP COLUMN IF EXISTS ' .
+				'research_claim_token'
+			));
+
+			$this->assertNotFalse(
+				pg_query(self::$connection, $migration),
+				pg_last_error(self::$connection)
+			);
+			// Idempotent re-run.
+			$this->assertNotFalse(
+				pg_query(self::$connection, $migration),
+				pg_last_error(self::$connection)
+			);
+
+			$exists = pg_query(
+				self::$connection,
+				"SELECT to_regclass(" .
+				"'public.sales_research_jobs') IS NOT NULL"
+			);
+			$this->assertSame(
+				't',
+				pg_fetch_result($exists, 0, 0)
+			);
+			$column = pg_query(
+				self::$connection,
+				'SELECT data_type, character_maximum_length ' .
+				'FROM information_schema.columns WHERE ' .
+				"table_name = 'sales_companies' AND " .
+				"column_name = 'research_claim_token'"
+			);
+			$columnRow = pg_fetch_assoc($column);
+			$this->assertSame(
+				'character varying',
+				$columnRow['data_type']
+			);
+			$this->assertSame(
+				'64',
+				(string)$columnRow[
+					'character_maximum_length'
+				]
+			);
+			$index = pg_query(
+				self::$connection,
+				'SELECT indexname FROM pg_indexes WHERE ' .
+				"indexname = " .
+				"'uq_sales_research_jobs_active_company'"
+			);
+			$this->assertSame(1, pg_num_rows($index));
+
+			// Invariants: outcome only on COMPLETED,
+			// claim_token only while PROCESSING.
+			$userId = $this->insertReturningId(
+				"INSERT INTO users (name) VALUES " .
+				"('Migration 004') RETURNING user_id"
+			);
+			$companyId = $this->insertReturningId(
+				'INSERT INTO sales_companies ' .
+				"(company_name) VALUES ('Migration Co') " .
+				'RETURNING sales_company_id'
+			);
+			$badOutcome = @pg_query_params(
+				self::$connection,
+				'INSERT INTO sales_research_jobs (' .
+				'user_id, sales_company_id, request_key, ' .
+				'request_payload, status, outcome) ' .
+				"VALUES ($1, $2, 'bad-outcome-1', " .
+				"'{}'::jsonb, 'PENDING', 'COMPLETED')",
+				[$userId, $companyId]
+			);
+			$this->assertFalse($badOutcome);
+			$badClaim = @pg_query_params(
+				self::$connection,
+				'INSERT INTO sales_research_jobs (' .
+				'user_id, sales_company_id, request_key, ' .
+				'request_payload, status, claim_token) ' .
+				"VALUES ($1, $2, 'bad-claim-1', " .
+				"'{}'::jsonb, 'PENDING', 'token')",
+				[$userId, $companyId]
+			);
+			$this->assertFalse($badClaim);
+		} finally {
+			// Restore the dump schema for remaining tests.
+			$dump = file_get_contents(
+				dirname(__DIR__, 3) .
+				'/.conf/postgresql/postgresql-dump.sql'
+			);
+			if ($dump !== false) {
+				pg_query(self::$connection, $dump);
+			}
+		}
 	}
 
 }

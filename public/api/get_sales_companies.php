@@ -66,6 +66,13 @@ try {
 		"start_research" => tr("ai_sales_start_research", "start_research"),
 		"researching" => tr("ai_sales_researching", "researching"),
 		"research_failed" => tr("ai_sales_research_failed", "research_failed"),
+		"research_queued" => tr("ai_sales_research_queued", "research_queued"),
+		"research_retrying" => tr("ai_sales_research_retrying", "research_retrying"),
+		"research_diagnostics" => tr("ai_sales_research_diagnostics", "research_diagnostics"),
+		"research_job_failed" => tr("ai_sales_research_job_failed", "research_job_failed"),
+		"research_queue_failed" => tr("ai_sales_research_queue_failed", "research_queue_failed"),
+		"research_connection_retry" => tr("ai_sales_research_connection_retry", "research_connection_retry"),
+		"research_session_expired" => tr("ai_sales_research_session_expired", "research_session_expired"),
 		"cancel" => tr("ai_sales_cancel", "cancel")
 		]
 	];

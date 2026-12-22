@@ -110,7 +110,14 @@ class BraveSearchProvider(
             remaining = deadline - self._clock()
             if remaining <= 0:
                 raise RuntimeError("Brave Search API request timed out.")
-            attempt_timeout = min(self.attempt_timeout_seconds, remaining)
+            # Per-attempt cap scales with the caller's global budget:
+            # sync evidence (12s) keeps the 8s cap, async evidence
+            # (45s) allows up to 15s per attempt.  Attempts/backoff
+            # still draw on the one deadline.
+            attempt_cap = min(
+                15.0, max(self.attempt_timeout_seconds, budget / 3.0)
+            )
+            attempt_timeout = min(attempt_cap, remaining)
             try:
                 async with httpx.AsyncClient(timeout=attempt_timeout) as client:
                     response = await asyncio.wait_for(

@@ -122,6 +122,12 @@ class CompanyAnalysisResponse(BaseModel):
     ]
 
 
+ResearchExecutionProfile = Literal[
+    "sync",
+    "async_research",
+]
+
+
 class CompanyResearchRequest(BaseModel):
     name: str = Field(
         min_length=1
@@ -142,6 +148,35 @@ class CompanyResearchRequest(BaseModel):
     manually_verified_fields: list[str] = Field(
         default_factory=list
     )
+
+    # Explicit execution-budget profile.  Omitted/"sync" preserves the
+    # initial synchronous budgets (12s evidence / 28s total in Python);
+    # "async_research" is for the asynchronous research-only worker
+    # (45s evidence / 90s total).  ``research_execution_mode`` is an
+    # accepted alias ("sync" | "async") so the PHP worker can use the
+    # mode wording; when both are sent they must agree (see validator).
+    execution_profile: ResearchExecutionProfile = "sync"
+    research_execution_mode: Literal["sync", "async"] | None = None
+
+    @model_validator(mode="after")
+    def _resolve_execution_profile(self) -> "CompanyResearchRequest":
+        if self.research_execution_mode is not None:
+            alias_profile = (
+                "async_research"
+                if self.research_execution_mode == "async"
+                else "sync"
+            )
+            # An explicitly sent execution_profile that disagrees with
+            # the alias is a contract error, never a silent choice.
+            if (
+                "execution_profile" in self.model_fields_set
+                and self.execution_profile != alias_profile
+            ):
+                raise ValueError(
+                    "execution_profile and research_execution_mode disagree"
+                )
+            self.execution_profile = alias_profile
+        return self
 
 
 ResearchStatus = Literal[
@@ -381,6 +416,82 @@ class CompanyResearchAnalysis(BaseModel):
         return self
 
 
+DiagnosticStage = Literal[
+    "dns",
+    "ssrf_validation",
+    "tls",
+    "robots",
+    "redirects",
+    "http",
+    "parsing",
+    "extraction",
+    "evidence_validation",
+    "ai",
+    "budget",
+]
+
+DiagnosticStatus = Literal[
+    "ok",
+    "partial",
+    "failed",
+    "rejected",
+    "timeout",
+    "skipped",
+]
+
+
+class CompanyResearchDiagnosticEvent(BaseModel):
+    """One sanitised diagnostic event.
+
+    Only controlled codes, counts, durations, an HTTP status and a page
+    kind are carried -- never raw page/search/AI content, headers,
+    credentials, tokens, IP addresses or exception messages.
+    """
+
+    stage: DiagnosticStage
+    status: DiagnosticStatus
+    code: str = Field(default="ok", pattern=r"^[a-z0-9_]+$")
+    duration_ms: float = Field(default=0.0, ge=0)
+    count: int = Field(default=0, ge=0)
+    retrieved_count: int = Field(default=0, ge=0)
+    rejected_count: int = Field(default=0, ge=0)
+    http_status: int | None = Field(default=None, ge=100, le=599)
+    page_kind: Literal["homepage", "about", "contact", "search_result", "robots"] | None = None
+
+
+class CompanyResearchDiagnosticStageSummary(BaseModel):
+    """Aggregate of every event for one stage (all stages always present)."""
+
+    stage: DiagnosticStage
+    status: DiagnosticStatus = "skipped"
+    duration_ms: float = Field(default=0.0, ge=0)
+    event_count: int = Field(default=0, ge=0)
+    retrieved_count: int = Field(default=0, ge=0)
+    rejected_count: int = Field(default=0, ge=0)
+    codes: list[str] = Field(default_factory=list)
+
+
+class CompanyResearchDiagnostics(BaseModel):
+    """Structured, secret-free research diagnostics for persistence/UI."""
+
+    execution_profile: ResearchExecutionProfile = "sync"
+    evidence_budget_seconds: float = Field(default=12.0, ge=0)
+    total_budget_seconds: float = Field(default=28.0, ge=0)
+    ai_budget_seconds: float = Field(default=0.0, ge=0)
+    elapsed_ms: float = Field(default=0.0, ge=0)
+    evidence_elapsed_ms: float = Field(default=0.0, ge=0)
+    ai_elapsed_ms: float = Field(default=0.0, ge=0)
+    retrieved_count: int = Field(default=0, ge=0)
+    accepted_evidence_count: int = Field(default=0, ge=0)
+    rejected_count: int = Field(default=0, ge=0)
+    stages: list[CompanyResearchDiagnosticStageSummary] = Field(
+        default_factory=list
+    )
+    events: list[CompanyResearchDiagnosticEvent] = Field(
+        default_factory=list
+    )
+
+
 class CompanyResearchResponse(BaseModel):
     """Verified research result.
 
@@ -456,6 +567,10 @@ class CompanyResearchResponse(BaseModel):
 
     retrieval_failures: list[str] = Field(
         default_factory=list
+    )
+
+    diagnostics: CompanyResearchDiagnostics = Field(
+        default_factory=CompanyResearchDiagnostics
     )
 
     model: str = ""
