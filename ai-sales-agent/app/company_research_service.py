@@ -11,16 +11,25 @@ Evidence policy
   with official evidence, or a second independent source.  Unrelated
   results (similar names, other countries) are rejected before the LLM
   ever sees them.
-* If neither official evidence nor at least two corroborated external
-  sources exist, the result is an explicit ``INSUFFICIENT_EVIDENCE``
-  outcome with a null summary and no sources -- nothing is fabricated and
-  the LLM is not even called.
+* Source trust is separate from identity/claim verification.  The
+  pre-AI gate only asks whether safely retrieved *relevant* content
+  exists -- official pages from the domain the record itself supplied
+  (brand/legal/trading/domain aliases, aggregate text across pages,
+  unresolved fields allowed), relevant official snippets, or at least
+  two corroborated external sources.  It never requires a complete
+  profile (exact legal name, country, city and activity) before the
+  LLM runs; that was discarding accepted official evidence as
+  ``INSUFFICIENT_EVIDENCE`` with the AI never started.  Parked,
+  placeholder, unrelated or merely ambiguous content still stops the
+  run, with the exact gate condition in diagnostics.
 * After the LLM responds, every verified field (name, country,
   country_code, city, activity), the summary/description and each claim
   are validated deterministically against the evidence text.  Unsupported
-  values are dropped (and recorded as unknowns); if the core
-  name/activity/summary cannot be supported, the outcome is downgraded to
-  ``INSUFFICIENT_EVIDENCE``.
+  values are dropped (and recorded as unknowns); supported fields and
+  claims survive as a partial verified profile when other fields stay
+  unresolved, and only when no supported summary plus name-or-activity
+  core remains is the outcome downgraded to
+  ``INSUFFICIENT_EVIDENCE`` (supported partial claims still retained).
 * All external content is untrusted data: it is sanitised for prompt
   injection, delimited, and the model is instructed never to follow
   instructions contained in it.
@@ -42,6 +51,7 @@ from .company_research_validation import (
     COUNTRY_NAME_BY_CODE,
     compact,
     content_tokens,
+    core_name_tokens,
     country_code_for,
     country_supported,
     detect_country,
@@ -49,8 +59,10 @@ from .company_research_validation import (
     distinctive_name_tokens,
     fold_text,
     mentions_other_country,
-    name_matches_text,
+    name_alias_match,
+    name_alias_supported,
     name_supported,
+    names_alias_related,
     overlap_ratio,
     phrase_supported,
     tokens_equivalent,
@@ -59,6 +71,7 @@ from .company_research_validation import (
 from .official_website import (
     OfficialWebsiteRetriever,
     RetrievalResult,
+    contains_injection_attempt,
     normalise_start_url,
     official_host_variants,
     parse_public_url,
@@ -121,6 +134,11 @@ class _Evidence:
     page_kind: str
     retrieved: bool
     corroborated: bool
+    # exact | alias | ambiguous | None: how this source relates to
+    # the hinted name/domain.  Source trust (official vs external)
+    # is separate; an official source may be accepted with identity
+    # still unresolved (None) for post-AI claim validation.
+    alias_match: str | None = None
 
     @property
     def is_official(self) -> bool:
@@ -176,6 +194,17 @@ class _DiagnosticsCollector:
         self.retryable = False
         self.failure_class: str | None = None
         self.failure_code: str | None = None
+        # Exact pre-AI gate condition, source-vs-claim counts and the
+        # AI lifecycle, mirrored into the built diagnostics.  Counts
+        # only -- never content.
+        self.gate_code: str | None = None
+        self.verified_claim_count = 0
+        self.inferred_claim_count = 0
+        self.unknown_claim_count = 0
+        self.rejected_claim_count = 0
+        self.rejected_field_count = 0
+        self.ai_started = False
+        self.ai_status = "not_started"
         self._clock = clock
         self._started = started
         self.events: list[CompanyResearchDiagnosticEvent] = []
@@ -312,6 +341,16 @@ class _DiagnosticsCollector:
             retrieved_count=max(0, retrieved_count),
             accepted_evidence_count=max(0, accepted_evidence_count),
             rejected_count=max(0, rejected_count),
+            gate_code=self.gate_code,
+            accepted_source_count=max(0, accepted_evidence_count),
+            rejected_source_count=max(0, rejected_count),
+            verified_claim_count=max(0, self.verified_claim_count),
+            inferred_claim_count=max(0, self.inferred_claim_count),
+            unknown_claim_count=max(0, self.unknown_claim_count),
+            rejected_claim_count=max(0, self.rejected_claim_count),
+            rejected_field_count=max(0, self.rejected_field_count),
+            ai_started=self.ai_started,
+            ai_status=self.ai_status,
             stages=summaries,
             events=events,
         )
@@ -402,6 +441,14 @@ _GENUINE_CODES = {
     "uncorroborated_external_source",
     "no_accepted_evidence",
     "analysis_rejected",
+    # Pre-AI evidence-gate conditions (genuine: re-running the same
+    # retrieval cannot manufacture relevant content).
+    "official_content_unrelated",
+    "official_content_parked",
+    "official_text_too_thin",
+    "official_snippet_too_thin",
+    "external_uncorroborated_only",
+    "no_relevant_evidence",
 }
 
 
@@ -957,6 +1004,7 @@ class CompanyResearchService:
                 transient_code="external_search_failed",
                 timeout_code="external_search_timeout",
             )
+            diagnostics.ai_status = "skipped"
             diagnostics.record(
                 "evidence_validation", "failed", "external_search_failed",
                 rejected_count=1, page_kind="search_result",
@@ -984,6 +1032,7 @@ class CompanyResearchService:
             ai_provider = self._ai_provider or create_ai_provider()
         except Exception as error:
             failure_class, failure_code = _classify_provider_error(error)
+            diagnostics.ai_status = "failed"
             diagnostics.record(
                 "ai", "failed", "ai_provider_failed", rejected_count=1
             )
@@ -1175,7 +1224,7 @@ class CompanyResearchService:
             )
 
         evidence_started_build = self._clock()
-        evidence, rejected_count = self._build_evidence(
+        evidence, rejected_count, rejected_codes = self._build_evidence(
             request,
             retrieval,
             list(search_results),
@@ -1192,13 +1241,28 @@ class CompanyResearchService:
             rejected_count=rejected_count,
         )
 
-        if not self._has_sufficient_evidence(request, evidence):
+        gate_passed, gate_code = self._evidence_gate(
+            request, evidence, rejected_codes
+        )
+        diagnostics.gate_code = gate_code
+        diagnostics.record(
+            "evidence_validation",
+            "ok" if gate_passed else "rejected",
+            f"evidence_gate_{gate_code}",
+            count=len(evidence),
+            retrieved_count=sum(
+                1 for item in evidence if item.is_official and item.retrieved
+            ),
+            rejected_count=0 if gate_passed else rejected_count,
+        )
+        if not gate_passed:
+            diagnostics.ai_status = "skipped"
             diagnostics.record(
                 "evidence_validation", "rejected", "insufficient_evidence",
                 count=len(evidence), retrieved_count=len(retrieval.pages),
                 rejected_count=rejected_count,
             )
-            diagnostics.record("ai", "skipped", "insufficient_evidence")
+            diagnostics.record("ai", "skipped", f"ai_skipped_{gate_code}")
             # Distinguish genuine/permanent insufficient evidence
             # (completes, never retried) from a transient retrieval/
             # search/infra cause (async: raised retryable so the PHP
@@ -1226,6 +1290,16 @@ class CompanyResearchService:
                 rejected_count=rejected_count,
                 retrieval_failures=retrieval_failures,
                 unknowns=[
+                    {
+                        "official_content_parked": "The official website content appears parked or placeholder, so it is not company evidence.",
+                        "official_content_unrelated": "Official content was retrieved but could not be related to this company, its domain brand, industry or geography.",
+                        "official_text_too_thin": "Official content was retrieved but contained too little relevant text to research the company.",
+                        "official_snippet_too_thin": "Official search snippets contained too little relevant text to research the company.",
+                        "external_uncorroborated_only": "Only uncorroborated external evidence was found; identity could not be established safely.",
+                    }.get(
+                        gate_code,
+                        "No relevant official or corroborated evidence could be established for this company.",
+                    ),
                     "Verified company name could not be established from official or corroborated evidence.",
                     "Verified activity could not be established from official or corroborated evidence.",
                     "Verified country could not be established from official or corroborated evidence.",
@@ -1241,6 +1315,7 @@ class CompanyResearchService:
         ai_budget = deadline - self._clock()
         diagnostics.ai_budget_seconds = max(0.0, ai_budget)
         if ai_budget <= 0:
+            diagnostics.ai_status = "timeout"
             diagnostics.record(
                 "ai", "timeout", "research_timeout", rejected_count=1
             )
@@ -1274,6 +1349,17 @@ class CompanyResearchService:
         )
         instructions = self._instructions()
         user_input = self._user_input(request, evidence)
+        diagnostics.ai_started = True
+        diagnostics.ai_status = "started"
+        diagnostics.record(
+            # "partial", not "ok": starting is not stage success, and
+            # a later failure/timeout must summarise as such.
+            "ai", "partial", "ai_started", count=len(evidence),
+            retrieved_count=sum(
+                1 for item in evidence if item.is_official and item.retrieved
+            ),
+            rejected_count=rejected_count,
+        )
         ai_started = self._clock()
         try:
             research = await self._call_with_budget(
@@ -1292,6 +1378,7 @@ class CompanyResearchService:
             if not isinstance(
                 error, (asyncio.TimeoutError, TimeoutError)
             ) and "timed out" not in str(error).lower():
+                diagnostics.ai_status = "failed"
                 diagnostics.record(
                     "ai", "failed", "ai_provider_failed",
                     started=ai_started, rejected_count=1,
@@ -1319,6 +1406,7 @@ class CompanyResearchService:
                     retrieved_count=len(retrieval.pages),
                     message=str(error),
                 ) from None
+            diagnostics.ai_status = "timeout"
             diagnostics.record(
                 "ai", "timeout", "research_timeout",
                 started=ai_started, rejected_count=1,
@@ -1353,6 +1441,7 @@ class CompanyResearchService:
         diagnostics.ai_elapsed_ms = max(
             0.0, (self._clock() - ai_started) * 1000.0
         )
+        diagnostics.ai_status = "completed"
         diagnostics.record(
             "ai", "ok", "ai_analysis_completed", started=ai_started, count=1
         )
@@ -1393,6 +1482,40 @@ class CompanyResearchService:
             return None
 
     # ------------------------------------------------------------------
+    # Parked / placeholder / default-server content is not company
+    # evidence however safely it was retrieved.
+    _PARKED_PHRASES = (
+        "domain for sale", "dominio en venta", "this domain is parked",
+        "parked domain", "dominio estacionado", "coming soon",
+        "proximamente", "sitio en construccion", "under construction",
+        "en construccion", "default web page", "welcome to nginx",
+        "apache2 ubuntu default", "index of /", "website coming soon",
+        "pagina en construccion", "buy this domain",
+        "comprar este dominio",
+    )
+    _BUSINESS_TERMS = {
+        "empresa", "company", "servicios", "services", "productos",
+        "products", "ventas", "sales", "clientes", "customers",
+        "contacto", "contact", "nosotros", "about", "tienda", "store",
+        "shop", "distribuye", "distribuidora", "distributor", "vende",
+        "sells", "ofrece", "offers", "precio", "precios", "price",
+        "comprar", "buy", "carrito", "cart", "catalogo", "catalogue",
+        "catalog", "inventario", "inventory", "sucursal", "branch",
+        "horario", "hours", "direccion", "address", "telefono",
+        "phone", "whatsapp", "cotizacion", "quote",
+    }
+
+    @classmethod
+    def _is_parked_or_placeholder(cls, text: str) -> bool:
+        folded = fold_text(text)
+        return any(phrase in folded for phrase in cls._PARKED_PHRASES)
+
+    @staticmethod
+    def _domain_label(host: str | None) -> str | None:
+        if not host:
+            return None
+        return host.split(".")[0].removeprefix("www") or None
+
     def _build_evidence(
         self,
         request: CompanyResearchRequest,
@@ -1400,19 +1523,54 @@ class CompanyResearchService:
         search_results: list[SearchResult],
         official_host: str | None,
         diagnostics: _DiagnosticsCollector | None = None,
-    ) -> tuple[list[_Evidence], int]:
+    ) -> tuple[list[_Evidence], int, list[str]]:
+        domain_label = self._domain_label(official_host)
         evidence: list[_Evidence] = []
+        rejected = 0
+        rejected_codes: list[str] = []
+
+        def reject(code: str, page_kind: str = "search_result") -> None:
+            nonlocal rejected
+            rejected += 1
+            rejected_codes.append(code)
+            if diagnostics is not None:
+                diagnostics.record(
+                    "evidence_validation", "rejected", code,
+                    rejected_count=1, page_kind=page_kind,
+                )
+
         for page in retrieval.pages:
+            page_text = f"{page.title}\n{page.text}"
+            alias = name_alias_match(request.name, page_text, domain_label)
+            if self._is_parked_or_placeholder(page_text) and not alias:
+                # Safely retrieved, but not company content: it is a
+                # rejected source, not accepted evidence for the AI.
+                reject(
+                    "official_content_parked",
+                    page.page_kind
+                    if page.page_kind in {"homepage", "about", "contact"}
+                    else "homepage",
+                )
+                continue
+            # Defence in depth: retrieval already sanitises, but an
+            # injection sentence must never become claim support.
+            page_title = page.title
+            page_body = page.text
+            if contains_injection_attempt(page_body):
+                page_body = sanitize_untrusted_text(page_body)
+            if contains_injection_attempt(page_title):
+                page_title = sanitize_untrusted_text(page_title, 300)
             evidence.append(
                 _Evidence(
                     index=len(evidence),
                     url=page.final_url,
-                    title=page.title,
-                    text=page.text,
+                    title=page_title,
+                    text=page_body,
                     source_type="official_website",
                     page_kind=page.page_kind,
                     retrieved=True,
                     corroborated=True,
+                    alias_match=alias,
                 )
             )
 
@@ -1424,26 +1582,26 @@ class CompanyResearchService:
             if item.page_kind == kind
         )
         official_country = detect_country(detection_text) if detection_text else None
-        expected_country_code = (
-            (official_country[1] if official_country else None)
-            or country_code_for(request.country)
-        )
+        request_country_code = country_code_for(request.country)
+        if request_country_code and official_country:
+            # Hint and official site disagree (e.g. the site mentions
+            # a supplier country): geography is unresolved, so no
+            # external source is rejected on country alone.
+            expected_country_code = (
+                request_country_code
+                if official_country[1] == request_country_code
+                else None
+            )
+        else:
+            expected_country_code = request_country_code or (
+                official_country[1] if official_country else None
+            )
         allowed_official_hosts = (
             official_host_variants(official_host) if official_host else set()
         )
 
         seen_urls = {item.url.rstrip("/").lower() for item in evidence}
         external_candidates: list[_Evidence] = []
-        rejected = 0
-
-        def reject(code: str) -> None:
-            nonlocal rejected
-            rejected += 1
-            if diagnostics is not None:
-                diagnostics.record(
-                    "evidence_validation", "rejected", code,
-                    rejected_count=1, page_kind="search_result",
-                )
 
         for result in search_results[:8]:
             url = (result.url or "").strip()
@@ -1467,18 +1625,26 @@ class CompanyResearchService:
                 host = (urlsplit(url).hostname or "").lower()
             except ValueError:
                 host = ""
+            alias = name_alias_match(request.name, text, domain_label)
             if host and host in allowed_official_hosts:
-                # Snippet from the official domain itself (e.g. when direct
-                # retrieval failed).  Still requires an identity/activity
-                # signal so parked/irrelevant pages do not count.
-                if name_matches_text(request.name, text) or (
-                    request.industry and phrase_supported(request.industry, text)
-                ) or (
-                    official_host
-                    and name_matches_text(
-                        official_host.split(".")[0].removeprefix("www"), text
-                    )
-                ):
+                # Snippet from the official domain itself (e.g. when
+                # direct retrieval failed).  Source trust comes from
+                # the domain the record supplied; relevance is an
+                # alias/industry/geography signal or substantive
+                # non-parked business content -- not the exact legal
+                # name, which brand snippets routinely omit.
+                relevant = bool(
+                    alias
+                    or (request.industry and phrase_supported(request.industry, text))
+                    or (request.country and country_supported(request.country, text))
+                    or (request.city and phrase_supported(request.city, text, strict=True))
+                )
+                substantive = (
+                    len(text) >= 80
+                    and not self._is_parked_or_placeholder(text)
+                    and len(set(content_tokens(text)) & self._BUSINESS_TERMS) >= 2
+                )
+                if relevant or substantive:
                     evidence.append(
                         _Evidence(
                             index=len(evidence),
@@ -1489,22 +1655,31 @@ class CompanyResearchService:
                             page_kind="search_result",
                             retrieved=False,
                             corroborated=True,
+                            alias_match=alias,
                         )
                     )
                 else:
-                    reject("official_snippet_no_identity")
+                    reject(
+                        "official_content_parked"
+                        if self._is_parked_or_placeholder(text)
+                        else "official_snippet_no_identity"
+                    )
                 continue
 
-            # Strict identity in title/snippet text only: a URL slug
-            # alone never proves this result is the company.
-            if not name_matches_text(request.name, text):
+            # Alias identity in title/snippet text only: brand,
+            # legal, trading and domain forms all count, a URL slug
+            # alone never proves this result is the company, and an
+            # ambiguous (weak/generic/acronym) match still needs the
+            # corroboration checked below.
+            if alias is None:
                 reject("name_mismatch")
                 continue
             if mentions_other_country(text, expected_country_code):
                 reject("other_country")
                 continue
             corroborated = self._external_corroborated(
-                request, text, url, official_host, official_text
+                request, text, url, official_host, official_text,
+                alias=alias,
             )
             external_candidates.append(
                 _Evidence(
@@ -1516,12 +1691,22 @@ class CompanyResearchService:
                     page_kind="search_result",
                     retrieved=False,
                     corroborated=corroborated,
+                    alias_match=alias,
                 )
             )
 
-        # Pair corroboration: two independent external sources that match
-        # the name and share geography/activity tokens corroborate each
-        # other even without official evidence or request hints.
+        # Pair corroboration: two independent external sources that
+        # match the name and share geography/activity tokens
+        # corroborate each other even without official evidence.
+        # Ambiguous names additionally need shared geography/industry
+        # tokens actually present in both sources: copied directory
+        # text or a shared industry alone never corroborates a
+        # generic namesake into identity.
+        # Geography only: shared industry tokens are exactly what
+        # same-industry namesakes have in common.
+        hint_tokens = set(content_tokens(request.country)) | set(
+            content_tokens(request.city)
+        )
         for candidate in external_candidates:
             if candidate.corroborated:
                 continue
@@ -1534,7 +1719,12 @@ class CompanyResearchService:
                 other_tokens = set(content_tokens(other.text)) - set(
                     content_tokens(request.name)
                 )
-                if len(candidate_tokens & other_tokens) >= 2:
+                shared = candidate_tokens & other_tokens
+                if candidate.alias_match == "ambiguous":
+                    if len(shared) >= 3 and shared & hint_tokens:
+                        candidate.corroborated = True
+                        break
+                elif len(shared) >= 2:
                     candidate.corroborated = True
                     break
 
@@ -1544,7 +1734,7 @@ class CompanyResearchService:
                 evidence.append(candidate)
             else:
                 reject("uncorroborated_external_source")
-        return evidence, rejected
+        return evidence, rejected, rejected_codes
 
     @staticmethod
     def _external_corroborated(
@@ -1553,6 +1743,7 @@ class CompanyResearchService:
         url: str,
         official_host: str | None,
         official_text: str,
+        alias: str | None = None,
     ) -> bool:
         folded = fold_text(text)
         if official_host and official_host.lower() in folded:
@@ -1562,12 +1753,17 @@ class CompanyResearchService:
         if request.city and phrase_supported(request.city, text, strict=True):
             return True
         if request.industry and phrase_supported(request.industry, text):
-            # Industry alone is weak: require it plus geography/domain
-            # unless the request itself supplied the industry as a hint
-            # and the name matched exactly (checked by the caller).
-            if request.country or request.city or official_host:
+            # Industry corroborates a distinctive brand match on its
+            # own.  For ambiguous names it never does: merely having
+            # a country, city or official domain in the request is
+            # not corroboration -- the source itself must carry
+            # matching geography (checked above), reference the
+            # official domain (checked above), or overlap official
+            # evidence (checked below).  This is what keeps
+            # same-industry namesakes (the Pro American
+            # contamination) out.
+            if alias in {"exact", "alias"}:
                 return True
-            return bool(official_text)
         if official_text:
             shared = (
                 set(content_tokens(text))
@@ -1577,32 +1773,146 @@ class CompanyResearchService:
                 return True
         return False
 
-    @staticmethod
-    def _has_sufficient_evidence(
-        request: CompanyResearchRequest, evidence: list[_Evidence]
-    ) -> bool:
+    @classmethod
+    def _evidence_gate(
+        cls,
+        request: CompanyResearchRequest,
+        evidence: list[_Evidence],
+        rejected_codes: list[str] | None = None,
+    ) -> tuple[bool, str]:
+        """Exact pre-AI gate condition: ``(may_run_ai, gate_code)``.
+
+        The gate measures *relevant content from trusted/corroborated
+        sources*, aggregated across pages -- never a complete
+        identity profile.  Official content from the supplied domain
+        reaches the AI with name/country/city/activity still
+        unresolved (post-AI validation decides each claim); parked,
+        thin, unrelated or merely ambiguous content does not.
+        """
         official = [item for item in evidence if item.is_official]
-        retrieved_official = [item for item in official if item.retrieved]
-        for item in retrieved_official:
-            if len(item.text) >= 80 and (
-                name_matches_text(request.name, f"{item.title}\n{item.text}")
-                or name_matches_text(
-                    item.host.split(".")[0].removeprefix("www"),
-                    f"{item.title}\n{item.text}",
-                )
-            ):
+        retrieved = [item for item in official if item.retrieved]
+        snippets = [item for item in official if not item.retrieved]
+        external = [
+            item for item in evidence
+            if not item.is_official and item.corroborated
+        ]
+        domain_label = cls._domain_label(cls._official_host(request))
+
+        def relevance(items: list[_Evidence]) -> bool:
+            text = "\n".join(f"{item.title}\n{item.text}" for item in items)
+            if any(item.alias_match for item in items):
                 return True
-        official_snippets = [item for item in official if not item.retrieved]
-        if official_snippets and sum(len(item.text) for item in official_snippets) >= 120:
-            if any(name_matches_text(request.name, item.text) for item in official_snippets):
+            if name_alias_match(request.name, text, domain_label):
                 return True
-        external_hosts = {
-            item.host for item in evidence if not item.is_official and item.corroborated
-        }
-        external_text = sum(
-            len(item.text) for item in evidence if not item.is_official
+            if re.search(r"(?:Organization name|Legal name)\s*:", text):
+                return True
+            if request.industry and phrase_supported(request.industry, text):
+                return True
+            # Geography alone is not relevance (a cooking blog can
+            # mention the country): it needs the city too, or
+            # business/contact content alongside it.
+            country_hit = bool(
+                request.country
+                and country_supported(request.country, text)
+            )
+            city_hit = bool(
+                request.city
+                and phrase_supported(request.city, text, strict=True)
+            )
+            if country_hit and city_hit:
+                return True
+            if (country_hit or city_hit) and len(
+                set(content_tokens(text)) & cls._BUSINESS_TERMS
+            ) >= 2:
+                return True
+            return False
+
+        def business_terms(items: list[_Evidence]) -> int:
+            text = "\n".join(item.text for item in items)
+            return len(set(content_tokens(text)) & cls._BUSINESS_TERMS)
+
+        def other_country_only(items: list[_Evidence]) -> bool:
+            if not request.country:
+                return False
+            text = "\n".join(f"{item.title}\n{item.text}" for item in items)
+            if any(item.alias_match for item in items):
+                return False
+            return mentions_other_country(
+                text, country_code_for(request.country)
+            )
+
+        retrieved_chars = sum(len(item.text) for item in retrieved)
+        if retrieved and retrieved_chars >= 40 and relevance(retrieved):
+            return True, "official_retrieved_relevant"
+        retrieved_text = "\n".join(
+            f"{item.title}\n{item.text}" for item in retrieved
         )
-        return len(external_hosts) >= 2 and external_text >= 120
+        industry_mismatch = bool(
+            request.industry
+            and not phrase_supported(request.industry, retrieved_text)
+            and not any(item.alias_match for item in retrieved)
+        )
+        if (
+            retrieved
+            and retrieved_chars >= (1000 if industry_mismatch else 300)
+            and business_terms(retrieved) >= (4 if industry_mismatch else 3)
+            and not other_country_only(retrieved)
+            and not all(
+                cls._is_parked_or_placeholder(f"{item.title}\n{item.text}")
+                for item in retrieved
+            )
+        ):
+            # Substantive official business content (e.g. a catalogue
+            # under a trading name): identity is unresolved, not
+            # absent, and is decided claim-by-claim after the AI.
+            return True, "official_retrieved_substantive"
+        snippet_chars = sum(len(item.text) for item in snippets)
+        if snippets and snippet_chars >= 80 and relevance(snippets):
+            return True, "official_snippet_relevant"
+        if (
+            snippets
+            and snippet_chars >= 160
+            and business_terms(snippets) >= 3
+            and not other_country_only(snippets)
+        ):
+            return True, "official_snippet_substantive"
+        external_hosts = {item.host for item in external}
+        external_chars = sum(len(item.text) for item in external)
+        if len(external_hosts) >= 2 and external_chars >= 120:
+            return True, "external_corroborated_pair"
+        if external and (
+            (retrieved and retrieved_chars >= 40)
+            or (snippets and snippet_chars >= 40 and relevance(snippets))
+        ):
+            return True, "official_plus_external_corroborated"
+        # Failure conditions, most specific first.
+        if retrieved and all(
+            cls._is_parked_or_placeholder(f"{item.title}\n{item.text}")
+            for item in retrieved
+        ):
+            return False, "official_content_parked"
+        if retrieved and retrieved_chars < 40:
+            return False, "official_text_too_thin"
+        if retrieved:
+            return False, "official_content_unrelated"
+        if snippets and snippet_chars < 80:
+            return False, "official_snippet_too_thin"
+        if snippets:
+            return False, "official_content_unrelated"
+        if external:
+            return False, "external_uncorroborated_only"
+        if "official_content_parked" in (rejected_codes or []):
+            return False, "official_content_parked"
+        if evidence:
+            return False, "no_relevant_evidence"
+        return False, "no_accepted_evidence"
+
+    @classmethod
+    def _has_sufficient_evidence(
+        cls, request: CompanyResearchRequest, evidence: list[_Evidence]
+    ) -> bool:
+        return cls._evidence_gate(request, evidence)[0]
+
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -1626,18 +1936,27 @@ EVIDENCE POLICY:
   particular a hinted country/city/industry is NOT verified unless the
   evidence supports it.
 - Correct the company name from official evidence when it differs from
-  the hint (for example a concatenated brand name).
+  the hint (for example a concatenated brand name).  Brand, legal,
+  trading and domain forms may differ: initials and legal suffixes may
+  be omitted on the website, the brand may be split or concatenated,
+  and descriptors may be translated.  Report the name form the
+  evidence itself supports; never add descriptors it does not state.
 - Fill verified_country / verified_country_code (ISO 3166-1 alpha-2)
   and verified_city only when the evidence supports them, even if the
-  hint left them empty.
+  hint left them empty.  A field the evidence does not resolve stays
+  null and is listed in unknowns; that alone does not make the whole
+  research insufficient.
 
 OUTPUT:
-- If the evidence does not establish what the company is and does, set
-  status="insufficient_evidence", outcome="INSUFFICIENT_EVIDENCE",
-  summary=null, description=null, and list what is unknown.  Never
-  invent a summary, facts, locations, size, revenue, customers,
-  products or URLs to fill gaps.
-- Otherwise set status="verified", outcome="VERIFIED".
+- If the evidence does not establish what the company is or does at
+  all, set status="insufficient_evidence",
+  outcome="INSUFFICIENT_EVIDENCE", summary=null, description=null,
+  and list what is unknown.  Never invent a summary, facts,
+  locations, size, revenue, customers, products or URLs to fill gaps.
+- Otherwise set status="verified", outcome="VERIFIED", even when the
+  profile is partial (for example activity and brand supported but
+  city or legal name unresolved): fill only supported fields, cite
+  supported claims, and list the rest as unknowns.
   summary: 2 or 3 concise sentences, under 90 words, only supported
   facts about what the company does and its verified context.  No sales
   recommendations, outreach strategy, disclaimers or process notes.
@@ -1795,6 +2114,12 @@ Research this company using only the numbered evidence above.
         )
 
         def related(candidate: str) -> bool:
+            if names_alias_related(candidate, request.name, domain_label):
+                return True
+            if rejected_name and names_alias_related(
+                candidate, rejected_name, domain_label
+            ):
+                return True
             candidate_tokens = distinctive_name_tokens(candidate)
             if any(
                 tokens_equivalent(candidate_token, relation_token)
@@ -1838,7 +2163,9 @@ Research this company using only the numbered evidence above.
             return [
                 item.index
                 for item in evidence
-                if name_supported(candidate, f"{item.title}\n{item.text}")
+                if name_alias_supported(
+                    candidate, f"{item.title}\n{item.text}"
+                )
             ]
 
         official = [item for item in evidence if item.is_official]
@@ -1875,6 +2202,32 @@ Research this company using only the numbered evidence above.
                 )
             ):
                 return clean(candidate), indexes
+        # 4. Brand-core form of the hint when the evidence uses the
+        #    trading brand and omits initials/legal form (legal name
+        #    stays unknown rather than being verified from the hint).
+        for candidate in (request.verified_name, request.name):
+            if not candidate:
+                continue
+            core = core_name_tokens(candidate)
+            if len(core) < 2 and not (
+                len(core) == 1 and len(core[0]) >= 4
+            ):
+                continue
+            brand = " ".join(token.capitalize() for token in core)
+            indexes = [
+                item.index
+                for item in evidence
+                if name_supported(brand, f"{item.title}\n{item.text}")
+            ]
+            if indexes and (
+                not official
+                or any(
+                    evidence_item.is_official
+                    for evidence_item in evidence
+                    if evidence_item.index in indexes
+                )
+            ):
+                return brand, indexes
         return None, []
 
     # ------------------------------------------------------------------
@@ -1906,17 +2259,30 @@ Research this company using only the numbered evidence above.
         # when official evidence exists) ---
         verified_name = analysis.verified_name
         name_indexes: list[int] = []
+        domain_label = self._domain_label(self._official_host(request))
         if verified_name:
-            name_indexes = supporting_indexes(
-                lambda text: name_supported(verified_name, text)
-            )
+            # Supported trading/legal name: brand core in evidence
+            # and every extra component (legal suffix, initials,
+            # descriptor) itself supported -- alias relevance alone
+            # never verifies an expanded legal name.
+            name_indexes = [
+                item.index
+                for item in evidence
+                if name_alias_supported(
+                    verified_name, f"{item.title}\n{item.text}"
+                )
+            ]
             official_name_indexes = [
                 index for index in name_indexes if by_index[index].is_official
             ]
             if official_text and not official_name_indexes:
-                # A name only seen externally while official evidence says
-                # something else is not a verified (corrected) name.
-                if fold_text(verified_name) != fold_text(request.name):
+                # A name only seen externally while official evidence
+                # exists is verified only when it is an alias of the
+                # hinted/domain identity; an unrelated external name
+                # is not a verified (corrected) name.
+                if not names_alias_related(
+                    verified_name, request.name, domain_label
+                ):
                     verified_name = None
                     name_indexes = []
             if verified_name and not name_indexes:
@@ -1970,6 +2336,83 @@ Research this company using only the numbered evidence above.
         else:
             verified_country = None
             verified_country_code = None
+        ai_proposed_something = bool(
+            analysis.summary
+            or analysis.verified_name
+            or analysis.verified_activity
+            or analysis.verified_city
+            or analysis.city
+            or analysis.industry
+            or any(
+                claim.status in {"verified", "inferred"}
+                for claim in analysis.claims
+            )
+        )
+        if (
+            not verified_country
+            and not analysis.verified_country
+            and not analysis.verified_country_code
+            and ai_proposed_something
+        ):
+            # Deterministic fill when the model omitted a country the
+            # evidence itself states: the hinted country supported by
+            # official evidence, or a country stated on an official
+            # contact/about page (address context, not a supplier
+            # mention on a catalogue homepage).
+            fill_candidates: list[tuple[str, list[int]]] = []
+            if request.country and country_supported(request.country, official_text):
+                fill_candidates.append((
+                    request.country,
+                    [
+                        item.index for item in evidence
+                        if item.is_official
+                        and country_supported(request.country, item.text)
+                    ],
+                ))
+            for kind in ("contact", "about"):
+                kind_text = "\n".join(
+                    item.text for item in evidence
+                    if item.is_official and item.page_kind == kind
+                )
+                detected = detect_country(kind_text) if kind_text else None
+                if detected:
+                    # Address/location context only: a supplier or
+                    # market country mentioned on the page is not the
+                    # company's country.
+                    location_terms = {
+                        "direccion", "address", "contacto", "contact",
+                        "telefono", "phone", "sede", "ubicada",
+                        "ubicado", "located", "based", "calle",
+                        "avenida", "ciudad", "city", "estamos",
+                    }
+                    indexes = []
+                    for item in evidence:
+                        if not (
+                            item.is_official and item.page_kind == kind
+                        ):
+                            continue
+                        for segment in re.split(
+                            r"[\n\r.!?;|]+", item.text
+                        ):
+                            if country_supported(
+                                detected[0], segment
+                            ) and (
+                                set(content_tokens(segment))
+                                & location_terms
+                                or kind == "contact"
+                                and "," in segment
+                            ):
+                                indexes.append(item.index)
+                                break
+                    if indexes:
+                        fill_candidates.append((detected[0], indexes))
+                    break
+            for candidate, indexes in fill_candidates:
+                if indexes:
+                    verified_country = candidate
+                    verified_country_code = country_code_for(candidate)
+                    country_indexes = indexes
+                    break
         if not verified_country:
             unknowns.append("Verified country could not be established from the evidence.")
 
@@ -2036,9 +2479,17 @@ Research this company using only the numbered evidence above.
 
         allowed_texts = [
             value
-            for value in (verified_name, verified_country, verified_city, request.name)
+            for value in (
+                verified_name, fallback_name, verified_country,
+                verified_city, domain_label,
+            )
             if value
         ]
+        # The hinted name is allowed in prose only when evidence
+        # actually relates to it; otherwise it would launder an
+        # unverified identity into a supported summary.
+        if name_alias_match(request.name, all_text, domain_label):
+            allowed_texts.append(request.name)
 
         def text_supported(text: str | None, min_overlap: float) -> bool:
             if not text:
@@ -2050,9 +2501,18 @@ Research this company using only the numbered evidence above.
             )
 
         summary = analysis.summary
+        summary_poisoned = False
         if summary:
             summary = self._cap_summary(summary)
-            if not text_supported(summary, 0.45):
+            if unsupported_proper_nouns_or_numbers(
+                summary, all_text, allowed_texts
+            ):
+                # Invented proper nouns/numbers (including obeyed
+                # injection): rejected outright, never rescued by
+                # composing a replacement summary.
+                summary_poisoned = True
+                summary = None
+            elif not text_supported(summary, 0.45):
                 summary = None
         description = analysis.description
         if description:
@@ -2069,6 +2529,7 @@ Research this company using only the numbered evidence above.
         # --- claims ---
         claims: list[CompanyResearchClaim] = []
         dropped_claim_count = 0
+        remapped_claim_count = 0
         for claim in analysis.claims[:20]:
             claim_text = sanitize_untrusted_text(claim.text, 500)
             if not claim_text:
@@ -2087,16 +2548,40 @@ Research this company using only the numbered evidence above.
                     )
                 )
                 continue
-            if not valid_indexes:
-                dropped_claim_count += 1
-                continue
-            cited_text = "\n".join(by_index[index].text for index in valid_indexes)
             threshold = 0.45 if claim.status == "verified" else 0.3
-            if overlap_ratio(claim_text, cited_text) < threshold or (
-                unsupported_proper_nouns_or_numbers(claim_text, cited_text, allowed_texts)
+            cited_text = "\n".join(
+                by_index[index].text for index in valid_indexes
+            )
+            if not valid_indexes or (
+                overlap_ratio(claim_text, cited_text) < threshold
+                or unsupported_proper_nouns_or_numbers(
+                    claim_text, cited_text, allowed_texts
+                )
             ):
-                dropped_claim_count += 1
-                continue
+                # Wrong/missing citation indexes do not make a claim
+                # unsupported when another accepted source supports
+                # it: recover the real supporting indexes
+                # deterministically.  A claim no accepted source
+                # supports is still dropped.
+                if (
+                    overlap_ratio(claim_text, all_text) >= threshold
+                    and not unsupported_proper_nouns_or_numbers(
+                        claim_text, all_text, allowed_texts
+                    )
+                ):
+                    recovered = [
+                        item.index for item in evidence
+                        if overlap_ratio(claim_text, item.text) > 0
+                    ]
+                    if recovered:
+                        valid_indexes = recovered
+                        remapped_claim_count += 1
+                    else:
+                        dropped_claim_count += 1
+                        continue
+                else:
+                    dropped_claim_count += 1
+                    continue
             claims.append(
                 _make_claim(
                     _normalise_claim_field(claim.field, claim_text),
@@ -2140,9 +2625,32 @@ Research this company using only the numbered evidence above.
                     )
                 )
 
-        cited_indexes = {
-            index for index in analysis.source_indexes if index in by_index
-        }
+        # Claim-derived summary: when the model summary is missing or
+        # merely low-overlap (not poisoned with unsupported proper
+        # nouns/numbers), a verified claim the evidence supports can
+        # carry a partial profile instead of sinking it.
+        if not summary and not summary_poisoned:
+            for claim in claims:
+                if (
+                    claim.status in {"verified", "inferred"}
+                    and len(claim.text) >= 40
+                    and not re.match(
+                        r"^(verified|unknown)\b[^:]{0,40}:",
+                        claim.text, re.IGNORECASE,
+                    )
+                ):
+                    summary = self._cap_summary(claim.text)
+                    if not description:
+                        description = summary[:280]
+                    break
+        cited_indexes: set[int] = set()
+        if summary and not summary_poisoned:
+            # Indexes the model cited for a supported summary; a
+            # rejected summary's citations prove nothing.
+            cited_indexes.update(
+                index for index in analysis.source_indexes
+                if index in by_index
+            )
         for claim in claims:
             cited_indexes.update(claim.source_indexes)
         for indexes in (name_indexes, country_indexes, city_indexes, activity_indexes):
@@ -2157,9 +2665,16 @@ Research this company using only the numbered evidence above.
         if (
             not verified_name
             and fallback_name
-            and analysis.status == "verified"
             and summary
-            and verified_activity
+            and (
+                verified_activity
+                or verified_country
+                or verified_city
+                or any(
+                    claim.status in {"verified", "inferred"}
+                    for claim in claims
+                )
+            )
             and (
                 official_cited
                 or len(external_cited_hosts) >= 2
@@ -2197,13 +2712,36 @@ Research this company using only the numbered evidence above.
                 for index in cited_indexes
                 if not by_index[index].is_official
             }
+        # Partial verified core: a supported summary plus a supported
+        # name *or* activity, cited from official evidence or two
+        # corroborated external hosts.  Unresolved fields stay
+        # unknown (identity_fields/unknowns), they do not sink the
+        # supported remainder -- and an explicit model
+        # "insufficient" with no supported proposal still fails here
+        # because summary/name/activity would all be absent.
+        identity_related = bool(
+            official_cited
+            or (
+                verified_name
+                and names_alias_related(
+                    verified_name, request.name, domain_label
+                )
+            )
+            or "verified_name" in _manual_identity_fields(request)
+        )
         core_supported = bool(
-            analysis.status == "verified"
-            and summary
-            and verified_name
-            and verified_activity
+            summary
+            and (verified_name or verified_activity)
             and cited_indexes
             and (official_cited or len(external_cited_hosts) >= 2)
+            and identity_related
+        )
+        partial_profile = bool(
+            core_supported
+            and not (
+                verified_name and verified_activity
+                and verified_country and verified_city
+            )
         )
 
         if diagnostics is not None:
@@ -2215,10 +2753,27 @@ Research this company using only the numbered evidence above.
                 )
                 if not value
             )
+            diagnostics.verified_claim_count = sum(
+                1 for claim in claims if claim.status == "verified"
+            )
+            diagnostics.inferred_claim_count = sum(
+                1 for claim in claims if claim.status == "inferred"
+            )
+            diagnostics.unknown_claim_count = sum(
+                1 for claim in claims if claim.status == "unknown"
+            )
+            diagnostics.rejected_claim_count = dropped_claim_count
+            diagnostics.rejected_field_count = rejected_fields
             diagnostics.record(
                 "evidence_validation",
                 "ok" if core_supported else "rejected",
-                "analysis_validated" if core_supported else "analysis_rejected",
+                (
+                    "analysis_validated_partial"
+                    if partial_profile
+                    else "analysis_validated"
+                )
+                if core_supported
+                else "analysis_rejected",
                 started=validation_started,
                 count=len(claims),
                 retrieved_count=len(cited_indexes),
@@ -2228,6 +2783,11 @@ Research this company using only the numbered evidence above.
                 diagnostics.record(
                     "evidence_validation", "rejected", "claims_rejected",
                     rejected_count=dropped_claim_count,
+                )
+            if remapped_claim_count:
+                diagnostics.record(
+                    "evidence_validation", "ok", "claims_source_remapped",
+                    count=remapped_claim_count,
                 )
         unknowns = list(dict.fromkeys(unknowns))[:12]
         sources = [by_index[index].url for index in sorted(cited_indexes)]
@@ -2308,7 +2868,17 @@ Research this company using only the numbered evidence above.
                 claims=claims,
                 unknowns=unknowns,
                 evidence=[item.metadata() for item in evidence],
-                sources=sources if (verified_name or verified_activity) else [],
+                # Supported partial claims/fields keep their sources
+                # even when the overall outcome is insufficient; with
+                # no supported claim or field, sources stay empty.
+                sources=sources if (
+                    verified_name
+                    or verified_activity
+                    or any(
+                        claim.status in {"verified", "inferred"}
+                        for claim in claims
+                    )
+                ) else [],
                 rejected_source_count=rejected_count,
                 retrieval_failures=list(dict.fromkeys(retrieval_failures)),
                 diagnostics=built_diagnostics,
@@ -2420,6 +2990,13 @@ Research this company using only the numbered evidence above.
                         manual=True,
                     )
                 )
+        if diagnostics is not None:
+            diagnostics.verified_claim_count = sum(
+                1 for claim in claims if claim.status == "verified"
+            )
+            diagnostics.unknown_claim_count = sum(
+                1 for claim in claims if claim.status == "unknown"
+            )
         return CompanyResearchResponse(
             status="insufficient_evidence",
             outcome="INSUFFICIENT_EVIDENCE",
