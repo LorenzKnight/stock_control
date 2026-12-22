@@ -45,6 +45,7 @@ from .company_contact_extraction import (
     extract_contacts_from_pages,
     extract_contacts_from_text,
     fold,
+    has_verified_actionable_channel,
     normalise_domain,
     normalise_email,
     normalise_phone,
@@ -139,14 +140,17 @@ class CompanyContactService:
 
         ranked = dedupe_and_rank(contacts)[:_MAX_CONTACTS]
         discovered_at = datetime.now(timezone.utc).isoformat()
-        # An unverified suggestion is never promoted to the
-        # actionable primary target.
+        # Automatic primary requires an independently
+        # verified actionable channel in
+        # channel_provenance; a verified name/title/
+        # LinkedIn alone never promotes an unverified
+        # channel, and an unverified suggestion is never
+        # the actionable primary target.
         primary_index = next(
             (
                 index
                 for index, contact in enumerate(ranked)
-                if contact.verification_status
-                in {OFFICIAL_PUBLISHED, EXTERNALLY_CORROBORATED}
+                if has_verified_actionable_channel(contact)
             ),
             None,
         )

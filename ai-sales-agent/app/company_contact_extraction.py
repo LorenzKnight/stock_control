@@ -214,15 +214,56 @@ def ensure_channel_provenance(contact: "ExtractedContact") -> None:
 
     Only fields actually present get an entry, and entries a
     caller set explicitly (e.g. an unverified phone beside an
-    official email) are never overwritten.
+    official email) are never overwritten. When a caller
+    supplied partial explicit provenance, missing fields do
+    NOT inherit the headline status: a verified name must
+    never verify an email/phone/WhatsApp/form by omission.
+    Only a contact with no provenance at all (constructed
+    from one evidenced source) fills every field from its
+    own status/source.
     """
+    partial = bool(contact.channel_provenance)
     for field_name in CHANNEL_FIELDS:
         if getattr(contact, field_name, None) and (
             field_name not in contact.channel_provenance
         ):
-            contact.channel_provenance[field_name] = (
-                provenance_entry(contact)
-            )
+            entry = provenance_entry(contact)
+            if partial:
+                entry = {
+                    **entry,
+                    "verification_status": UNVERIFIED_SUGGESTION,
+                }
+            contact.channel_provenance[field_name] = entry
+
+
+ACTIONABLE_CHANNEL_FIELDS = (
+    "email", "phone", "whatsapp", "contact_form_url",
+)
+
+_VERIFIED_CHANNEL_STATUSES = {
+    OFFICIAL_PUBLISHED, EXTERNALLY_CORROBORATED,
+}
+
+
+def has_verified_actionable_channel(
+    contact: "ExtractedContact",
+) -> bool:
+    """True when channel_provenance independently verifies
+    at least one actionable communication channel present
+    on the contact. A verified name, job title or LinkedIn
+    identity alone never makes an unverified email, phone,
+    WhatsApp number or contact form eligible. Missing
+    provenance entries are not filled from the headline
+    verification_status here."""
+    for field_name in ACTIONABLE_CHANNEL_FIELDS:
+        if not getattr(contact, field_name, None):
+            continue
+        entry = contact.channel_provenance.get(field_name)
+        if entry and entry.get("verification_status") in (
+            _VERIFIED_CHANNEL_STATUSES
+        ):
+            return True
+    return False
 
 
 def fold(value: str | None) -> str:
@@ -909,10 +950,21 @@ def _merge_into(target: ExtractedContact, other: ExtractedContact) -> None:
                 # Prefer the better-evidenced representation
                 # (e.g. international phone format).
                 setattr(target, field_name, other_value)
-    if not target.first_name and other.first_name:
-        target.first_name = other.first_name
-    if not target.last_name and other.last_name:
-        target.last_name = other.last_name
+    # Fill name parts only when they support the retained
+    # name, so name provenance never describes a hybrid
+    # identity assembled from two different people.
+    retained = fold(target.name or "")
+    candidate_first = target.first_name or other.first_name
+    candidate_last = target.last_name or other.last_name
+    candidate = fold(
+        " ".join(
+            part for part in (candidate_first, candidate_last)
+            if part
+        )
+    )
+    if not retained or candidate == retained:
+        target.first_name = candidate_first
+        target.last_name = candidate_last
     if not target.language and other.language:
         target.language = other.language
     target.relevance_score = max(

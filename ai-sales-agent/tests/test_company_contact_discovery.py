@@ -21,6 +21,7 @@ from app.company_contact_extraction import (
     dedupe_and_rank,
     extract_contacts_from_pages,
     extract_contacts_from_text,
+    has_verified_actionable_channel,
 )
 from app.official_website import (
     RetrievedPage,
@@ -386,6 +387,124 @@ class ChannelProvenanceMergeTest(unittest.TestCase):
             contact.channel_provenance["job_title"]["verification_status"],
             UNVERIFIED_SUGGESTION,
         )
+
+
+    def testVerifiedIdentityAloneIsNotActionable(self):
+        entry = lambda status, url: {
+            "verification_status": status,
+            "source_url": url,
+            "source_type": "COMPANY_WEBSITE",
+            "confidence_score": 90,
+        }
+        contact = ExtractedContact(
+            contact_type="named_person",
+            name="Ana Ruiz", first_name="Ana",
+            last_name="Ruiz",
+            job_title="Purchasing Manager",
+            email="ana@acme.example",
+            phone="+18095550100",
+            linkedin_url="https://www.linkedin.com/in/ana-ruiz",
+            source_url="https://acme.example/equipo",
+            verification_status=OFFICIAL_PUBLISHED,
+            confidence_score=95, relevance_score=99,
+            channel_provenance={
+                "name": entry(
+                    OFFICIAL_PUBLISHED,
+                    "https://acme.example/equipo",
+                ),
+                "job_title": entry(
+                    OFFICIAL_PUBLISHED,
+                    "https://acme.example/equipo",
+                ),
+                "linkedin_url": entry(
+                    EXTERNALLY_CORROBORATED,
+                    "https://www.linkedin.com/in/ana-ruiz",
+                ),
+                "email": entry(
+                    UNVERIFIED_SUGGESTION,
+                    "https://directorio.example/ana",
+                ),
+                "phone": entry(
+                    UNVERIFIED_SUGGESTION,
+                    "https://directorio.example/ana",
+                ),
+            },
+        )
+        self.assertFalse(
+            has_verified_actionable_channel(contact)
+        )
+        # A verified contact form alone is actionable.
+        contact.contact_form_url = (
+            "https://acme.example/contacto"
+        )
+        contact.channel_provenance["contact_form_url"] = (
+            entry(
+                OFFICIAL_PUBLISHED,
+                "https://acme.example/contacto",
+            )
+        )
+        self.assertTrue(
+            has_verified_actionable_channel(contact)
+        )
+
+    def testNameProvenanceOnlyForRetainedName(self):
+        ana = ExtractedContact(
+            contact_type="named_person",
+            name="Ana Ruiz", first_name="Ana",
+            last_name="Ruiz",
+            email="ana@acme.example",
+            source_url="https://acme.example/equipo",
+            verification_status=OFFICIAL_PUBLISHED,
+            confidence_score=95, relevance_score=80,
+            channel_provenance={
+                "name": {
+                    "verification_status": OFFICIAL_PUBLISHED,
+                    "source_url": "https://acme.example/equipo",
+                    "source_type": "COMPANY_WEBSITE",
+                    "confidence_score": 95,
+                },
+                "email": {
+                    "verification_status":
+                        UNVERIFIED_SUGGESTION,
+                    "source_url":
+                        "https://directorio.example/ana",
+                    "source_type": "WEB",
+                    "confidence_score": 40,
+                },
+            },
+        )
+        carlos = ExtractedContact(
+            contact_type="named_person",
+            name="Carlos Diaz", first_name="Carlos",
+            last_name="Diaz",
+            email="ana@acme.example",
+            source_url="https://acme.example/equipo2",
+            verification_status=OFFICIAL_PUBLISHED,
+            confidence_score=95, relevance_score=80,
+            channel_provenance={
+                "name": {
+                    "verification_status": OFFICIAL_PUBLISHED,
+                    "source_url":
+                        "https://acme.example/equipo2",
+                    "source_type": "COMPANY_WEBSITE",
+                    "confidence_score": 95,
+                },
+            },
+        )
+        merged = dedupe_and_rank([ana, carlos])
+        self.assertEqual(len(merged), 1)
+        contact = merged[0]
+        self.assertEqual(contact.name, "Ana Ruiz")
+        self.assertEqual(contact.first_name, "Ana")
+        self.assertEqual(contact.last_name, "Ruiz")
+        self.assertEqual(
+            contact.channel_provenance["name"]["source_url"],
+            "https://acme.example/equipo",
+        )
+        self.assertFalse(
+            has_verified_actionable_channel(contact)
+        )
+
 
 _HAS_SERVICE_DEPS = all(
     importlib.util.find_spec(name) is not None

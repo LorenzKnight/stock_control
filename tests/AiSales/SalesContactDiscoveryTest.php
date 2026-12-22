@@ -662,6 +662,313 @@ final class SalesContactDiscoveryTest extends TestCase
 		);
 	}
 
+
+	public function testVerifiedIdentityAloneDoesNotPromoteUnverifiedChannel(): void
+	{
+		$repository = $this->fakeRepository();
+		$service = new SalesContactService($repository);
+		$provenance = static fn (
+			string $status,
+			string $url
+		): array => [
+			'verification_status' => $status,
+			'source_url' => $url,
+			'source_type' => 'COMPANY_WEBSITE',
+			'confidence_score' => 90,
+		];
+
+		$result = $service->persistDiscoveredContacts(
+			77,
+			[
+				[
+					// Verified name/title/LinkedIn, but
+					// every actionable channel is only
+					// an unverified suggestion.
+					'first_name' => 'Ana',
+					'last_name' => 'Ruiz',
+					'job_title' => 'Purchasing Manager',
+					'email' => 'ana@example.com',
+					'phone' => '+18095550100',
+					'linkedin_url' =>
+						'https://www.linkedin.com/in/ana-ruiz',
+					'verification_status' =>
+						'OFFICIAL_PUBLISHED',
+					'confidence_score' => 95,
+					'relevance_score' => 99,
+					'channel_provenance' => [
+						'name' => $provenance(
+							'OFFICIAL_PUBLISHED',
+							'https://example.com/equipo'
+						),
+						'job_title' => $provenance(
+							'OFFICIAL_PUBLISHED',
+							'https://example.com/equipo'
+						),
+						'linkedin_url' => $provenance(
+							'EXTERNALLY_CORROBORATED',
+							'https://www.linkedin.com/in/ana-ruiz'
+						),
+						'email' => $provenance(
+							'UNVERIFIED_SUGGESTION',
+							'https://directorio.example/ana'
+						),
+						'phone' => $provenance(
+							'UNVERIFIED_SUGGESTION',
+							'https://directorio.example/ana'
+						),
+					],
+				],
+				[
+					// Lower relevance, but WhatsApp is
+					// independently verified: this is
+					// the automatic primary.
+					'whatsapp' => '+18095550200',
+					'contact_type' => 'whatsapp',
+					'verification_status' =>
+						'EXTERNALLY_CORROBORATED',
+					'confidence_score' => 70,
+					'relevance_score' => 40,
+					'channel_provenance' => [
+						'whatsapp' => $provenance(
+							'EXTERNALLY_CORROBORATED',
+							'https://example.com/contacto'
+						),
+					],
+				],
+			],
+			1
+		);
+
+		$this->assertFalse($repository->rows[0]['is_primary']);
+		$this->assertTrue($repository->rows[1]['is_primary']);
+		$this->assertSame(
+			$repository->rows[1]['sales_contact_id'],
+			$result['primary_contact_id']
+		);
+	}
+
+	public function testVerifiedContactFormAloneIsActionablePrimary(): void
+	{
+		$repository = $this->fakeRepository();
+		$service = new SalesContactService($repository);
+
+		$result = $service->persistDiscoveredContacts(
+			77,
+			[[
+				'contact_form_url' =>
+					'https://example.com/contacto',
+				'contact_type' => 'contact_form',
+				'verification_status' =>
+					'OFFICIAL_PUBLISHED',
+				'relevance_score' => 50,
+				'channel_provenance' => [
+					'contact_form_url' => [
+						'verification_status' =>
+							'OFFICIAL_PUBLISHED',
+						'source_url' =>
+							'https://example.com/contacto',
+						'source_type' =>
+							'COMPANY_WEBSITE',
+						'confidence_score' => 90,
+					],
+				],
+			]],
+			1
+		);
+
+		$this->assertTrue($repository->rows[0]['is_primary']);
+		$this->assertSame(
+			$repository->rows[0]['sales_contact_id'],
+			$result['primary_contact_id']
+		);
+	}
+
+	public function testManualPrimaryPreservedAndDoNotContactNotActionable(): void
+	{
+		// Manually selected primary with an unverified
+		// channel stays primary; discovery does not
+		// reclassify that channel as verified.
+		$repository = $this->fakeRepository([
+			$this->existingRow([
+				'source_type' => 'MANUAL',
+				'verification_status' => 'MANUAL',
+				'is_primary' => true,
+				'channel_provenance' => json_encode([
+					'name' => [
+						'verification_status' => 'MANUAL',
+						'source_url' => null,
+						'source_type' => 'MANUAL',
+						'confidence_score' => 100,
+					],
+					'email' => [
+						'verification_status' =>
+							'UNVERIFIED_SUGGESTION',
+						'source_url' => null,
+						'source_type' => 'WEB',
+						'confidence_score' => 40,
+					],
+				]),
+			]),
+		]);
+		$service = new SalesContactService($repository);
+		$result = $service->persistDiscoveredContacts(
+			77,
+			[[
+				'email' => 'ventas@example.com',
+				'verification_status' =>
+					'OFFICIAL_PUBLISHED',
+				'relevance_score' => 99,
+			]],
+			1
+		);
+		$this->assertTrue($repository->rows[0]['is_primary']);
+		$this->assertFalse($repository->rows[1]['is_primary']);
+		$this->assertSame(10, $result['primary_contact_id']);
+		$provenance = json_decode(
+			$repository->rows[0]['channel_provenance'],
+			true
+		);
+		$this->assertSame(
+			'UNVERIFIED_SUGGESTION',
+			$provenance['email']['verification_status']
+		);
+
+		// A do_not_contact primary is preserved as a
+		// flag but is never the actionable target, and
+		// no second primary is promoted beside it.
+		$repository = $this->fakeRepository([
+			$this->existingRow([
+				'is_primary' => true,
+				'do_not_contact' => true,
+				'verification_status' =>
+					'OFFICIAL_PUBLISHED',
+			]),
+		]);
+		$service = new SalesContactService($repository);
+		$result = $service->persistDiscoveredContacts(
+			77,
+			[[
+				'email' => 'ventas@example.com',
+				'verification_status' =>
+					'OFFICIAL_PUBLISHED',
+				'relevance_score' => 99,
+			]],
+			1
+		);
+		$this->assertTrue($repository->rows[0]['is_primary']);
+		$this->assertFalse($repository->rows[1]['is_primary']);
+		$this->assertNull($result['primary_contact_id']);
+	}
+
+	public function testNameProvenanceOnlyForRetainedName(): void
+	{
+		$repository = $this->fakeRepository([
+			$this->existingRow(),
+		]);
+		$service = new SalesContactService($repository);
+
+		$service->persistDiscoveredContacts(
+			77,
+			[
+				[
+					// Same email, different person: the
+					// retained name stays Ana Ruiz, so
+					// Carlos Diaz name provenance must
+					// not be applied to her. The email
+					// channel itself is verified.
+					'first_name' => 'Carlos',
+					'last_name' => 'Diaz',
+					'email' => 'ana@example.com',
+					'verification_status' =>
+						'OFFICIAL_PUBLISHED',
+					'relevance_score' => 80,
+					'channel_provenance' => [
+						'name' => [
+							'verification_status' =>
+								'OFFICIAL_PUBLISHED',
+							'source_url' =>
+								'https://example.com/equipo',
+							'source_type' =>
+								'COMPANY_WEBSITE',
+							'confidence_score' => 95,
+						],
+						'email' => [
+							'verification_status' =>
+								'OFFICIAL_PUBLISHED',
+							'source_url' =>
+								'https://example.com/contacto',
+							'source_type' =>
+								'COMPANY_WEBSITE',
+							'confidence_score' => 95,
+						],
+					],
+				],
+			],
+			1
+		);
+
+		$row = $repository->rows[0];
+		$this->assertSame('Ana', $row['first_name']);
+		$this->assertSame('Ruiz', $row['last_name']);
+		$provenance = json_decode(
+			$row['channel_provenance'],
+			true
+		);
+		$this->assertSame(
+			'OFFICIAL_PUBLISHED',
+			$provenance['email']['verification_status']
+		);
+		$this->assertNotSame(
+			'OFFICIAL_PUBLISHED',
+			$provenance['name']['verification_status']
+				?? null
+		);
+		$this->assertTrue($row['is_primary']);
+
+		// Matching retained name: provenance applies.
+		$service->persistDiscoveredContacts(
+			77,
+			[
+				[
+					'first_name' => 'Ana',
+					'last_name' => 'Ruiz',
+					'email' => 'ana@example.com',
+					'verification_status' =>
+						'OFFICIAL_PUBLISHED',
+					'channel_provenance' => [
+						'name' => [
+							'verification_status' =>
+								'OFFICIAL_PUBLISHED',
+							'source_url' =>
+								'https://example.com/equipo',
+							'source_type' =>
+								'COMPANY_WEBSITE',
+							'confidence_score' => 95,
+						],
+						'email' => [
+							'verification_status' =>
+								'OFFICIAL_PUBLISHED',
+							'source_url' =>
+								'https://example.com/contacto',
+							'source_type' =>
+								'COMPANY_WEBSITE',
+							'confidence_score' => 95,
+						],
+					],
+				],
+			],
+			1
+		);
+		$provenance = json_decode(
+			$repository->rows[0]['channel_provenance'],
+			true
+		);
+		$this->assertSame(
+			'OFFICIAL_PUBLISHED',
+			$provenance['name']['verification_status']
+		);
+	}
+
 	public function testEvidenceUrlsOnlyOfficialSources(): void
 	{
 		$urls = SalesContactDiscoveryJobProcessor::evidenceUrls(

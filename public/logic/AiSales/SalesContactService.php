@@ -427,9 +427,10 @@ class SalesContactService
 	 *
 	 * Primary: an existing primary is never unset. When no
 	 * primary exists, the eligible contact (not
-	 * do_not_contact / REJECTED, with a usable channel)
-	 * with the highest relevance — preferring verified
-	 * contacts, then confidence — becomes primary.
+	 * do_not_contact / REJECTED, with an independently
+	 * verified actionable channel in channel_provenance)
+	 * with the highest relevance, then confidence,
+	 * becomes primary.
 	 *
 	 * @return array{created: int, updated: int,
 	 *               skipped: int,
@@ -1084,10 +1085,24 @@ class SalesContactService
 				}
 			}
 		}
-		// Name provenance follows the same rule.
+		// Name provenance follows the same rule, and is
+		// applied only when it supports the actual
+		// retained name (existing first/last are never
+		// overwritten by a different incoming name).
+		$retainedName = $this->normalizedName([
+			"first_name" => $changes["first_name"]
+				?? $current["first_name"] ?? null,
+			"last_name" => $changes["last_name"]
+				?? $current["last_name"] ?? null,
+		]);
+		$incomingName = $this->normalizedName($incoming);
 		$incomingNameEntry =
 			$incoming["channel_provenance"]["name"] ?? null;
-		if ($incomingNameEntry !== null) {
+		if (
+			$incomingNameEntry !== null &&
+			$retainedName !== '' &&
+			$retainedName === $incomingName
+		) {
 			$currentNameEntry =
 				$mergedProvenance["name"] ?? null;
 			if (
@@ -1222,7 +1237,8 @@ class SalesContactService
 	/** Whitelisted per-field provenance from agent output. */
 	private function normalizeProvenance(
 		mixed $raw,
-		array $channelValues
+		array $channelValues,
+		bool $allowManual = false
 	): array {
 		if (is_string($raw)) {
 			$decoded = json_decode($raw, true);
@@ -1244,6 +1260,9 @@ class SalesContactService
 				$entry["verification_status"] ?? ''
 			)));
 			$status = match ($status) {
+				"MANUAL" => $allowManual
+					? "MANUAL"
+					: "UNVERIFIED_SUGGESTION",
 				"OFFICIAL", "OFFICIAL_PUBLISHED" =>
 					"OFFICIAL_PUBLISHED",
 				"EXTERNALLY_CORROBORATED" =>
@@ -1297,12 +1316,13 @@ class SalesContactService
 		];
 		$provenance = $this->normalizeProvenance(
 			$current["channel_provenance"] ?? null,
-			$values
+			$values,
+			true
 		);
 		if ($provenance !== []) {
-			// Stored MANUAL entries survive normalization
-			// only via the manual-row guard above; other
-			// fields keep their recorded status.
+			// Explicit stored provenance (including
+			// MANUAL entries) is authoritative; fields
+			// without an entry stay unverified.
 			return $provenance;
 		}
 		$assigned = false;
@@ -1407,6 +1427,42 @@ class SalesContactService
 
 
 	/**
+	 * True when channel_provenance independently
+	 * verifies at least one actionable communication
+	 * channel actually present on the contact.
+	 */
+	private function hasVerifiedActionableChannel(
+		array $contact
+	): bool {
+		$provenance = $this->storedProvenance($contact);
+		foreach (
+			[
+				"email", "phone", "whatsapp",
+				"contact_form_url",
+			] as $field
+		) {
+			$value = $contact[$field] ?? null;
+			if (
+				$value === null ||
+				trim((string)$value) === ''
+			) {
+				continue;
+			}
+			$entry = $provenance[$field] ?? null;
+			if (
+				is_array($entry) &&
+				$this->verificationRank(
+					$entry["verification_status"] ?? null
+				) >= 3
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+
+	/**
 	 * Keep an existing primary; otherwise promote the
 	 * highest-relevance eligible contact (verified pool
 	 * preferred, confidence breaks relevance ties).
@@ -1421,13 +1477,39 @@ class SalesContactService
 					$contact["is_primary"] ?? false
 				)
 			) {
+				// A manually selected primary is
+				// preserved as-is (never unset, and
+				// its unverified channels are not
+				// treated as verified), but a
+				// do_not_contact / REJECTED primary
+				// is not an actionable target.
+				if (
+					$this->isDatabaseTrue(
+						$contact["do_not_contact"] ??
+							false
+					) ||
+					strtoupper(trim((string)(
+						$contact[
+							"verification_status"
+						] ?? ''
+					))) === "REJECTED"
+				) {
+					return null;
+				}
 				return (int)(
 					$contact["sales_contact_id"] ?? 0
 				) ?: null;
 			}
 		}
 
-		$eligible = array_filter(
+		// Automatic promotion requires at least one
+		// independently verified actionable channel
+		// (email, phone, WhatsApp or contact form) in
+		// channel_provenance. A verified name, job
+		// title or LinkedIn identity alone never makes
+		// an unverified channel eligible, and an
+		// unverified suggestion is never promoted.
+		$pool = array_filter(
 			$contacts,
 			function (array $contact): bool {
 				if (
@@ -1443,26 +1525,10 @@ class SalesContactService
 				) {
 					return false;
 				}
-				return
-					!empty($contact["email"]) ||
-					!empty($contact["whatsapp"]) ||
-					!empty($contact["contact_form_url"]) ||
-					!empty($contact["phone"]);
+				return $this->hasVerifiedActionableChannel(
+					$contact
+				);
 			}
-		);
-		if ($eligible === []) {
-			return null;
-		}
-
-		// Never automatically promote an unverified
-		// suggestion to the actionable primary target.
-		$pool = array_filter(
-			$eligible,
-			fn (array $contact): bool =>
-				$this->verificationRank(
-					$contact["verification_status"] ??
-						null
-				) >= 3
 		);
 		if ($pool === []) {
 			return null;
