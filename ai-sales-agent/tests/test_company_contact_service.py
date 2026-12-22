@@ -276,7 +276,9 @@ class CompanyContactServiceTest(
             95,
         )
 
-        self.assertTrue(
+        # Verified name/title/LinkedIn alone, with no
+        # actionable channel, is never automatic primary.
+        self.assertFalse(
             primary_contact.is_primary
         )
 
@@ -478,7 +480,7 @@ class CompanyContactServiceTest(
             "Anna",
         )
 
-        self.assertTrue(
+        self.assertFalse(
             response.contacts[0].is_primary
         )
 
@@ -607,7 +609,7 @@ class CompanyContactServiceTest(
             95,
         )
 
-        self.assertTrue(
+        self.assertFalse(
             response.contacts[0].is_primary
         )
 
