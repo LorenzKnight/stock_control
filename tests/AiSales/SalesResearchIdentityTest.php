@@ -328,7 +328,7 @@ final class SalesResearchIdentityTest extends TestCase
 							'text' => 'Verified country: Dominican Republic',
 							'status' => 'verified',
 							'strength' => 'official',
-							'source_urls' => []
+							'source_urls' => ['https://proamerican.example.com/']
 						]
 					],
 					'unknowns' => [
@@ -368,4 +368,186 @@ final class SalesResearchIdentityTest extends TestCase
 			$evidence['latest_attempt']['unknowns']
 		);
 	}
+
+	public function testFlatAndLegacyValuesAreNotVerifiedWithoutProvenance(): void
+	{
+		$flat = SalesResearchIdentity::reconcile(
+			[],
+			[],
+			['Verified name could not be established.'],
+			['verified_name' => 'Unsupported Legal Name SRL'],
+			[],
+			false
+		);
+		$name = $this->byField($flat['identity_fields'])['verified_name'];
+		$this->assertSame('inferred', $name['state']);
+		$this->assertSame('inferred', $name['strength']);
+		$this->assertSame(
+			['Verified name could not be established.'],
+			$flat['unknowns']
+		);
+
+		$legacy = SalesResearchIdentity::reconcileEvidence(
+			[
+				'identity_fields' => [],
+				'claims' => [],
+				'unknowns' => [
+					'Verified country could not be established.',
+					'Verified city could not be established.'
+				]
+			],
+			[
+				'verified_name' => 'Legacy Name SRL',
+				'country' => 'Dominican Republic',
+				'country_code' => 'DO',
+				'city' => 'Santo Domingo'
+			],
+			[],
+			'VERIFIED'
+		);
+		$byField = $this->byField($legacy['identity_fields']);
+		foreach (['verified_name', 'country', 'country_code', 'city'] as $field) {
+			$this->assertSame('inferred', $byField[$field]['state'], $field);
+			$this->assertSame('inferred', $byField[$field]['strength'], $field);
+		}
+		$this->assertCount(2, $legacy['unknowns']);
+	}
+
+
+	public function testUnsupportedVerifiedEntryAndClaimDowngrade(): void
+	{
+		$reconciled = SalesResearchIdentity::reconcile(
+			[[
+				'field' => 'city',
+				'value' => 'Santo Domingo',
+				'state' => 'verified',
+				'strength' => 'official',
+				'source_indexes' => [],
+				'source_urls' => []
+			]],
+			[[
+				'field' => 'city',
+				'text' => 'Verified city: Santo Domingo',
+				'status' => 'verified',
+				'strength' => 'official',
+				'source_indexes' => [],
+				'source_urls' => []
+			]],
+			[],
+			['city' => 'Santo Domingo'],
+			[],
+			false
+		);
+		$city = $this->byField($reconciled['identity_fields'])['city'];
+		$this->assertSame('inferred', $city['state']);
+		$this->assertSame('inferred', $reconciled['claims'][0]['status']);
+	}
+
+
+	public function testGenuineHistoricalAndManualProvenancePreserved(): void
+	{
+		$reconciled = SalesResearchIdentity::reconcile(
+			[[
+				'field' => 'verified_name',
+				'value' => 'Rodasi SRL',
+				'state' => 'verified',
+				'strength' => 'official',
+				'source_indexes' => [0],
+				'source_urls' => ['https://rodasi.example.com/']
+			]],
+			[],
+			[],
+			[
+				'verified_name' => 'Rodasi SRL',
+				'city' => 'Santo Domingo'
+			],
+			['city'],
+			true
+		);
+		$byField = $this->byField($reconciled['identity_fields']);
+		$this->assertSame('verified', $byField['verified_name']['state']);
+		$this->assertSame('official', $byField['verified_name']['strength']);
+		$this->assertSame(
+			['https://rodasi.example.com/'],
+			$byField['verified_name']['source_urls']
+		);
+		$this->assertSame('verified', $byField['city']['state']);
+		$this->assertSame('manual', $byField['city']['strength']);
+	}
+
+
+	public function testClaimSupportRejectsSubstringAndNegation(): void
+	{
+		$this->assertFalse(SalesResearchIdentity::claimSupportsValue(
+			'The company serves Dominican customers.',
+			'DO'
+		));
+		$this->assertFalse(SalesResearchIdentity::claimSupportsValue(
+			'The company is not located in Santo Domingo.',
+			'Santo Domingo'
+		));
+		$this->assertFalse(SalesResearchIdentity::claimSupportsValue(
+			'Formerly based in Santo Domingo, now elsewhere.',
+			'Santo Domingo'
+		));
+		$this->assertTrue(SalesResearchIdentity::claimSupportsValue(
+			'Verified city: Santo Domingo',
+			'Santo Domingo'
+		));
+		$this->assertTrue(SalesResearchIdentity::claimSupportsValue(
+			'Headquarters in Santo Domingo, Dominican Republic.',
+			'Santo Domingo'
+		));
+
+		$reconciled = SalesResearchIdentity::reconcile(
+			[],
+			[[
+				'field' => 'country_code',
+				'text' => 'The company serves Dominican customers.',
+				'status' => 'verified',
+				'strength' => 'official',
+				'source_urls' => ['https://example.com/']
+			]],
+			['Country code could not be established.'],
+			['country_code' => 'DO'],
+			[],
+			false
+		);
+		$code = $this->byField($reconciled['identity_fields'])['country_code'];
+		$this->assertSame('inferred', $code['state']);
+		$this->assertSame(
+			['Country code could not be established.'],
+			$reconciled['unknowns']
+		);
+	}
+
+
+	public function testVerifiedCountryDoesNotVerifyCountryCode(): void
+	{
+		$reconciled = SalesResearchIdentity::reconcile(
+			[],
+			[[
+				'field' => 'country',
+				'text' => 'Verified country: Dominican Republic',
+				'status' => 'verified',
+				'strength' => 'official',
+				'source_urls' => ['https://example.com/']
+			]],
+			['Country code could not be established.'],
+			[
+				'country' => 'Dominican Republic',
+				'country_code' => 'DO'
+			],
+			[],
+			false
+		);
+		$byField = $this->byField($reconciled['identity_fields']);
+		$this->assertSame('verified', $byField['country']['state']);
+		$this->assertSame('inferred', $byField['country_code']['state']);
+		$this->assertSame(
+			['Country code could not be established.'],
+			$reconciled['unknowns']
+		);
+	}
+
 }

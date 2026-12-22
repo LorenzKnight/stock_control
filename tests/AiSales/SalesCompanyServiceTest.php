@@ -1278,6 +1278,34 @@ final class SalesCompanyServiceTest extends TestCase
 				'description' => 'Verified description.',
 				'identity_source' => 'VERIFIED',
 				'manually_verified_fields' => '[]',
+				'research_evidence' => json_encode([
+					'identity_fields' => array_map(
+						static fn (array $entry): array => $entry + [
+							'state' => 'verified',
+							'strength' => 'official',
+							'source_indexes' => [0],
+							'source_urls' => [
+								'https://official.example.com/proamerican'
+							]
+						],
+						[
+							['field' => 'verified_name', 'value' => 'ProAmerican, S.R.L.'],
+							['field' => 'country', 'value' => 'Dominican Republic'],
+							['field' => 'country_code', 'value' => 'DO'],
+							['field' => 'city', 'value' => 'Santiago'],
+							['field' => 'industry', 'value' => 'Industrial supplies'],
+							['field' => 'business_activity', 'value' => 'Industrial supply distribution'],
+							['field' => 'language', 'value' => 'es'],
+							['field' => 'description', 'value' => 'Verified description.']
+						]
+					),
+					'claims' => [],
+					'unknowns' => [],
+					'evidence' => [[
+						'index' => 0,
+						'url' => 'https://official.example.com/proamerican'
+					]]
+				]),
 				'research_inventory_context' =>
 					'Verified inventory context.'
 			],
@@ -2084,8 +2112,8 @@ final class SalesCompanyServiceTest extends TestCase
 						'value' => 'New Name',
 						'state' => 'verified',
 						'strength' => 'external',
-						'source_indexes' => [],
-						'source_urls' => []
+						'source_indexes' => [0],
+						'source_urls' => ['https://new.example.com/']
 					],
 					[
 						'field' => 'country',
@@ -2100,8 +2128,8 @@ final class SalesCompanyServiceTest extends TestCase
 						'value' => 'Santo Domingo',
 						'state' => 'verified',
 						'strength' => 'official',
-						'source_indexes' => [],
-						'source_urls' => []
+						'source_indexes' => [0],
+						'source_urls' => ['https://new.example.com/']
 					]
 				]
 			]
@@ -2507,8 +2535,8 @@ final class SalesCompanyServiceTest extends TestCase
 						'value' => 'Santo Domingo',
 						'state' => 'verified',
 						'strength' => 'official',
-						'source_indexes' => [],
-						'source_urls' => []
+						'source_indexes' => [0],
+						'source_urls' => ['https://new.example.com/']
 					]
 				]
 			]

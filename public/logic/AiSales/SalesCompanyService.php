@@ -1299,10 +1299,10 @@ class SalesCompanyService
 	 * Per-field identity state already persisted for the
 	 * company: stored identity_fields where present, with
 	 * values re-anchored to the columns, otherwise derived
-	 * from the columns and identity_source (manual fields
-	 * are verified/manual, a verified identity's present
-	 * fields verified/external, anything else present is
-	 * inferred, absent is unknown).
+	 * from the columns (manual fields are verified/manual;
+	 * a legacy VERIFIED identity source is not field-specific
+	 * provenance, so unsupported present fields are inferred
+	 * and absent fields unknown).
 	 *
 	 * @return array<int, array> canonical order
 	 */
@@ -1313,29 +1313,6 @@ class SalesCompanyService
 		$storedFields = is_array($stored["identity_fields"] ?? null)
 			? $stored["identity_fields"]
 			: [];
-		// Legacy rows without per-field entries: a VERIFIED
-		// identity source verifies the present flat fields, so
-		// weaker incoming research cannot overwrite them.
-		if (strtoupper(trim((string)(
-			$company["identity_source"] ?? ''
-		))) === "VERIFIED") {
-			$reported = SalesResearchIdentity::normalizeIdentityFields(
-				$storedFields,
-				true
-			);
-			foreach ($this->flatValues($company) as $field => $value) {
-				if ($value !== null && !isset($reported[$field])) {
-					$storedFields[] = [
-						"field" => $field,
-						"value" => $value,
-						"state" => "verified",
-						"strength" => "external",
-						"source_indexes" => [],
-						"source_urls" => []
-					];
-				}
-			}
-		}
 		$reconciled = SalesResearchIdentity::reconcile(
 			$storedFields,
 			is_array($stored["claims"] ?? null)
@@ -1357,8 +1334,9 @@ class SalesCompanyService
 	 * flat research fields otherwise (verified_name is
 	 * verified/external, other present fields inferred,
 	 * absent unknown). A flat value fills a reported entry
-	 * that carries none, at inferred strength at most,
-	 * except verified_name.
+	 * that carries none, at inferred strength at most:
+	 * a flat verified_name without field evidence is not
+	 * verified.
 	 *
 	 * @return array<int, array> canonical order
 	 */

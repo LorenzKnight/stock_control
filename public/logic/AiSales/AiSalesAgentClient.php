@@ -1215,7 +1215,7 @@ class AiSalesAgentClient
 	 * {field, value, state, strength, source_indexes,
 	 *  source_urls}. Fields the agent did not report are
 	 * synthesized from the flat values (verified_name is
-	 * verified/external, other flat values inferred, absent
+	 * inferred (a flat verified_name is not evidence), absent
 	 * values unknown) so legacy payloads stay
 	 * distinguishable per field.
 	 */
@@ -1328,6 +1328,15 @@ class AiSalesAgentClient
 			if ($strength === "manual") {
 				$strength = "official";
 			}
+			// Verified requires field-specific provenance;
+			// an unsupported verified entry is inferred, so it
+			// cannot outrank a supported entry for the field.
+			if ($state === "verified"
+				&& $this->researchSourceIndexes($entry) === []
+				&& $this->researchSourceUrls($entry, $data) === []) {
+				$state = "inferred";
+				$strength = "inferred";
+			}
 
 			if ($state === "unknown") {
 				$strength = "unknown";
@@ -1388,10 +1397,6 @@ class AiSalesAgentClient
 			if ($value === null) {
 				$state = "unknown";
 				$strength = "unknown";
-
-			} elseif ($field === "verified_name") {
-				$state = "verified";
-				$strength = "external";
 
 			} else {
 				$state = "inferred";

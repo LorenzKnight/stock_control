@@ -20,6 +20,10 @@ namespace App\AiSales;
  *   (manual > verified > inferred > unknown), so a verified claim
  *   upgrades an unknown/inferred grid entry and a present flat
  *   value is never shown as unknown;
+ * - verified requires field-specific provenance (source indexes
+ *   or URLs) or explicit manual verification: a stored flat
+ *   value, a legacy VERIFIED identity source, or an unsupported
+ *   verified entry/claim is inferred, never verified;
  * - unknowns and unknown claims naming an established field are
  *   pruned, and claims/unknowns/sources are de-duplicated;
  * - every unknown statement also has an unknown claim, and the
@@ -360,6 +364,99 @@ final class SalesResearchIdentity
 		return self::dedupeUrls($urls);
 	}
 
+	/** Field-specific provenance for a verified assertion. */
+	private static function hasProvenance(
+		string $strength,
+		array $indexes,
+		array $urls,
+		bool $allowManual
+	): bool {
+		return $indexes !== [] || $urls !== []
+			|| ($allowManual && $strength === "manual");
+	}
+
+	/**
+	 * Downgrade a verified assertion without provenance.
+	 * Existence of a stored value is not evidence for it.
+	 *
+	 * @return array{0: string, 1: string} state, strength
+	 */
+	private static function provenanceState(
+		string $state,
+		string $strength,
+		array $indexes,
+		array $urls,
+		bool $allowManual
+	): array {
+		if ($state === "verified"
+			&& !self::hasProvenance(
+				$strength,
+				$indexes,
+				$urls,
+				$allowManual
+			)) {
+			return ["inferred", "inferred"];
+		}
+		return [$state, $strength];
+	}
+
+	/**
+	 * Whether claim text actually supports a field value.
+	 * An exact ``Field: value`` label supports it; otherwise
+	 * the value must occur as whole tokens (never a misleading
+	 * substring such as DO inside Dominican) and must not be
+	 * negated by the words immediately before that occurrence.
+	 */
+	public static function claimSupportsValue(
+		string $text,
+		?string $value
+	): bool {
+		if ($value === null || trim($value) === '') {
+			return false;
+		}
+		$label = self::claimLabelValue($text);
+		if ($label !== null) {
+			return self::dedupeKey($label)
+				=== self::dedupeKey($value);
+		}
+		$claimTokens = array_values(array_filter(
+			explode(' ', self::dedupeKey($text)),
+			static fn (string $token): bool => $token !== ''
+		));
+		$valueTokens = array_values(array_filter(
+			explode(' ', self::dedupeKey($value)),
+			static fn (string $token): bool => $token !== ''
+		));
+		if ($valueTokens === []
+			|| count($valueTokens) > count($claimTokens)) {
+			return false;
+		}
+		$negations = [
+			"not", "no", "never", "formerly", "previously",
+			"outside", "nunca", "antes", "fuera", "inte",
+			"aldrig", "tidigare"
+		];
+		$lastStart = count($claimTokens) - count($valueTokens);
+		for ($start = 0; $start <= $lastStart; $start++) {
+			if (array_slice(
+				$claimTokens,
+				$start,
+				count($valueTokens)
+			) !== $valueTokens) {
+				continue;
+			}
+			$before = array_slice(
+				$claimTokens,
+				max(0, $start - 4),
+				min(4, $start)
+			);
+			if (array_intersect($before, $negations) === []) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/**
 	 * Normalize identity_fields entries to canonical entries
 	 * keyed by field; duplicate spellings keep the strongest.
@@ -397,19 +494,29 @@ final class SalesResearchIdentity
 			if ($value === null) {
 				$state = "unknown";
 			}
+			$indexes = self::sourceIndexes(
+				$entry["source_indexes"] ?? []
+			);
+			$urls = self::entryUrls($entry);
+			$strength = self::normalizeStrength(
+				$entry["strength"] ?? null,
+				$state,
+				$allowManual
+			);
+			[$state, $strength] = self::provenanceState(
+				$state,
+				$strength,
+				$indexes,
+				$urls,
+				$allowManual
+			);
 			$candidate = [
 				"field" => $field,
 				"value" => $value,
 				"state" => $state,
-				"strength" => self::normalizeStrength(
-					$entry["strength"] ?? null,
-					$state,
-					$allowManual
-				),
-				"source_indexes" => self::sourceIndexes(
-					$entry["source_indexes"] ?? []
-				),
-				"source_urls" => self::entryUrls($entry)
+				"strength" => $strength,
+				"source_indexes" => $indexes,
+				"source_urls" => $urls
 			];
 			$existing = $normalized[$field] ?? null;
 			if ($existing === null
@@ -482,6 +589,24 @@ final class SalesResearchIdentity
 					?? $claim["verification"] ?? null,
 				$text
 			);
+			$indexes = self::sourceIndexes(
+				$claim["source_indexes"] ?? []
+			);
+			$urls = $state === "unknown"
+				? []
+				: self::entryUrls($claim);
+			$strength = self::normalizeStrength(
+				$claim["strength"] ?? null,
+				$state,
+				$allowManual
+			);
+			[$state, $strength] = self::provenanceState(
+				$state,
+				$strength,
+				$indexes,
+				$urls,
+				$allowManual
+			);
 			$normalizedClaims[] = [
 				"field" => self::canonicalClaimField(
 					self::nullableString(
@@ -492,23 +617,27 @@ final class SalesResearchIdentity
 				),
 				"text" => $text,
 				"status" => $state,
-				"strength" => self::normalizeStrength(
-					$claim["strength"] ?? null,
-					$state,
-					$allowManual
-				),
-				"source_indexes" => self::sourceIndexes(
-					$claim["source_indexes"] ?? []
-				),
-				"source_urls" => $state === "unknown"
-					? []
-					: self::entryUrls($claim),
+				"strength" => $strength,
+				"source_indexes" => $indexes,
+				"source_urls" => $urls,
 				"source_url" => null
 			];
 		}
 		foreach ($normalizedClaims as $position => $claim) {
 			$normalizedClaims[$position]["source_url"] =
 				$claim["source_urls"][0] ?? null;
+			// Explicit manual verification is provenance for a
+			// claim that supports the manually verified value.
+			if (in_array($claim["field"], $manualFields, true)
+				&& self::claimSupportsValue(
+					$claim["text"],
+					self::nullableString(
+						$flatValues[$claim["field"]] ?? null
+					)
+				)) {
+				$normalizedClaims[$position]["status"] = "verified";
+				$normalizedClaims[$position]["strength"] = "manual";
+			}
 		}
 
 		$fields = [];
@@ -592,14 +721,10 @@ final class SalesResearchIdentity
 				);
 			}
 			foreach ($fieldClaims as $claim) {
-				$label = self::claimLabelValue($claim["text"]);
 				$compatible = $value === null
-					|| ($label !== null
-						&& self::dedupeKey($label)
-							=== self::dedupeKey($value))
-					|| str_contains(
-						self::dedupeKey($claim["text"]),
-						self::dedupeKey($value)
+					|| self::claimSupportsValue(
+						$claim["text"],
+						$value
 					);
 				if ($compatible) {
 					$consider(
@@ -611,12 +736,9 @@ final class SalesResearchIdentity
 				}
 			}
 			if ($flat !== null) {
-				$consider(
-					$field === "verified_name" ? "verified" : "inferred",
-					$field === "verified_name" ? "external" : "inferred",
-					[],
-					[]
-				);
+				// A stored flat value (including verified_name)
+				// is not evidence for itself.
+				$consider("inferred", "inferred", [], []);
 			}
 
 			if ($value !== null && $best !== null
@@ -671,16 +793,6 @@ final class SalesResearchIdentity
 			if ($entry["state"] === "verified" && $entry["value"] !== null) {
 				$established[$entry["field"]] = true;
 			}
-			if (in_array($entry["field"], ["industry", "language"], true)
-				&& $entry["value"] !== null) {
-				$established[$entry["field"]] = true;
-			}
-		}
-		if (isset($established["country"])) {
-			$established["country_code"] = true;
-		}
-		if (isset($established["country_code"])) {
-			$established["country"] = true;
 		}
 
 		$keptClaims = [];
@@ -776,28 +888,12 @@ final class SalesResearchIdentity
 		$storedFields = is_array($evidence["identity_fields"] ?? null)
 			? $evidence["identity_fields"]
 			: [];
-		// Legacy rows without per-field entries: a VERIFIED
-		// identity source verifies the present flat fields.
-		if (strtoupper(trim((string)$identitySource)) === "VERIFIED") {
-			$reported = self::normalizeIdentityFields(
-				$storedFields,
-				true
-			);
-			foreach ($flatValues as $field => $value) {
-				if (is_string($value) && trim($value) !== ''
-					&& isset(self::FIELDS[$field])
-					&& !isset($reported[$field])) {
-					$storedFields[] = [
-						"field" => $field,
-						"value" => $value,
-						"state" => "verified",
-						"strength" => "external",
-						"source_indexes" => [],
-						"source_urls" => []
-					];
-				}
-			}
-		}
+		// A legacy VERIFIED identity source is not field-specific
+		// provenance: present flat fields stay inferred unless an
+		// identity entry/claim with sources, or manual
+		// verification, supports that exact field.  The parameter
+		// is retained for caller compatibility.
+		unset($identitySource);
 		$reconciled = self::reconcile(
 			$storedFields,
 			is_array($evidence["claims"] ?? null)
@@ -850,9 +946,6 @@ final class SalesResearchIdentity
 					&& $entry["value"] !== null) {
 					$established[$entry["field"]] = true;
 				}
-			}
-			if (isset($established["country"])) {
-				$established["country_code"] = true;
 			}
 			$attemptUnknowns = [];
 			foreach ($attemptReconciled["unknowns"] as $text) {

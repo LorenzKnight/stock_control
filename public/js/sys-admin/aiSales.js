@@ -1786,6 +1786,62 @@ window.loadAiSales = async function () {
 		return strength;
 	}
 
+	function researchProvenanceState(state, strength, indexes, urls) {
+		// Verified requires field-specific provenance.  A stored
+		// value, legacy VERIFIED source or unsupported verified
+		// assertion is inferred; explicit manual strength in a
+		// stored entry is provenance, external claims never mint
+		// it here because PHP already reconciles on read/write.
+		if (state === 'verified'
+			&& strength !== 'manual'
+			&& !(Array.isArray(indexes) && indexes.length > 0)
+			&& !(Array.isArray(urls) && urls.length > 0)) {
+			return { state: 'inferred', strength: 'inferred' };
+		}
+		return { state, strength };
+	}
+
+	function researchClaimSupportsValue(text, value) {
+		if (!value) {
+			return false;
+		}
+		const label = researchClaimLabelValue(text);
+		if (label) {
+			return researchDedupeKey(label)
+				=== researchDedupeKey(value);
+		}
+		const claimTokens = researchDedupeKey(text)
+			.split(' ').filter(Boolean);
+		const valueTokens = researchDedupeKey(value)
+			.split(' ').filter(Boolean);
+		if (!valueTokens.length
+			|| valueTokens.length > claimTokens.length) {
+			return false;
+		}
+		const negations = new Set([
+			'not', 'no', 'never', 'formerly', 'previously',
+			'outside', 'nunca', 'antes', 'fuera', 'inte',
+			'aldrig', 'tidigare'
+		]);
+		for (let start = 0;
+			start <= claimTokens.length - valueTokens.length;
+			start++) {
+			if (!valueTokens.every(
+				(token, offset) => claimTokens[start + offset] === token
+			)) {
+				continue;
+			}
+			const before = claimTokens.slice(
+				Math.max(0, start - 4),
+				start
+			);
+			if (!before.some(token => negations.has(token))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	function researchRank(entry) {
 		const states = { unknown: 0, inferred: 1, verified: 2 };
 		const strengths = {
@@ -1812,11 +1868,32 @@ window.loadAiSales = async function () {
 			if (!text) {
 				return;
 			}
-			const status = normalizeResearchState(
+			let status = normalizeResearchState(
 				entry.status || entry.state || entry.confidence
 				|| entry.level || entry.verification,
 				true
 			);
+			let strength = normalizeResearchStrength(
+				entry.strength,
+				status
+			);
+			const sourceIndexes = Array.isArray(entry.source_indexes)
+				? entry.source_indexes
+				: [];
+			const sourceUrls = status === 'unknown'
+				? []
+				: dedupeResearchUrls(
+					Array.isArray(entry.source_urls)
+						&& entry.source_urls.length > 0
+						? entry.source_urls
+						: [entry.source_url || entry.url]
+				);
+			({ state: status, strength } = researchProvenanceState(
+				status,
+				strength,
+				sourceIndexes,
+				sourceUrls
+			));
 			normalized.push({
 				field: canonicalResearchClaimField(
 					entry.field || entry.name || entry.attribute,
@@ -1824,21 +1901,9 @@ window.loadAiSales = async function () {
 				),
 				text,
 				status,
-				strength: normalizeResearchStrength(
-					entry.strength,
-					status
-				),
-				source_indexes: Array.isArray(entry.source_indexes)
-					? entry.source_indexes
-					: [],
-				source_urls: status === 'unknown'
-					? []
-					: dedupeResearchUrls(
-						Array.isArray(entry.source_urls)
-							&& entry.source_urls.length > 0
-							? entry.source_urls
-							: [entry.source_url || entry.url]
-					)
+				strength,
+				source_indexes: sourceIndexes,
+				source_urls: sourceUrls
 			});
 		});
 		return normalized;
@@ -1870,41 +1935,37 @@ window.loadAiSales = async function () {
 			if (!value) {
 				state = 'unknown';
 			}
+			const sourceIndexes = Array.isArray(entry.source_indexes)
+				? entry.source_indexes
+				: [];
+			const sourceUrls = dedupeResearchUrls(
+				entry.source_urls || []
+			);
+			let strength = normalizeResearchStrength(
+				entry.strength,
+				state
+			);
+			({ state, strength } = researchProvenanceState(
+				state,
+				strength,
+				sourceIndexes,
+				sourceUrls
+			));
 			const candidate = {
 				field,
 				value,
 				state,
-				strength: normalizeResearchStrength(
-					entry.strength,
-					state
-				),
-				source_indexes: Array.isArray(entry.source_indexes)
-					? entry.source_indexes
-					: [],
-				source_urls: dedupeResearchUrls(entry.source_urls || [])
+				strength,
+				source_indexes: sourceIndexes,
+				source_urls: sourceUrls
 			};
 			if (!entries[field]
 				|| researchRank(candidate) > researchRank(entries[field])) {
 				entries[field] = candidate;
 			}
 		});
-		// Legacy VERIFIED rows without per-field entries verify
-		// their present flat fields.
-		if (String(company.identity_source || '').toUpperCase()
-			=== 'VERIFIED') {
-			RESEARCH_IDENTITY_FIELDS.forEach(field => {
-				if (company[field] && !entries[field]) {
-					entries[field] = {
-						field,
-						value: company[field],
-						state: 'verified',
-						strength: 'external',
-						source_indexes: [],
-						source_urls: []
-					};
-				}
-			});
-		}
+		// A legacy VERIFIED identity source is not field-specific
+		// provenance and never promotes flat fields here.
 
 		let manualFields = company.manually_verified_fields;
 		if (typeof manualFields === 'string') {
@@ -1917,6 +1978,16 @@ window.loadAiSales = async function () {
 		manualFields = (Array.isArray(manualFields) ? manualFields : [])
 			.map(field => canonicalResearchField(field))
 			.filter(Boolean);
+		claims.forEach(claim => {
+			if (manualFields.includes(claim.field)
+				&& researchClaimSupportsValue(
+					claim.text,
+					company[claim.field] || null
+				)) {
+				claim.status = 'verified';
+				claim.strength = 'manual';
+			}
+		});
 
 		const fields = RESEARCH_IDENTITY_FIELDS.map(field => {
 			const columnValue = company[field] || null;
@@ -1968,13 +2039,8 @@ window.loadAiSales = async function () {
 				});
 			}
 			fieldClaims.forEach(claim => {
-				const label = researchClaimLabelValue(claim.text);
 				const compatible = !value
-					|| (label
-						&& researchDedupeKey(label)
-							=== researchDedupeKey(value))
-					|| researchDedupeKey(claim.text)
-						.includes(researchDedupeKey(value));
+					|| researchClaimSupportsValue(claim.text, value);
 				if (compatible) {
 					consider({
 						state: claim.status,
@@ -1984,13 +2050,10 @@ window.loadAiSales = async function () {
 				}
 			});
 			if (columnValue) {
+				// A stored flat value is not evidence for itself.
 				consider({
-					state: field === 'verified_name'
-						? 'verified'
-						: 'inferred',
-					strength: field === 'verified_name'
-						? 'external'
-						: 'inferred',
+					state: 'inferred',
+					strength: 'inferred',
 					source_urls: []
 				});
 			}
@@ -2022,32 +2085,12 @@ window.loadAiSales = async function () {
 			};
 		});
 
-		const countryEntry = fields.find(e => e.field === 'country');
-		const codeEntry = fields.find(e => e.field === 'country_code');
-		if (countryEntry?.state === 'verified' && codeEntry?.value
-			&& /^[A-Za-z]{2}$/.test(codeEntry.value)) {
-			codeEntry.state = 'verified';
-			codeEntry.strength = countryEntry.strength;
-			codeEntry.source_urls = dedupeResearchUrls([
-				...codeEntry.source_urls, ...countryEntry.source_urls
-			]);
-		}
 		const established = new Set();
 		fields.forEach(entry => {
 			if (entry.state === 'verified' && entry.value) {
 				established.add(entry.field);
 			}
-			if (['industry', 'language'].includes(entry.field)
-				&& entry.value) {
-				established.add(entry.field);
-			}
 		});
-		if (established.has('country')) {
-			established.add('country_code');
-		}
-		if (established.has('country_code')) {
-			established.add('country');
-		}
 
 		const keptClaims = [];
 		const seenClaims = new Set();
@@ -4030,9 +4073,8 @@ window.loadAiSales = async function () {
 
 	// Per-field identity state: stored identity_fields when
 	// present, otherwise derived from the company columns
-	// (manual fields verified/manual, verified_name
-	// verified/external, other present values inferred,
-	// absent values unknown) so legacy rows stay
+	// (manual fields verified/manual; unsupported flat or
+	// legacy values inferred, absent values unknown) so rows stay
 	// distinguishable per field.
 	function researchIdentityFields(company) {
 		// Derived from identity_fields + claims + columns so

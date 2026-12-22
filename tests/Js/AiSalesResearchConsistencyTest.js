@@ -252,14 +252,14 @@ const occurrences = (haystack, needle) =>
 					text: 'Verified country: Dominican Republic',
 					status: 'verified',
 					strength: 'official',
-					source_urls: []
+					source_urls: ['https://proamerican.example.com/']
 				},
 				{
 					field: 'headquarters_city',
 					text: 'Verified city: Santo Domingo',
 					status: 'verified',
 					strength: 'official',
-					source_urls: []
+					source_urls: ['https://proamerican.example.com/']
 				}
 			],
 			unknowns: [
@@ -321,6 +321,48 @@ const occurrences = (haystack, needle) =>
 	assert(
 		proAmerican.indexOf('Latest research attempt')
 			< proAmerican.indexOf('Verified industry: Auto parts')
+	);
+
+	// Legacy VERIFIED + flat values without field provenance
+	// render inferred, never verified, and unknowns survive.
+	const legacy = render({
+		sales_company_id: 79,
+		company_name: 'Legacy',
+		research_status: 'COMPLETED',
+		research_summary: 'Legacy summary.',
+		verified_name: 'Legacy Name SRL',
+		country: 'Dominican Republic',
+		country_code: 'DO',
+		city: 'Santo Domingo',
+		identity_source: 'VERIFIED',
+		manually_verified_fields: '[]',
+		research_sources: '[]',
+		research_evidence: JSON.stringify({
+			claims: [{
+				field: 'country_code',
+				text: 'The company serves Dominican customers.',
+				status: 'verified',
+				strength: 'official',
+				source_urls: ['https://example.com/']
+			}],
+			unknowns: [
+				'Verified country could not be established from the evidence.',
+				'Country code could not be established.'
+			],
+			evidence: [],
+			identity_fields: []
+		})
+	});
+	assert(legacy.includes('Inferred'));
+	assert(
+		legacy.includes(
+			'Verified country could not be established'
+		),
+		'legacy unknown not pruned by unsupported flat value'
+	);
+	assert(
+		legacy.includes('Country code could not be established'),
+		'substring claim does not establish country code'
 	);
 
 	// Stale score: research newer than qualification.
