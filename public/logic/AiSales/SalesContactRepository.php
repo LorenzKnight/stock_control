@@ -53,7 +53,17 @@ class SalesContactRepository
 			],
 			$where,
 			[
-				"order_by" => "created_at",
+				// Primary contact first, then newest
+				// first; sales_contact_id breaks
+				// created_at ties so the order is
+				// stable across calls. select_from
+				// appends the direction to the raw
+				// order_by, hence the trailing column
+				// without its own direction.
+				"order_by" =>
+					"is_primary DESC, " .
+					"created_at DESC NULLS LAST, " .
+					"sales_contact_id",
 				"order_direction" => "DESC",
 				"return_type" => "array"
 			]

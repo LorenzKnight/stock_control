@@ -639,6 +639,180 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 	}
 
 
+	public function testContactPrimaryFirstOrderingAndWhatsappCorrectionPersist(): void
+	{
+		$seed = $this->seedResearchProspect();
+		$companyId = $seed['company_id'];
+		$primaryId = (int)pg_fetch_result(
+			pg_query_params(
+				self::$connection,
+				'SELECT sales_contact_id ' .
+				'FROM sales_contacts ' .
+				'WHERE sales_company_id = $1 ' .
+				'AND is_primary',
+				[$companyId]
+			),
+			0,
+			0
+		);
+		$this->assertGreaterThan(0, $primaryId);
+
+		// Primary is the oldest contact; two newer
+		// non-primary contacts share a created_at.
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_contacts ' .
+			"SET created_at = '2026-12-20 10:00:00' " .
+			'WHERE sales_contact_id = $1',
+			[$primaryId]
+		);
+		$insert = function (
+			string $firstName,
+			?string $whatsapp,
+			string $createdAt
+		) use ($companyId, $seed): int {
+			return $this->insertReturningId(
+				'INSERT INTO sales_contacts (' .
+				'sales_company_id, first_name, ' .
+				'whatsapp, contact_type, ' .
+				'verification_status, ' .
+				'confidence_score, relevance_score, ' .
+				'evidence, source_url, source_type, ' .
+				'channel_provenance, is_primary, ' .
+				'created_by, created_at) VALUES (' .
+				"{$companyId}, '{$firstName}', " .
+				($whatsapp === null
+					? 'NULL'
+					: "'{$whatsapp}'") .
+				", 'whatsapp', " .
+				"'OFFICIAL_PUBLISHED', 95, 60, " .
+				"'WhatsApp published on official " .
+				"contact page', " .
+				"'https://onelux.example.com/contacto', " .
+				"'COMPANY_WEBSITE', " .
+				'\'{"whatsapp":{"verification_status":' .
+				'"OFFICIAL_PUBLISHED","source_url":' .
+				'"https://onelux.example.com/contacto",' .
+				'"source_type":"COMPANY_WEBSITE",' .
+				'"confidence_score":95}}\'::jsonb, ' .
+				"FALSE, {$seed['user_id']}, " .
+				"'{$createdAt}') " .
+				'RETURNING sales_contact_id'
+			);
+		};
+		$misclassifiedId = $insert(
+			'',
+			'+18095550100',
+			'2026-12-22 10:00:00'
+		);
+		$sameTimeId = $insert(
+			'Bob',
+			null,
+			'2026-12-22 10:00:00'
+		);
+
+		$repository = new SalesContactRepository();
+		$result = $repository->findByCompanyId(
+			$companyId
+		);
+		$this->assertTrue($result['success']);
+		$this->assertSame(
+			[$primaryId, $sameTimeId, $misclassifiedId],
+			array_map(
+				fn (array $row): int =>
+					(int)$row['sales_contact_id'],
+				$result['data']
+			)
+		);
+
+		// Fresh official phone-only evidence corrects
+		// the misclassified WhatsApp in PostgreSQL:
+		// whatsapp becomes NULL, phone is retained,
+		// the contact row and primary survive.
+		$service = new \App\AiSales\SalesContactService(
+			$repository
+		);
+		$counts = $service->persistDiscoveredContacts(
+			$companyId,
+			[[
+				'phone' => '+1 809 555 0100',
+				'contact_type' => 'phone',
+				'department' => 'generic',
+				'source_url' =>
+					'https://onelux.example.com/contacto',
+				'source_type' => 'COMPANY_WEBSITE',
+				'verification_status' =>
+					'OFFICIAL_PUBLISHED',
+				'confidence_score' => 90,
+				'relevance_score' => 60,
+				'evidence' => [
+					'Phone published on official ' .
+					'contact page',
+				],
+				'channel_provenance' => [
+					'phone' => [
+						'verification_status' =>
+							'OFFICIAL_PUBLISHED',
+						'source_url' =>
+							'https://onelux.example.com/contacto',
+						'source_type' =>
+							'COMPANY_WEBSITE',
+						'confidence_score' => 90,
+					],
+				],
+			]],
+			$seed['user_id']
+		);
+		$this->assertSame(0, $counts['created']);
+		$this->assertSame(
+			$primaryId,
+			$counts['primary_contact_id']
+		);
+
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT phone, whatsapp, contact_type, ' .
+			'verification_status, confidence_score, ' .
+			'evidence, channel_provenance ' .
+			'FROM sales_contacts ' .
+			'WHERE sales_contact_id = $1',
+			[$misclassifiedId]
+		));
+		$this->assertNotFalse($row);
+		$this->assertNull($row['whatsapp']);
+		$this->assertSame(
+			'+1 809 555 0100',
+			$row['phone']
+		);
+		$this->assertSame('phone', $row['contact_type']);
+		$this->assertSame(
+			'OFFICIAL_PUBLISHED',
+			$row['verification_status']
+		);
+		$this->assertSame('90', $row['confidence_score']);
+		$this->assertStringContainsString(
+			'[correction',
+			$row['evidence']
+		);
+		$this->assertStringContainsString(
+			'WhatsApp published on official',
+			$row['evidence']
+		);
+		$provenance = json_decode(
+			$row['channel_provenance'],
+			true
+		);
+		$this->assertSame(
+			'phone_only_confirmed',
+			$provenance['whatsapp']['correction']
+		);
+		$this->assertSame(
+			'UNVERIFIED_SUGGESTION',
+			$provenance['whatsapp']
+				['verification_status']
+		);
+	}
+
 	public function testMigration003UpgradesExistingCompaniesAndConvergesWithDump(): void
 	{
 		$migration = file_get_contents(

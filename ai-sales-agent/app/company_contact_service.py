@@ -10,7 +10,11 @@ Order of evidence:
    ``OFFICIAL_PUBLISHED``.  A named person is *not* required: a
    published ``ventas@``/``contacto@``/``info@`` is a real contact.
    Verified ``evidence_urls`` from company research are fetched
-   directly instead of redoing homepage/about/contact discovery.
+   directly first.  Finding one direct channel there does not
+   stop discovery: while a verified official email or a
+   phone/WhatsApp channel is still missing, homepage/contact
+   discovery still runs inside the same shared deadline, and
+   partial contacts already found are preserved if it fails.
 2. External search + AI only *supplement* named-person contacts.
    Email/phone/LinkedIn fields survive only when verbatim in the
    cited snippet; anything else is dropped, never guessed.  Such
@@ -42,6 +46,7 @@ from .company_contact_extraction import (
     dedupe_and_rank,
     ensure_channel_provenance,
     domains_match,
+    emails_in_text,
     extract_contacts_from_pages,
     extract_contacts_from_text,
     fold,
@@ -49,6 +54,7 @@ from .company_contact_extraction import (
     normalise_domain,
     normalise_email,
     normalise_phone,
+    phone_numbers_in_text,
     relevance_for,
 )
 from .official_website import OfficialWebsiteRetriever
@@ -210,7 +216,19 @@ class CompanyContactService:
         )
         pages = []
         failures: list[str] = []
-        deadline = time.monotonic() + _OFFICIAL_TIMEOUT_SECONDS
+        contacts: list[ExtractedContact] = []
+        started = time.monotonic()
+        deadline = started + _OFFICIAL_TIMEOUT_SECONDS
+        discovery_possible = bool(request.website or request.domain)
+        # Reserve part of the one shared deadline for homepage/
+        # contact discovery: evidence pages that yield only a
+        # phone (or only an email) must not consume the whole
+        # budget before the missing channel can be sought.
+        evidence_deadline = (
+            started + _OFFICIAL_TIMEOUT_SECONDS * 0.6
+            if official_evidence and discovery_possible
+            else deadline
+        )
 
         def remaining() -> float:
             return deadline - time.monotonic()
@@ -218,63 +236,100 @@ class CompanyContactService:
         try:
             if official_evidence:
                 for index, url in enumerate(official_evidence):
-                    left = remaining()
-                    if left <= 0:
-                        failures.append("total_timeout")
+                    evidence_left = evidence_deadline - time.monotonic()
+                    if evidence_left <= 0:
+                        if remaining() <= 0:
+                            failures.append("total_timeout")
+                        else:
+                            diagnostics[
+                                "evidence_budget_exhausted"
+                            ] = True
                         break
-                    share = left / (len(official_evidence) - index)
-                    result = await self._retrieve_url(
-                        retriever, url, max(1.0, share)
+                    share = evidence_left / (
+                        len(official_evidence) - index
                     )
+                    try:
+                        result = await self._retrieve_url(
+                            retriever,
+                            url,
+                            min(max(0.1, share), remaining()),
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        # One evidence page failing must not
+                        # lose the others or block discovery.
+                        failures.append("official_retrieval_failed")
+                        continue
                     pages.extend(result.pages)
                     failures.extend(result.failure_codes)
             contacts = (
                 extract_contacts_from_pages(pages, company_domain)
                 if pages else []
             )
-            has_direct = any(
-                contact.email or contact.phone
-                or contact.whatsapp or contact.contact_form_url
-                for contact in contacts
-            )
-            # One retrieved research page must not block
-            # contact-page discovery while direct business
-            # contacts are still missing.
-            if (
-                not has_direct
-                and (request.website or request.domain)
-                and remaining() > 2.0
-            ):
-                diagnostics["contact_page_discovery"] = True
-                result = await retriever.retrieve(
-                    website=request.website,
-                    domain=request.domain,
-                    timeout_seconds=max(1.0, remaining()),
-                    execution_profile="async_research",
-                )
-                seen = {
-                    getattr(page, "final_url", "")
-                    or getattr(page, "url", "")
-                    for page in pages
-                }
-                for page in result.pages:
-                    page_url = (
-                        getattr(page, "final_url", "")
-                        or getattr(page, "url", "")
-                    )
-                    if page_url not in seen:
-                        pages.append(page)
-                        seen.add(page_url)
-                failures.extend(result.failure_codes)
-                if company_domain is None and result.start_url:
-                    company_domain = normalise_domain(result.start_url)
-                contacts = (
-                    extract_contacts_from_pages(pages, company_domain)
-                    if pages else []
-                )
-            elif not official_evidence and not (
-                request.website or request.domain
-            ):
+            # A single direct channel is not completeness: a
+            # phone without an email (or an email/form without
+            # a phone/WhatsApp) still triggers homepage/contact
+            # discovery within the shared deadline.
+            missing = _missing_official_channels(contacts)
+            diagnostics["contact_discovery_missing_channels"] = missing
+            diagnostics["contact_page_discovery"] = False
+            if missing and discovery_possible:
+                if remaining() > 2.0:
+                    diagnostics["contact_page_discovery"] = True
+                    partial_contacts = contacts
+                    try:
+                        result = await retriever.retrieve(
+                            website=request.website,
+                            domain=request.domain,
+                            timeout_seconds=max(0.1, remaining()),
+                            execution_profile="async_research",
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        # Partial contacts already found are
+                        # preserved; diagnostics carry a
+                        # controlled code, never the message.
+                        failures.append("official_retrieval_failed")
+                        result = None
+                    if result is not None:
+                        seen = {
+                            (
+                                getattr(page, "final_url", "")
+                                or getattr(page, "url", "")
+                            ).rstrip("/")
+                            for page in pages
+                        }
+                        for page in result.pages:
+                            page_url = (
+                                getattr(page, "final_url", "")
+                                or getattr(page, "url", "")
+                            )
+                            if page_url.rstrip("/") not in seen:
+                                pages.append(page)
+                                seen.add(page_url.rstrip("/"))
+                        failures.extend(result.failure_codes)
+                        if company_domain is None and result.start_url:
+                            company_domain = normalise_domain(
+                                result.start_url
+                            )
+                        discovered = (
+                            extract_contacts_from_pages(
+                                pages, company_domain
+                            )
+                            if pages else []
+                        )
+                        # Never lose a partial channel to a
+                        # re-extraction with a refined domain.
+                        contacts = dedupe_and_rank(
+                            partial_contacts + discovered
+                        )
+                else:
+                    diagnostics[
+                        "contact_page_discovery_skipped"
+                    ] = "deadline"
+            elif not official_evidence and not discovery_possible:
                 failures.append("no_official_website")
         except asyncio.CancelledError:
             raise
@@ -283,10 +338,13 @@ class CompanyContactService:
             # or the external supplement; diagnostics carry a
             # controlled code, never the message.
             failures.append("official_retrieval_failed")
-            contacts = (
-                extract_contacts_from_pages(pages, company_domain)
-                if pages else []
-            )
+            if not contacts and pages:
+                contacts = extract_contacts_from_pages(
+                    pages, company_domain
+                )
+        diagnostics["official_missing_channels"] = (
+            _missing_official_channels(contacts)
+        )
         diagnostics["official_retrieval_failures"] = failures[:10]
         diagnostics["transient_failure"] = any(
             _is_transient_failure(code) for code in failures
@@ -520,13 +578,9 @@ Identify up to 3 named contacts for this company.
             company_name, folded_prose
         )
         email = normalise_email(candidate.email)
-        email_tokens = {
-            normalise_email(match.group(0))
-            for match in re.finditer(
-                r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
-                evidence_text,
-            )
-        }
+        # Exact published tokens, including encoded forms
+        # ("ana [at] acme [dot] example") decoded verbatim.
+        email_tokens = set(emails_in_text(evidence_text))
         if candidate.email and (
             email is None or email not in email_tokens
         ):
@@ -698,6 +752,34 @@ def _is_contact_url(url: str) -> bool:
     return bool(_CONTACT_URL_RE.search(url or ""))
 
 
+def _missing_official_channels(contacts) -> list[str]:
+    """Core channels still missing from official evidence.
+
+    Only independently verified official channels count: an
+    unverified loose-prose email does not complete the email
+    channel, and a contact form substitutes for neither an
+    email nor a phone/WhatsApp number.
+    """
+    def verified(contact, field_name) -> bool:
+        if not getattr(contact, field_name, None):
+            return False
+        entry = contact.channel_provenance.get(field_name) or {}
+        return (
+            entry.get("verification_status") == OFFICIAL_PUBLISHED
+        )
+
+    missing = []
+    if not any(verified(contact, "email") for contact in contacts):
+        missing.append("email")
+    if not any(
+        verified(contact, "phone")
+        or verified(contact, "whatsapp")
+        for contact in contacts
+    ):
+        missing.append("phone_or_whatsapp")
+    return missing
+
+
 def _is_transient_failure(code: str) -> bool:
     code = (code or "").lower()
     if code in _TRANSIENT_CODES or "timeout" in code:
@@ -740,11 +822,11 @@ def _phone_token_in(candidate: str, evidence_text: str) -> bool:
     wanted = re.sub(r"\D", "", candidate or "")
     if not wanted:
         return False
-    for match in re.finditer(
-        r"(?<![\w@])(\+?\d[\d\s().\-]{5,}\d)(?![\w])",
-        evidence_text,
-    ):
-        digits = re.sub(r"\D", "", match.group(1))
+    # Adjacent listed numbers are separate tokens: a candidate
+    # matching the second number is verbatim evidence, not a
+    # substring of a merged over-long run.
+    for number in phone_numbers_in_text(evidence_text):
+        digits = re.sub(r"\D", "", number)
         if digits == wanted:
             return True
         shorter, longer = sorted((digits, wanted), key=len)

@@ -156,10 +156,13 @@ class ContactLink:
     ``kind`` is ``email`` | ``phone`` | ``whatsapp`` |
     ``contact_form`` | ``person``.  ``value`` carries the address /
     number / form action URL; ``name``/``job_title``/``contact_type``
-    carry JSON-LD ``Person``/``contactPoint`` context when present and
-    ``text`` the anchor/form label.  This is raw published evidence:
-    classification, domain validation and verification status are the
-    contact-extraction layer's job, never assumed here.
+    carry JSON-LD ``Person``/``contactPoint`` context when present,
+    ``text`` the anchor/form label and ``context`` the text in the
+    same block segment immediately before the anchor (its own
+    label, e.g. "Telefono:" or "Web diseñada por").  This is raw
+    published evidence: classification, domain validation and
+    verification status are the contact-extraction layer's job,
+    never assumed here.
     """
 
     kind: str
@@ -169,6 +172,7 @@ class ContactLink:
     job_title: str = ""
     contact_type: str = ""
     url: str = ""
+    context: str = ""
 
 
 @dataclass(frozen=True)
@@ -573,6 +577,12 @@ class _PageParser(HTMLParser):
         self._in_title = False
         self._link_href: str | None = None
         self._link_parts: list[str] = []
+        self._link_context = ""
+        self._link_hint = ""
+        self._link_attrs: dict[str, str] = {}
+        # Text in the current block segment since the last block
+        # boundary or anchor: an anchor's own preceding label.
+        self._segment_parts: list[str] = []
         self._ld_json_parts: list[str] | None = None
         self.structured_lines: list[str] = []
         # Open <form> records: action/labels/field kinds, for
@@ -583,11 +593,20 @@ class _PageParser(HTMLParser):
         if len(self.contact_links) < 100 and link.value:
             self.contact_links.append(link)
 
+    def _segment_context(self) -> str:
+        return " ".join(
+            " ".join(self._segment_parts).split()
+        )[-200:]
+
     def handle_starttag(self, tag, attrs):
         attributes = {name.lower(): (value or "") for name, value in attrs}
         if tag == "script" and attributes.get("type", "").lower().strip() == "application/ld+json":
             self._ld_json_parts = []
             return
+        if not self._hard_skip_depth and (
+            tag != "a" or not attributes.get("href")
+        ):
+            self._consume_encoded_attributes(tag, attributes)
         if tag == "form" and not self._hard_skip_depth:
             action = attributes.get("action", "").strip()
             self._forms.append({
@@ -620,8 +639,15 @@ class _PageParser(HTMLParser):
         elif tag == "a" and attributes.get("href"):
             self._link_href = attributes["href"].strip()
             self._link_parts = []
+            self._link_context = self._segment_context()
+            self._link_hint = (
+                attributes.get("aria-label", "")
+                or attributes.get("title", "")
+            ).strip()[:200]
+            self._link_attrs = attributes
         elif tag in {"p", "div", "section", "article", "li", "tr", "h1", "h2", "h3", "h4", "address", "br"}:
             self.text_parts.append("\n")
+            self._segment_parts = []
 
     def handle_endtag(self, tag):
         if tag == "script" and self._ld_json_parts is not None:
@@ -650,34 +676,124 @@ class _PageParser(HTMLParser):
             self._link_href = None
             label = " ".join(" ".join(self._link_parts).split())[:200]
             self._link_parts = []
+            if self._link_hint and self._link_hint not in label:
+                # Icon anchors often carry the channel/number
+                # only in aria-label/title.
+                label = (label + " " + self._link_hint).strip()[:200]
             if href and not self._hard_skip_depth:
-                self._consume_anchor(href, label)
+                self._consume_anchor(
+                    href, label, self._link_context, self._link_attrs
+                )
+            self._link_context = ""
+            self._link_hint = ""
+            self._link_attrs = {}
+            # Following text is the next channel's label zone.
+            self._segment_parts = []
         elif tag in {"p", "div", "section", "article", "li", "tr", "h1", "h2", "h3", "h4", "address"}:
             self.text_parts.append("\n")
+            self._segment_parts = []
 
-    def _consume_anchor(self, href: str, label: str) -> None:
+    def _consume_encoded_attributes(self, tag, attributes) -> None:
+        """Encoded/structured channels in element attributes.
+
+        Cloudflare ``data-cfemail`` (XOR-encoded), ``data-email``
+        style attributes and microdata ``itemprop`` content are
+        published channels even when the visible text is a
+        placeholder such as "[email protected]".
+        """
+        if tag in {"input", "textarea", "select", "option"}:
+            return
+        if attributes.get("type", "").lower() == "hidden":
+            return
+        label = (
+            attributes.get("aria-label", "")
+            or attributes.get("title", "")
+        ).strip()[:200]
+        context = self._segment_context()
+        cfemail = _decode_cfemail(attributes.get("data-cfemail", ""))
+        if cfemail:
+            self._add_contact(ContactLink(
+                kind="email", value=cfemail,
+                text=label or "encoded email", context=context,
+            ))
+            return
+        for attribute in (
+            "data-email", "data-mail", "data-contact-email",
+            "data-correo",
+        ):
+            value = html.unescape(
+                unquote(attributes.get(attribute, ""))
+            ).strip()
+            if value:
+                self._add_contact(ContactLink(
+                    kind="email", value=value,
+                    text=label or "encoded email", context=context,
+                ))
+                return
+        itemprop = attributes.get("itemprop", "").lower()
+        content = html.unescape(
+            attributes.get("content", "")
+        ).strip()
+        if content and itemprop == "email":
+            self._add_contact(ContactLink(
+                kind="email",
+                value=content.removeprefix("mailto:"),
+                text=label or "microdata email", context=context,
+            ))
+        elif content and itemprop in {"telephone", "phone"}:
+            self._add_contact(ContactLink(
+                kind="phone",
+                value=content.removeprefix("tel:"),
+                text=label or "microdata telephone",
+                context=context,
+            ))
+
+    def _consume_anchor(
+        self, href: str, label: str, context: str = "",
+        attributes: dict | None = None,
+    ) -> None:
+        attributes = attributes or {}
         lowered = href.lower()
+        cfemail = _decode_cfemail(attributes.get("data-cfemail", ""))
+        if not cfemail and "email-protection#" in lowered:
+            cfemail = _decode_cfemail(
+                href.rsplit("#", 1)[-1].strip()
+            )
+        if cfemail:
+            self._add_contact(ContactLink(
+                kind="email", value=cfemail,
+                text=label or "encoded email", context=context,
+            ))
+            return
         if lowered.startswith("mailto:"):
-            raw = unquote(href[7:].split("?", 1)[0])
+            raw = html.unescape(
+                unquote(href[7:].split("?", 1)[0])
+            )
             for address in re.split(r"[,;]", raw):
                 address = address.strip()
                 if address:
                     self._add_contact(ContactLink(
                         kind="email", value=address, text=label,
+                        context=context,
                     ))
             return
         if lowered.startswith("tel:"):
+            # A tel: link is voice phone only, whatever label
+            # or nearby WhatsApp word surrounds it.
             number = unquote(href[4:].split(";", 1)[0]).strip()
             if number:
                 self._add_contact(ContactLink(
                     kind="phone", value=number, text=label,
+                    context=context,
                 ))
             return
-        whatsapp = _whatsapp_number_from_url(href)
-        if whatsapp:
-            self._add_contact(ContactLink(
-                kind="whatsapp", value=whatsapp, text=label, url=href,
-            ))
+        whatsapp_numbers = _whatsapp_numbers_from_link(href, label)
+        if whatsapp_numbers is not None:
+            for number in whatsapp_numbers:
+                self._add_contact(ContactLink(
+                    kind="whatsapp", value=number, text=label,
+                    url=href, context=context,
+                ))
             return
         if lowered.startswith(("javascript:", "#", "data:", "whatsapp:")):
             return
@@ -710,6 +826,8 @@ class _PageParser(HTMLParser):
             self.text_parts.append(data)
             if self._link_href is not None:
                 self._link_parts.append(data)
+            elif sum(len(part) for part in self._segment_parts) < 600:
+                self._segment_parts.append(data)
 
     def _consume_ld_json(self, raw: str) -> None:
         try:
@@ -743,16 +861,27 @@ class _PageParser(HTMLParser):
                                ("Email", "email")):
                 if isinstance(item.get(key), str) and item[key].strip():
                     self.structured_lines.append(f"{label}: {item[key].strip()}")
-            if isinstance(item.get("email"), str) and item["email"].strip():
+            for email in self._ld_texts(item, "email"):
                 self._add_contact(ContactLink(
-                    kind="email", value=item["email"].strip(),
+                    kind="email",
+                    value=email.removeprefix("mailto:"),
                     text="JSON-LD organization email",
                 ))
-            if isinstance(item.get("telephone"), str) and item["telephone"].strip():
+            for telephone in self._ld_texts(item, "telephone"):
                 self._add_contact(ContactLink(
-                    kind="phone", value=item["telephone"].strip(),
+                    kind="phone",
+                    value=telephone.removeprefix("tel:"),
                     text="JSON-LD organization telephone",
                 ))
+            for same_as in self._ld_texts(item, "sameAs"):
+                for number in (
+                    _whatsapp_numbers_from_link(same_as, "") or []
+                ):
+                    self._add_contact(ContactLink(
+                        kind="whatsapp", value=number,
+                        text="JSON-LD organization WhatsApp",
+                        url=same_as,
+                    ))
             address = item.get("address")
             if isinstance(address, dict):
                 pieces = [
@@ -771,25 +900,48 @@ class _PageParser(HTMLParser):
         value = item.get(key)
         return value.strip()[:200] if isinstance(value, str) else ""
 
+    @staticmethod
+    def _ld_texts(item: dict, key: str) -> list[str]:
+        value = item.get(key)
+        if isinstance(value, str):
+            return [value.strip()[:500]] if value.strip() else []
+        if isinstance(value, list):
+            return [
+                entry.strip()[:500]
+                for entry in value
+                if isinstance(entry, str) and entry.strip()
+            ][:10]
+        return []
+
     def _consume_ld_contact_point(self, item: dict) -> None:
         contact_type = self._ld_text(item, "contactType")
         name = self._ld_text(item, "name")
         url = self._ld_text(item, "url")
-        email = self._ld_text(item, "email")
-        telephone = self._ld_text(item, "telephone")
-        if email:
+        emails = self._ld_texts(item, "email")
+        telephones = self._ld_texts(item, "telephone")
+        for email in emails:
             self._add_contact(ContactLink(
                 kind="email", value=email.removeprefix("mailto:"),
                 text="JSON-LD contactPoint", name=name,
                 contact_type=contact_type, url=url,
             ))
-        if telephone:
+        for telephone in telephones:
             self._add_contact(ContactLink(
                 kind="phone", value=telephone.removeprefix("tel:"),
                 text="JSON-LD contactPoint", name=name,
                 contact_type=contact_type, url=url,
             ))
-        if url and not email and not telephone:
+        whatsapp_numbers = (
+            _whatsapp_numbers_from_link(url, name) if url else None
+        )
+        if whatsapp_numbers:
+            for number in whatsapp_numbers:
+                self._add_contact(ContactLink(
+                    kind="whatsapp", value=number,
+                    text="JSON-LD contactPoint", name=name,
+                    contact_type=contact_type, url=url,
+                ))
+        elif url and not emails and not telephones:
             self._add_contact(ContactLink(
                 kind="contact_form", value=urljoin(self.base_url, url),
                 text="JSON-LD contactPoint", name=name,
@@ -800,8 +952,16 @@ class _PageParser(HTMLParser):
         name = self._ld_text(item, "name")
         if not name:
             return
-        email = self._ld_text(item, "email").removeprefix("mailto:")
-        telephone = self._ld_text(item, "telephone").removeprefix("tel:")
+        emails = [
+            email.removeprefix("mailto:")
+            for email in self._ld_texts(item, "email")
+        ]
+        telephones = [
+            telephone.removeprefix("tel:")
+            for telephone in self._ld_texts(item, "telephone")
+        ]
+        email = emails[0] if emails else ""
+        telephone = telephones[0] if telephones else ""
         self._add_contact(ContactLink(
             kind="person", value=email or telephone or name,
             text="JSON-LD Person", name=name,
@@ -809,33 +969,132 @@ class _PageParser(HTMLParser):
             contact_type=email and "email" or (telephone and "phone" or ""),
             url=self._ld_text(item, "url"),
         ))
-        if email and telephone:
+        for extra_email in emails[1:]:
             self._add_contact(ContactLink(
-                kind="phone", value=telephone, text="JSON-LD Person",
+                kind="email", value=extra_email,
+                text="JSON-LD Person", name=name,
+                job_title=self._ld_text(item, "jobTitle"),
+            ))
+        for extra_telephone in telephones[1:] + (
+            telephones[:1] if email and telephone else []
+        ):
+            self._add_contact(ContactLink(
+                kind="phone", value=extra_telephone,
+                text="JSON-LD Person",
                 name=name, job_title=self._ld_text(item, "jobTitle"),
             ))
 
 
-def _whatsapp_number_from_url(href: str) -> str:
-    """Digits (with leading +) from a WhatsApp deep link, else ''."""
+_WHATSAPP_HOSTS = {
+    "wa.me", "www.wa.me",
+    "api.whatsapp.com", "www.api.whatsapp.com",
+    "chat.whatsapp.com", "www.chat.whatsapp.com",
+    "wa.link", "www.wa.link",
+}
+
+
+def _anchor_phone_numbers(label: str) -> list[str]:
+    """Numbers written in a WhatsApp anchor's own text.
+
+    ``wa.link``/``chat.whatsapp.com`` short links carry no
+    number in the URL; the anchor text is then the published
+    number evidence.  Adjacent numbers are split, never merged.
+    """
+    numbers: list[str] = []
+    for chunk in re.split(r"[/;|\n]+", label or ""):
+        groups = re.findall(r"\d+", chunk)
+        if not groups:
+            continue
+        has_plus = "+" in chunk.split(groups[0], 1)[0]
+        current: list[str] = []
+        current_digits = 0
+
+        def emit() -> None:
+            nonlocal current, current_digits
+            if 7 <= current_digits <= 15:
+                digits = "".join(current)
+                number = ("+" if has_plus and not numbers else "") + digits
+                if number not in numbers:
+                    numbers.append(number)
+            current = []
+            current_digits = 0
+
+        for group in groups:
+            if current and (
+                current_digits + len(group) > 15
+                or (
+                    current_digits >= 9
+                    and current_digits + len(group) > 11
+                )
+            ):
+                emit()
+            current.append(group)
+            current_digits += len(group)
+        emit()
+    return numbers
+
+
+def _whatsapp_numbers_from_link(
+    href: str, label: str = ""
+) -> list[str] | None:
+    """WhatsApp numbers for a deep link, ``None`` if not one.
+
+    Recognised, number-specific forms: ``whatsapp:`` scheme,
+    ``wa.me``, ``api.whatsapp.com``, ``chat.whatsapp.com`` and
+    ``wa.link`` (exact hosts only, so lookalike hosts never
+    qualify).  The number comes from the URL when present,
+    otherwise from the anchor text; a short link with no
+    published number yields ``[]`` -- no number is invented.
+    """
     try:
-        parts = urlsplit(href.strip())
+        parts = urlsplit((href or "").strip())
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    scheme = parts.scheme.lower()
+    if scheme != "whatsapp" and host not in _WHATSAPP_HOSTS:
+        return None
+    if scheme not in {"whatsapp", "http", "https"}:
+        return None
+    query = parse_qs(parts.query)
+    candidates = [
+        (query.get("phone") or [""])[0],
+        parts.path.strip("/").split("/", 1)[0],
+        parts.netloc if scheme == "whatsapp" else "",
+    ]
+    for candidate in candidates:
+        digits = re.sub(r"\D", "", unquote(candidate or ""))
+        # A short-link code is alphanumeric; only a purely
+        # numeric path/query value is a published number.
+        if candidate and re.fullmatch(
+            r"\+?[\d\s().\-]+", unquote(candidate).strip()
+        ) and 7 <= len(digits) <= 15:
+            return ["+" + digits]
+    return _anchor_phone_numbers(label)
+
+
+def _whatsapp_number_from_url(href: str) -> str:
+    """First WhatsApp number in the URL itself, else ''."""
+    numbers = _whatsapp_numbers_from_link(href, "")
+    return numbers[0] if numbers else ""
+
+
+def _decode_cfemail(value: str) -> str:
+    """Decode a Cloudflare ``data-cfemail`` XOR-encoded address."""
+    text = (value or "").strip()
+    if len(text) < 6 or len(text) % 2 or not re.fullmatch(
+        r"[0-9a-fA-F]+", text
+    ):
+        return ""
+    try:
+        raw = bytes.fromhex(text)
     except ValueError:
         return ""
-    host = (parts.hostname or "").lower()
-    digits = ""
-    if parts.scheme.lower() == "whatsapp":
-        query = parse_qs(parts.query)
-        digits = (query.get("phone") or [""])[0]
-    elif host in {"wa.me", "www.wa.me"}:
-        digits = parts.path.strip("/").split("/", 1)[0]
-    elif host in {"api.whatsapp.com", "www.api.whatsapp.com"}:
-        query = parse_qs(parts.query)
-        digits = (query.get("phone") or [""])[0]
-    digits = re.sub(r"\D", "", unquote(digits or ""))
-    if 7 <= len(digits) <= 15:
-        return "+" + digits
-    return ""
+    key = raw[0]
+    decoded = bytes(byte ^ key for byte in raw[1:]).decode(
+        "utf-8", errors="ignore"
+    ).strip()
+    return decoded if "@" in decoded else ""
 
 
 def extract_html(body: bytes, content_type: str, base_url: str) -> tuple[str, str, tuple[PageLink, ...]]:
@@ -887,9 +1146,16 @@ def extract_html_with_contacts(
     for link in parser.links:
         clean = link.url.split("#", 1)[0]
         links.setdefault(clean, PageLink(url=clean, text=link.text))
-    contacts: dict[tuple[str, str, str], ContactLink] = {}
+    contacts: dict[tuple[str, ...], ContactLink] = {}
     for contact in parser.contact_links:
-        key = (contact.kind, contact.value.lower(), contact.name.lower())
+        # Same channel published twice with different own-label
+        # context (contact block vs third-party credit) keeps
+        # both evidences; extraction merges/rejects by context.
+        key = (
+            contact.kind, contact.value.lower(),
+            contact.name.lower(), contact.text.lower(),
+            contact.context.lower(), contact.contact_type.lower(),
+        )
         contacts.setdefault(key, contact)
     return title, text, tuple(links.values()), tuple(contacts.values())
 

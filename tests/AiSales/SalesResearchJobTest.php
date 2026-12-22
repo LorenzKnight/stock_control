@@ -726,6 +726,79 @@ final class SalesResearchJobTest extends TestCase
 		);
 	}
 
+	public function testStatusDataEmptyCompanyLookupAndExplicitJob404(): void
+	{
+		// Authorized company-level lookup with no job
+		// for this user yet: explicit empty view with
+		// exactly the publicView shape, not an error.
+		$empty = SalesResearchEndpoint::statusData(
+			null,
+			false,
+			78,
+			7
+		);
+		$this->assertFalse($empty['has_job']);
+		$this->assertNull($empty['job_id']);
+		$this->assertSame(78, $empty['sales_company_id']);
+		$this->assertSame(7, $empty['user_id']);
+		$this->assertNull($empty['status']);
+		$this->assertNull($empty['outcome']);
+		$this->assertTrue($empty['research_only']);
+		$this->assertSame(0, $empty['attempts']);
+		$this->assertNull($empty['diagnostics']);
+		$this->assertNull($empty['created_at']);
+		$this->assertNull($empty['updated_at']);
+		$this->assertNull($empty['completed_at']);
+
+		$jobView = SalesResearchEndpoint::statusData(
+			$this->jobRow([
+				'status' => 'COMPLETED',
+				'outcome' => 'COMPLETED',
+			]),
+			true,
+			78,
+			7
+		);
+		$this->assertTrue($jobView['has_job']);
+		$this->assertSame(5, $jobView['job_id']);
+		$this->assertSame(
+			array_keys($jobView),
+			array_keys($empty)
+		);
+
+		// Explicit job_id that does not resolve for
+		// this user (missing or another account's):
+		// 404, indistinguishable either way.
+		try {
+			SalesResearchEndpoint::statusData(
+				null,
+				true,
+				78,
+				7
+			);
+			$this->fail(
+				'Explicit missing job must throw.'
+			);
+		} catch (Exception $error) {
+			$this->assertSame(
+				'Research job not found.',
+				$error->getMessage()
+			);
+			$this->assertSame(
+				404,
+				SalesResearchEndpoint::statusFor($error)
+			);
+		}
+		$this->assertSame(
+			404,
+			SalesResearchEndpoint::statusFor(
+				new Exception(
+					'Sales company not found.'
+				)
+			)
+		);
+	}
+
 	private function processorWithMocks(
 		$jobs,
 		$companies,

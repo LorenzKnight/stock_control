@@ -1,5 +1,6 @@
 <?php
 
+use App\AiSales\SalesCompanyRepository;
 use App\AiSales\SalesResearchEndpoint;
 use App\AiSales\SalesResearchJobRepository;
 
@@ -13,8 +14,13 @@ header('Content-Type: application/json');
  * the caller's latest job for a company by
  * sales_company_id (refresh recovery when browser state was
  * cleared). Reads are scoped to the authenticated owner:
- * another account's job returns the same 404 as a missing
- * one, with no diagnostics or status leaked.
+ * an explicit job_id that is missing or another account's
+ * returns the same 404, with no diagnostics or status
+ * leaked. A company-level lookup for an existing company
+ * with no job for this user yet is not an error: it
+ * answers HTTP 200 with the explicit empty view
+ * (has_job=false, job_id/status null). A nonexistent
+ * company is a 404.
  *
  * `?current_user=1` returns only the authenticated user id.
  * The browser calls it immediately before queueing so the
@@ -48,6 +54,13 @@ try {
 	if ($jobId > 0) {
 		$job = $repository->findForUser($jobId, $userId);
 	} elseif ($salesCompanyId > 0) {
+		$company = (new SalesCompanyRepository())
+			->findById($salesCompanyId);
+		if ($company === null) {
+			throw new Exception(
+				'Sales company not found.'
+			);
+		}
 		$job = $repository->findLatestForUserCompany(
 			$userId,
 			$salesCompanyId
@@ -58,14 +71,17 @@ try {
 		);
 	}
 
-	if ($job === null) {
-		throw new Exception('Research job not found.');
-	}
+	$data = SalesResearchEndpoint::statusData(
+		$job,
+		$jobId > 0,
+		$salesCompanyId,
+		$userId
+	);
+	http_response_code(200);
 	echo json_encode(
 		[
 			'success' => true,
-			'data' =>
-				SalesResearchJobRepository::publicView($job),
+			'data' => $data,
 		],
 		JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
 	);
