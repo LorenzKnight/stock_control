@@ -179,6 +179,40 @@ final class SalesCompanyServiceTest extends TestCase
 	}
 
 
+	public function testClaimResearchRunDelegatesAtomicClaim(): void
+	{
+		$repository =
+			$this->createMock(
+				SalesCompanyRepository::class
+			);
+
+		$repository
+			->expects($this->exactly(2))
+			->method('claimResearch')
+			->with(77)
+			->willReturnOnConsecutiveCalls(
+				true,
+				false
+			);
+
+		$service =
+			new SalesCompanyService(
+				$repository
+			);
+
+		// First run claims the existing prospect;
+		// a concurrent second run is rejected
+		// without changing anything.
+		$this->assertTrue(
+			$service->claimResearchRun(77)
+		);
+
+		$this->assertFalse(
+			$service->claimResearchRun(77)
+		);
+	}
+
+
 	public function testCompleteResearchStoresResearchData(): void
 	{
 		$repository =
