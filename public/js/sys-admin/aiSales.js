@@ -1535,9 +1535,79 @@ window.loadAiSales = async function () {
 		return `research-${uuid}`.slice(0, 64);
 	}
 
+	// Small inline icons (stroke=currentColor, decorative:
+	// every icon sits next to a text label or an aria-label).
+	function researchIcon(name) {
+		const paths = {
+			building:
+				'<rect x="4" y="3" width="11" height="18" rx="1.5"></rect>' +
+				'<path d="M15 9h4a1 1 0 0 1 1 1v11"></path>' +
+				'<path d="M8 7h1M12 7h1M8 11h1M12 11h1M8 15h1M12 15h1"></path>' +
+				'<path d="M9 21v-3h2v3"></path>',
+			check: '<path d="M20 6 9 17l-5-5"></path>',
+			inferred:
+				'<path d="M4 14c2.5-4 5.5-4 8 0s5.5 4 8 0"></path>',
+			unknown:
+				'<path d="M9.5 9a2.5 2.5 0 1 1 3.4 2.3c-.8.3-.9 1-.9 1.7"></path>' +
+				'<path d="M12 17h.01"></path>',
+			warning:
+				'<path d="M12 3 2.5 20h19L12 3z"></path>' +
+				'<path d="M12 10v4M12 17h.01"></path>',
+			external:
+				'<path d="M14 4h6v6"></path>' +
+				'<path d="M20 4 11 13"></path>' +
+				'<path d="M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5"></path>',
+			link:
+				'<path d="M10 13a5 5 0 0 0 7.1 0l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1"></path>' +
+				'<path d="M14 11a5 5 0 0 0-7.1 0l-2 2a5 5 0 0 0 7.1 7.1l1.1-1.1"></path>',
+			refresh:
+				'<path d="M21 12a9 9 0 1 1-2.6-6.4"></path>' +
+				'<path d="M21 3v6h-6"></path>',
+			pencil:
+				'<path d="M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5L17 3z"></path>',
+			clock:
+				'<circle cx="12" cy="12" r="9"></circle>' +
+				'<path d="M12 7v5l3 2"></path>'
+		};
+		return `<svg class="ai-sales-research-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${paths[name] || paths.unknown}</svg>`;
+	}
+
+	// Normalized key for de-duplicating warnings, claims
+	// and unknowns that repeat across sections.
+	function researchDedupeKey(value) {
+		return String(value ?? '')
+			.trim()
+			.toLowerCase()
+			.replace(/\s+/g, ' ')
+			.replace(/[.\s]+$/, '');
+	}
+
+	function formatResearchDuration(key, value) {
+		const number = Number(value);
+		if (!Number.isFinite(number)) {
+			return '';
+		}
+		if (/_ms$|duration|elapsed/i.test(key)) {
+			// Diagnostics keys ending in _ms (or naming a
+			// duration) are milliseconds; keep the raw
+			// counter and add a readable equivalent.
+			if (number >= 1000) {
+				return ` (${(number / 1000).toFixed(1)} s)`;
+			}
+			return '';
+		}
+		if (/_seconds$|_secs$/i.test(key) && number >= 60) {
+			return ` (${(number / 60).toFixed(1)} min)`;
+		}
+		return '';
+	}
+
 	// Structured diagnostics: understandable reasons first,
-	// then the remaining counters/notes. Everything is
-	// escaped; the server already sanitized the payload.
+	// then counters/durations/failures, collapsed behind a
+	// native <details> so the card stays scannable and the
+	// toggle is keyboard accessible. Duplicate reasons and
+	// detail rows are shown once. Everything is escaped;
+	// the server already sanitized the payload.
 	function researchDiagnosticsHtml(diagnostics) {
 		if (
 			!diagnostics ||
@@ -1549,6 +1619,7 @@ window.loadAiSales = async function () {
 		const reasons = Array.isArray(diagnostics.reasons)
 			? diagnostics.reasons
 			: [];
+		const seenReasons = new Set();
 		const reasonItems = reasons
 			.map(reason => {
 				if (!reason || typeof reason !== 'object') {
@@ -1561,15 +1632,34 @@ window.loadAiSales = async function () {
 					return '';
 				}
 				const code = String(reason.code || '').trim();
-				return `<li>${escapeHtml(message)}${
+				const dedupeKey =
+					researchDedupeKey(message) +
+					'|' +
+					researchDedupeKey(code);
+				if (seenReasons.has(dedupeKey)) {
+					return '';
+				}
+				seenReasons.add(dedupeKey);
+				return `<li class="ai-sales-research-diagnostic-reason">${researchIcon('warning')}<span>${escapeHtml(message)}${
 					code
-						? ` <span class="bubble bubble-neutral">${escapeHtml(code)}</span>`
+						? ` <span class="ai-sales-research-code">${escapeHtml(code)}</span>`
 						: ''
-				}</li>`;
+				}</span></li>`;
 			})
 			.filter(Boolean);
 
 		const detailItems = [];
+		const seenDetails = new Set();
+		const pushDetail = text => {
+			const dedupeKey = researchDedupeKey(text);
+			if (!text || seenDetails.has(dedupeKey)) {
+				return;
+			}
+			seenDetails.add(dedupeKey);
+			detailItems.push(
+				`<li>${escapeHtml(text)}</li>`
+			);
+		};
 		const renderValue = value => {
 			if (
 				value === null ||
@@ -1601,9 +1691,8 @@ window.loadAiSales = async function () {
 						'reasons',
 						'code',
 						'message',
-						'retryable',
-						'failure_class',
-						'failure_code'
+						// Control field, never display text.
+						'retryable'
 					]
 						.includes(key)
 				) {
@@ -1631,15 +1720,27 @@ window.loadAiSales = async function () {
 								`rejected ${stage.rejected_count}`
 							);
 						}
+						const stageDuration =
+							stage.duration_ms ??
+							stage.elapsed_ms;
+						if (Number(stageDuration) > 0) {
+							parts.push(
+								`duration_ms: ${stageDuration}` +
+									formatResearchDuration(
+										'duration_ms',
+										stageDuration
+									)
+							);
+						}
 						if (
 							Array.isArray(stage.codes) &&
 							stage.codes.length > 0
 						) {
-							parts.push(stage.codes.join(', '));
+							parts.push(
+								[...new Set(stage.codes)].join(', ')
+							);
 						}
-						detailItems.push(
-							`<li>${escapeHtml(parts.join(' · '))}</li>`
-						);
+						pushDetail(parts.join(' · '));
 					});
 					return;
 				}
@@ -1651,8 +1752,9 @@ window.loadAiSales = async function () {
 				}
 				const rendered = renderValue(value);
 				if (rendered !== '') {
-					detailItems.push(
-						`<li>${escapeHtml(key)}: ${escapeHtml(rendered)}</li>`
+					pushDetail(
+						`${key}: ${rendered}` +
+							formatResearchDuration(key, value)
 					);
 					return;
 				}
@@ -1666,8 +1768,12 @@ window.loadAiSales = async function () {
 							const subRendered =
 								renderValue(subValue);
 							if (subRendered !== '') {
-								detailItems.push(
-									`<li>${escapeHtml(key)}.${escapeHtml(subKey)}: ${escapeHtml(subRendered)}</li>`
+								pushDetail(
+									`${key}.${subKey}: ${subRendered}` +
+										formatResearchDuration(
+											subKey,
+											subValue
+										)
 								);
 							}
 						}
@@ -1682,27 +1788,35 @@ window.loadAiSales = async function () {
 		) {
 			return '';
 		}
+		const total =
+			reasonItems.length +
+			Math.min(detailItems.length, 20);
 		return `
-			<div class="ai-sales-research-diagnostics">
-				<strong>${escapeHtml(
-					researchTr(
-						'research_diagnostics',
-						'Research diagnostics'
-					)
-				)}</strong>
-				${
-					reasonItems.length > 0
-						? `<ul class="ai-sales-research-claim-list">${reasonItems.join('')}</ul>`
-						: ''
-				}
-				${
-					detailItems.length > 0
-						? `<ul class="ai-sales-research-claim-list">${detailItems
-								.slice(0, 20)
-								.join('')}</ul>`
-						: ''
-				}
-			</div>
+			<details class="ai-sales-research-diagnostics">
+				<summary>
+					<span>${escapeHtml(
+						researchTr(
+							'research_diagnostics',
+							'Research diagnostics'
+						)
+					)}</span>
+					<span class="ai-sales-research-count">${total}</span>
+				</summary>
+				<div class="ai-sales-research-diagnostics-body">
+					${
+						reasonItems.length > 0
+							? `<ul class="ai-sales-research-diagnostic-reasons">${reasonItems.join('')}</ul>`
+							: ''
+					}
+					${
+						detailItems.length > 0
+							? `<ul class="ai-sales-research-diagnostic-details">${detailItems
+									.slice(0, 20)
+									.join('')}</ul>`
+							: ''
+					}
+				</div>
+			</details>
 		`;
 	}
 
@@ -1721,10 +1835,7 @@ window.loadAiSales = async function () {
 						?.diagnostics ||
 					researchEvidence.diagnostics
 				: researchEvidence.diagnostics;
-		const html = researchDiagnosticsHtml(diagnostics);
-		return html
-			? `<div class="ai-sales-research-section">${html}</div>`
-			: '';
+		return researchDiagnosticsHtml(diagnostics);
 	}
 
 	function researchJobElements(salesCompanyId) {
@@ -1738,26 +1849,80 @@ window.loadAiSales = async function () {
 		};
 	}
 
+	// The single async progress indicator for queued /
+	// processing / retrying: one live region, one label,
+	// one indeterminate bar. The action button only shows
+	// its busy state; it never repeats this label.
+	function researchProgressHtml(state, message) {
+		const progressState = [
+			'queued',
+			'processing',
+			'retrying'
+		].includes(state)
+			? state
+			: 'processing';
+		return `
+			<div
+				class="ai-sales-research-progress"
+				data-research-progress="${progressState}"
+				role="status"
+				aria-live="polite"
+			>
+				<span class="ai-sales-research-spinner" aria-hidden="true"></span>
+				<span class="ai-sales-research-progress-text">
+					<strong>${escapeHtml(message)}</strong>
+					<small>${escapeHtml(
+						researchTr(
+							'research_only_hint',
+							'Research only — qualification, contacts and outreach will not run automatically.'
+						)
+					)}</small>
+				</span>
+				<span class="ai-sales-research-progress-bar" aria-hidden="true"><span></span></span>
+			</div>
+		`;
+	}
+
 	function showResearchJobStatus(
 		salesCompanyId,
 		message,
 		diagnostics = null,
-		isError = false
+		isError = false,
+		progressState = null
 	) {
 		const { panel } =
 			researchJobElements(salesCompanyId);
 		if (!panel) {
 			return;
 		}
+		if (!message && !diagnostics) {
+			panel.innerHTML = '';
+			panel.dataset.error = '';
+			return;
+		}
+		if (progressState && !isError) {
+			panel.innerHTML =
+				researchProgressHtml(
+					progressState,
+					message
+				) + researchDiagnosticsHtml(diagnostics);
+			panel.dataset.error = '';
+			return;
+		}
 		panel.innerHTML = `
 			<div
-				class="ai-sales-research-message"
-				role="status"
+				class="ai-sales-research-alert ${
+					isError
+						? 'ai-sales-research-alert--error'
+						: 'ai-sales-research-alert--warning'
+				}"
+				role="${isError ? 'alert' : 'status'}"
 				aria-live="polite"
 			>
+				${researchIcon('warning')}
 				<p>${escapeHtml(message)}</p>
-				${researchDiagnosticsHtml(diagnostics)}
 			</div>
+			${researchDiagnosticsHtml(diagnostics)}
 		`;
 		panel.dataset.error = isError ? '1' : '';
 	}
@@ -1773,8 +1938,26 @@ window.loadAiSales = async function () {
 			return;
 		}
 		button.disabled = busy;
-		if (label) {
-			button.textContent = label;
+		button.setAttribute?.(
+			'aria-busy',
+			busy ? 'true' : 'false'
+		);
+		button.classList?.toggle(
+			'is-busy',
+			Boolean(busy)
+		);
+		// While busy the progress indicator carries the
+		// status label; the button keeps its action label
+		// so the two never duplicate each other.
+		if (label && !busy) {
+			const labelElement = button.querySelector?.(
+				'[data-research-button-label]'
+			);
+			if (labelElement) {
+				labelElement.textContent = label;
+			} else {
+				button.textContent = label;
+			}
 		}
 	}
 
@@ -1803,7 +1986,10 @@ window.loadAiSales = async function () {
 						researchTr(
 							'research_connection_retry',
 							'Connection interrupted. Retrying research status...'
-						)
+						),
+						null,
+						false,
+						'retrying'
 					);
 					await discoveryDelay(
 						window.__AI_SALES_POLL_MS || 3000
@@ -1936,36 +2122,35 @@ window.loadAiSales = async function () {
 				}
 
 				const queued = job.status === 'PENDING';
+				const retrying =
+					queued && Number(job.attempts) > 0;
 				showResearchJobStatus(
 					salesCompanyId,
-					queued
-						? Number(job.attempts) > 0
+					retrying
+						? researchTr(
+								'research_retrying',
+								'Research will be retried automatically...'
+							)
+						: queued
 							? researchTr(
-									'research_retrying',
-									'Research will be retried automatically...'
-								)
-							: researchTr(
 									'research_queued',
 									'Research queued...'
 								)
-						: researchTr(
-								'researching',
-								'Researching...'
-							),
-					job.diagnostics
+							: researchTr(
+									'researching',
+									'Researching...'
+								),
+					job.diagnostics,
+					false,
+					retrying
+						? 'retrying'
+						: queued
+							? 'queued'
+							: 'processing'
 				);
 				setResearchButtonBusy(
 					salesCompanyId,
-					true,
-					queued
-						? researchTr(
-								'research_queued',
-								'Research queued...'
-							)
-						: researchTr(
-								'researching',
-								'Researching...'
-							)
+					true
 				);
 				await discoveryDelay(
 					window.__AI_SALES_POLL_MS || 3000
@@ -2105,10 +2290,13 @@ window.loadAiSales = async function () {
 						userId: auth.userId
 					};
 		saveResearchJobState(salesCompanyId, state);
-		setResearchButtonBusy(
+		setResearchButtonBusy(salesCompanyId, true);
+		showResearchJobStatus(
 			salesCompanyId,
-			true,
-			researchTr('research_queued', 'Research queued...')
+			researchTr('research_queued', 'Research queued...'),
+			null,
+			false,
+			'queued'
 		);
 
 		let result;
@@ -2275,11 +2463,17 @@ window.loadAiSales = async function () {
 				} else if (saved.jobId && !saved.failed) {
 					setResearchButtonBusy(
 						salesCompanyId,
-						true,
+						true
+					);
+					showResearchJobStatus(
+						salesCompanyId,
 						researchTr(
 							'researching',
 							'Researching...'
-						)
+						),
+						null,
+						false,
+						'processing'
 					);
 					await pollResearchJob(
 						salesCompanyId,
@@ -2405,42 +2599,14 @@ window.loadAiSales = async function () {
 		if (!companyDetails) {
 			return;
 		}
-
-
-		const processing =
-			document.createElement(
-				'div'
-			);
-
-		processing.className =
-			'ai-sales-processing';
-
-		processing.innerHTML = `
-			<div class="ai-sales-empty-loading-icon">
-				<img
-					src="images/sys-img/loading2.gif"
-					alt="Processing"
-					class="ai-sales-processing-gif"
-				>
-			</div>
-
-			<div>
-				<strong>
-					Researching company...
-				</strong>
-
-				<p>
-					AI is analyzing company information and verified sources.
-				</p>
-			</div>
-		`;
-
-
-		companyDetails.prepend(
-			processing
+		const processing = document.createElement('div');
+		processing.className = 'ai-sales-research-processing-wrap';
+		processing.innerHTML = researchProgressHtml(
+			'processing',
+			researchTr('researching', 'Researching...')
 		);
+		companyDetails.prepend(processing);
 	}
-
 
 	async function addProspect(
 		company,
@@ -2582,73 +2748,69 @@ window.loadAiSales = async function () {
 	}
 
 	
-	function getResearchStatusBubble(
-		status
-	) {
-		switch (
-			String(
-				status || ''
-			).toUpperCase()
-		) {
+	function getResearchStatusBubble(status) {
+		// Green is reserved for verified evidence, so a
+		// completed research run is blue, not green.
+		switch (String(status || '').toUpperCase()) {
 			case 'COMPLETED':
-				return 'bubble bubble-success';
-
 			case 'RESEARCHING':
 				return 'bubble bubble-info';
-
 			case 'FAILED':
 				return 'bubble bubble-danger';
-
 			case 'INSUFFICIENT_EVIDENCE':
 				return 'bubble bubble-warning';
-
 			case 'PENDING':
 			default:
-				return 'bubble bubble-warning';
+				return 'bubble bubble-neutral';
 		}
 	}
 
+	function researchStatusLabel(status) {
+		const labels = {
+			COMPLETED: researchTr(
+				'status_completed',
+				'COMPLETED'
+			),
+			RESEARCHING: researchTr(
+				'status_researching',
+				'RESEARCHING'
+			),
+			FAILED: researchTr('status_failed', 'FAILED'),
+			INSUFFICIENT_EVIDENCE: researchTr(
+				'status_insufficient_evidence',
+				'INSUFFICIENT EVIDENCE'
+			),
+			PENDING: researchTr('status_pending', 'PENDING')
+		};
+		return (
+			labels[String(status || '').toUpperCase()] ||
+			String(status || 'PENDING').toUpperCase()
+		);
+	}
 
-	function parseResearchSources(
-		value
-	) {
+	function parseResearchSources(value) {
 		if (Array.isArray(value)) {
 			return value;
 		}
-
-
 		if (
 			typeof value !== 'string' ||
 			value.trim() === ''
 		) {
 			return [];
 		}
-
-
 		try {
-			const parsed =
-				JSON.parse(
-					value
-				);
-
-			return Array.isArray(parsed)
-				? parsed
-				: [];
-
+			const parsed = JSON.parse(value);
+			return Array.isArray(parsed) ? parsed : [];
 		} catch (error) {
 			console.error(
 				'Could not parse research sources:',
 				error
 			);
-
 			return [];
 		}
 	}
 
-
-	function parseResearchEvidence(
-		company
-	) {
+	function parseResearchEvidence(company) {
 		const empty = {
 			claims: [],
 			unknowns: [],
@@ -2657,30 +2819,21 @@ window.loadAiSales = async function () {
 			diagnostics: null,
 			latest_attempt: null
 		};
-
-		let value =
-			company.research_evidence;
-
+		let value = company.research_evidence;
 		if (
 			typeof value === 'string' &&
 			value.trim() !== ''
 		) {
 			try {
-				value =
-					JSON.parse(
-						value
-					);
-
+				value = JSON.parse(value);
 			} catch (error) {
 				console.error(
 					'Could not parse research evidence:',
 					error
 				);
-
 				return empty;
 			}
 		}
-
 		if (
 			!value ||
 			typeof value !== 'object' ||
@@ -2688,35 +2841,27 @@ window.loadAiSales = async function () {
 		) {
 			return empty;
 		}
-
 		return {
-			claims:
-				Array.isArray(value.claims)
-					? value.claims
-					: [],
-
-			unknowns:
-				Array.isArray(value.unknowns)
-					? value.unknowns
-					: [],
-
-			evidence:
-				Array.isArray(value.evidence)
-					? value.evidence
-					: [],
-
-			identity_fields:
-				Array.isArray(value.identity_fields)
-					? value.identity_fields
-					: [],
-
+			claims: Array.isArray(value.claims)
+				? value.claims
+				: [],
+			unknowns: Array.isArray(value.unknowns)
+				? value.unknowns
+				: [],
+			evidence: Array.isArray(value.evidence)
+				? value.evidence
+				: [],
+			identity_fields: Array.isArray(
+				value.identity_fields
+			)
+				? value.identity_fields
+				: [],
 			diagnostics:
 				value.diagnostics &&
 				typeof value.diagnostics === 'object' &&
 				!Array.isArray(value.diagnostics)
 					? value.diagnostics
 					: null,
-
 			latest_attempt:
 				value.latest_attempt &&
 				typeof value.latest_attempt === 'object' &&
@@ -2726,286 +2871,339 @@ window.loadAiSales = async function () {
 		};
 	}
 
-
-	function safeResearchSourceUrl(
-		value
-	) {
+	function safeResearchSourceUrl(value) {
 		if (typeof value !== 'string') {
 			return null;
 		}
-
 		try {
-			const url =
-				new URL(
-					value.trim()
-				);
-
+			const url = new URL(value.trim());
 			if (
 				url.protocol !== 'http:' &&
 				url.protocol !== 'https:'
 			) {
 				return null;
 			}
-
 			return url.href;
-
 		} catch (error) {
 			return null;
 		}
 	}
 
-
-	function researchSourceDomain(
-		value
-	) {
-		const safeUrl =
-			safeResearchSourceUrl(
-				value
-			);
-
+	function researchSourceDomain(value) {
+		const safeUrl = safeResearchSourceUrl(value);
 		if (!safeUrl) {
 			return null;
 		}
-
 		try {
-			return new URL(
-				safeUrl
-			).hostname;
-
+			return new URL(safeUrl).hostname.replace(
+				/^www\./,
+				''
+			);
 		} catch (error) {
 			return null;
 		}
 	}
 
+	// Company websites are sometimes stored without a
+	// scheme; only link http(s) destinations.
+	function safeCompanyWebsiteUrl(value) {
+		const direct = safeResearchSourceUrl(value);
+		if (direct) {
+			return direct;
+		}
+		if (typeof value !== 'string') {
+			return null;
+		}
+		const trimmed = value.trim();
+		if (
+			!/^[a-z0-9.-]+\.[a-z]{2,}(\/\S*)?$/i.test(trimmed)
+		) {
+			return null;
+		}
+		return safeResearchSourceUrl(`https://${trimmed}`);
+	}
 
-	function renderResearchSourceLink(
-		value
-	) {
-		const safeUrl =
-			safeResearchSourceUrl(
-				value
-			);
-
-		const domain =
-			researchSourceDomain(
-				value
-			);
-
+	function renderResearchSourceLink(value, iconOnly = false) {
+		const safeUrl = safeResearchSourceUrl(value);
+		const domain = researchSourceDomain(value);
 		if (!safeUrl || !domain) {
 			return '';
 		}
-
-		return `
-			<a
-				href="${escapeHtml(safeUrl)}"
-				target="_blank"
-				rel="noopener noreferrer"
-			>
-				${escapeHtml(domain)}
-			</a>
-		`;
+		const label = `${researchTr(
+			'open_source',
+			'Open source'
+		)}: ${domain}`;
+		if (iconOnly) {
+			return `<a class="ai-sales-research-source-icon" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" aria-label="${escapeHtml(label)}" title="${escapeHtml(domain)}">${researchIcon('external')}</a>`;
+		}
+		return `<a class="ai-sales-research-source-chip" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" aria-label="${escapeHtml(label)}" title="${escapeHtml(safeUrl)}">${researchIcon('link')}<span>${escapeHtml(domain)}</span>${researchIcon('external')}</a>`;
 	}
 
+	function researchStateIndicator(state, strength) {
+		const normalizedState = [
+			'verified',
+			'inferred',
+			'unknown'
+		].includes(state)
+			? state
+			: 'unknown';
+		const stateLabel = researchTr(
+			`state_${normalizedState}`,
+			normalizedState.charAt(0).toUpperCase() +
+				normalizedState.slice(1)
+		);
+		// Suppress a strength that only repeats the state
+		// ("Inferred · Inferred", "Unknown · Unknown").
+		const showStrength =
+			strength &&
+			strength !== normalizedState &&
+			strength !== 'unknown';
+		const strengthLabel = showStrength
+			? researchTr(
+					`strength_${strength}`,
+					strength.charAt(0).toUpperCase() +
+						strength.slice(1)
+				)
+			: '';
+		const icon =
+			normalizedState === 'verified'
+				? 'check'
+				: normalizedState === 'inferred'
+					? 'inferred'
+					: 'unknown';
+		return `<span class="ai-sales-research-state is-${normalizedState}">${researchIcon(icon)}<span>${escapeHtml(stateLabel)}${strengthLabel ? ` · ${escapeHtml(strengthLabel)}` : ''}</span></span>`;
+	}
+
+	function researchUnknownText(unknown) {
+		if (typeof unknown === 'string') {
+			return unknown.trim();
+		}
+		if (unknown && typeof unknown === 'object') {
+			return String(
+				unknown.text || unknown.field || ''
+			).trim();
+		}
+		return '';
+	}
 
 	function renderResearchClaims(
-		company
+		company,
+		excludeUnknownKeys = new Set()
 	) {
 		const researchEvidence =
-			parseResearchEvidence(
-				company
-			);
-
+			parseResearchEvidence(company);
 		const groups = [
 			{
 				status: 'verified',
-				label: 'Verified'
+				label: researchTr('state_verified', 'Verified')
 			},
 			{
 				status: 'inferred',
-				label: 'Inferred'
+				label: researchTr('state_inferred', 'Inferred')
 			},
 			{
 				status: 'unknown',
-				label: 'Unknown'
+				label: researchTr('state_unknown', 'Unknown')
 			}
 		];
-
-		const sections =
-			groups.map(
-				group => {
-					const claims =
-						researchEvidence.claims.filter(
-							claim =>
-								claim &&
-								typeof claim === 'object' &&
-								String(
-									claim.status || 'inferred'
-								).toLowerCase() ===
-									group.status
-						);
-
-					const items =
-						claims.map(
-							claim => {
-								const field =
+		const seen = new Set();
+		const sections = groups
+			.map(group => {
+				const items = [];
+				researchEvidence.claims
+					.filter(
+						claim =>
+							claim &&
+							typeof claim === 'object' &&
+							String(
+								claim.status || 'inferred'
+							).toLowerCase() === group.status
+					)
+					.forEach(claim => {
+						const text = String(
+							claim.text || claim.value || ''
+						).trim();
+						if (!text) {
+							return;
+						}
+						const dedupeKey =
+							group.status +
+							'|' +
+							researchDedupeKey(claim.field) +
+							'|' +
+							researchDedupeKey(text);
+						if (seen.has(dedupeKey)) {
+							return;
+						}
+						seen.add(dedupeKey);
+						if (
+							group.status === 'unknown' &&
+							excludeUnknownKeys.has(
+								researchDedupeKey(text)
+							)
+						) {
+							return;
+						}
+						const claimSourceUrls =
+							Array.isArray(claim.source_urls) &&
+							claim.source_urls.length > 0
+								? claim.source_urls
+								: [claim.source_url || claim.url];
+						const sourceLinks = [
+							...new Set(claimSourceUrls)
+						]
+							.map(url =>
+								renderResearchSourceLink(url)
+							)
+							.filter(Boolean)
+							.join('');
+						const fieldLabel = claim.field
+							? RESEARCH_IDENTITY_FIELDS.includes(
 									claim.field
-										? `${escapeHtml(claim.field)}: `
-										: '';
-
-								const text =
-									escapeHtml(
-										claim.text ||
-										claim.value ||
-										''
-									);
-
-							const claimSourceUrls =
-								Array.isArray(claim.source_urls) &&
-								claim.source_urls.length > 0
-									? claim.source_urls
-									: [
-										claim.source_url ||
-										claim.url
-									];
-
-							const sourceLink =
-								[...new Set(claimSourceUrls)]
-									.map(
-										url =>
-											renderResearchSourceLink(
-												url
-											)
+								)
+								? researchIdentityFieldLabel(
+										claim.field
 									)
-									.filter(Boolean)
-									.join(' ');
-
-								return `
-									<li>
-										${field}${text}
-										${sourceLink}
-									</li>
-								`;
-							}
-						);
-
-					if (
-						group.status === 'unknown'
-					) {
-						researchEvidence.unknowns.forEach(
-							unknown => {
-								const text =
-									typeof unknown === 'string'
-										? unknown
-										: (
-											unknown &&
-											typeof unknown === 'object'
-												? (
-													unknown.text ||
-													unknown.field ||
-													''
-												)
-												: ''
-										);
-
-								if (text) {
-									items.push(
-										`<li>${escapeHtml(text)}</li>`
-									);
-								}
-							}
-						);
-					}
-
-					if (items.length === 0) {
-						return '';
-					}
-
-					return `
-						<div class="ai-sales-research-claim-group">
-							<strong>
-								${group.label}
-							</strong>
-
-							<ul class="ai-sales-research-claim-list">
-								${items.join('')}
-							</ul>
-						</div>
-					`;
+								: String(claim.field)
+							: '';
+						items.push(`
+							<li class="ai-sales-research-claim is-${group.status}">
+								<span class="ai-sales-research-claim-icon">${researchIcon(group.status === 'verified' ? 'check' : group.status === 'inferred' ? 'inferred' : 'unknown')}</span>
+								<span class="ai-sales-research-claim-body">
+									<span class="ai-sales-research-claim-text">${fieldLabel ? `<span class="ai-sales-research-claim-field">${escapeHtml(fieldLabel)}</span> ` : ''}${escapeHtml(text)}</span>
+									${sourceLinks ? `<span class="ai-sales-research-claim-sources">${sourceLinks}</span>` : ''}
+								</span>
+							</li>`);
+					});
+				if (group.status === 'unknown') {
+					researchEvidence.unknowns.forEach(unknown => {
+						const text = researchUnknownText(unknown);
+						const dedupeKey =
+							'unknown||' + researchDedupeKey(text);
+						if (
+							!text ||
+							seen.has(dedupeKey) ||
+							excludeUnknownKeys.has(
+								researchDedupeKey(text)
+							)
+						) {
+							return;
+						}
+						seen.add(dedupeKey);
+						items.push(`
+							<li class="ai-sales-research-claim is-unknown">
+								<span class="ai-sales-research-claim-icon">${researchIcon('unknown')}</span>
+								<span class="ai-sales-research-claim-body"><span class="ai-sales-research-claim-text">${escapeHtml(text)}</span></span>
+							</li>`);
+					});
 				}
-			).filter(Boolean);
-
+				if (items.length === 0) {
+					return '';
+				}
+				return `
+					<div class="ai-sales-research-claim-group is-${group.status}">
+						<h4>${escapeHtml(group.label)}<span class="ai-sales-research-count">${items.length}</span></h4>
+						<ul class="ai-sales-research-claim-list">${items.join('')}</ul>
+					</div>`;
+			})
+			.filter(Boolean);
 		if (sections.length === 0) {
 			return '';
 		}
-
 		return `
-			<div class="ai-sales-research-claims">
-				${sections.join('')}
-			</div>
-		`;
+			<div class="ai-sales-research-block">
+				<h4 class="ai-sales-research-block-title">${escapeHtml(researchTr('research_findings', 'Findings'))}</h4>
+				<div class="ai-sales-research-claims">${sections.join('')}</div>
+			</div>`;
 	}
 
-
-	function renderResearchSources(
-		company
-	) {
-		const sources =
-			parseResearchSources(
-				company.research_sources
-			);
-
-		const links =
-			sources
-				.map(
-					source =>
-						renderResearchSourceLink(
-							typeof source === 'string'
-								? source
-								: (
-									source &&
-									typeof source === 'object'
-										? (
-											source.url ||
-											source.source_url
-										)
-										: null
-								)
-						)
-				)
-				.filter(Boolean);
-
-		if (links.length === 0) {
+	// Evidence entries and plain research sources are one
+	// de-duplicated list: the same URL never appears twice
+	// under two headings.
+	function renderResearchSources(company) {
+		const researchEvidence =
+			parseResearchEvidence(company);
+		const byUrl = new Map();
+		researchEvidence.evidence.forEach(entry => {
+			if (!entry || typeof entry !== 'object') {
+				return;
+			}
+			const url = entry.url || entry.source_url;
+			const safeUrl = safeResearchSourceUrl(url);
+			if (!safeUrl || byUrl.has(safeUrl)) {
+				return;
+			}
+			byUrl.set(safeUrl, {
+				url: safeUrl,
+				title:
+					entry.title ||
+					researchSourceDomain(url) ||
+					safeUrl,
+				meta: [
+					entry.source_type,
+					entry.page_kind,
+					entry.corroborated === true
+						? researchTr('corroborated', 'corroborated')
+						: null
+				].filter(Boolean)
+			});
+		});
+		parseResearchSources(company.research_sources).forEach(
+			source => {
+				const url =
+					typeof source === 'string'
+						? source
+						: source && typeof source === 'object'
+							? source.url || source.source_url
+							: null;
+				const safeUrl = safeResearchSourceUrl(url);
+				if (!safeUrl || byUrl.has(safeUrl)) {
+					return;
+				}
+				byUrl.set(safeUrl, {
+					url: safeUrl,
+					title:
+						(source &&
+							typeof source === 'object' &&
+							source.title) ||
+						researchSourceDomain(url) ||
+						safeUrl,
+					meta: []
+				});
+			}
+		);
+		if (byUrl.size === 0) {
 			return '';
 		}
-
+		const items = [...byUrl.values()]
+			.map(
+				item => `
+					<li>
+						<a class="ai-sales-research-evidence-link" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(item.url)}">
+							${researchIcon('link')}
+							<span class="ai-sales-research-evidence-text">
+								<span class="ai-sales-research-evidence-title">${escapeHtml(item.title)}</span>
+								${item.meta.length > 0 ? `<small>${escapeHtml(item.meta.join(' · '))}</small>` : ''}
+							</span>
+							${researchIcon('external')}
+						</a>
+					</li>`
+			)
+			.join('');
 		return `
-			<div class="ai-sales-research-sources">
-				<strong>
-					Sources
-				</strong>
-
-				<div class="ai-sales-research-source-list">
-					${links.join('')}
-				</div>
-			</div>
-		`;
+			<div class="ai-sales-research-block ai-sales-research-sources">
+				<h4 class="ai-sales-research-block-title">${escapeHtml(researchTr('sources_evidence', 'Sources & evidence'))}<span class="ai-sales-research-count">${byUrl.size}</span></h4>
+				<ul class="ai-sales-research-source-list">${items}</ul>
+			</div>`;
 	}
 
-
-	function researchTr(
-		key,
-		fallback
-	) {
+	function researchTr(key, fallback) {
 		const translations =
 			window.__aiSalesResearchTranslations || {};
-
 		return translations[key] || fallback;
 	}
 
-
-	function rememberResearchTranslations(
-		data
-	) {
+	function rememberResearchTranslations(data) {
 		if (
 			data &&
 			data.translations &&
@@ -3015,7 +3213,6 @@ window.loadAiSales = async function () {
 				data.translations;
 		}
 	}
-
 
 	const RESEARCH_IDENTITY_FIELDS = [
 		'verified_name',
@@ -3028,10 +3225,7 @@ window.loadAiSales = async function () {
 		'description'
 	];
 
-
-	function researchIdentityFieldLabel(
-		field
-	) {
+	function researchIdentityFieldLabel(field) {
 		const fallbacks = {
 			verified_name: 'Verified name',
 			country: 'Country',
@@ -3042,13 +3236,11 @@ window.loadAiSales = async function () {
 			language: 'Language',
 			description: 'Description'
 		};
-
 		return researchTr(
 			`field_${field}`,
 			fallbacks[field] || field
 		);
 	}
-
 
 	// Per-field identity state: stored identity_fields when
 	// present, otherwise derived from the company columns
@@ -3056,409 +3248,232 @@ window.loadAiSales = async function () {
 	// verified/external, other present values inferred,
 	// absent values unknown) so legacy rows stay
 	// distinguishable per field.
-	function researchIdentityFields(
-		company
-	) {
+	function researchIdentityFields(company) {
 		const researchEvidence =
-			parseResearchEvidence(
-				company
-			);
-
+			parseResearchEvidence(company);
 		const stored = {};
-
-		researchEvidence.identity_fields.forEach(
-			entry => {
-				if (
-					entry &&
-					typeof entry === 'object' &&
-					RESEARCH_IDENTITY_FIELDS.includes(
-						entry.field
-					) &&
-					!stored[entry.field]
-				) {
-					stored[entry.field] = entry;
-				}
+		researchEvidence.identity_fields.forEach(entry => {
+			if (
+				entry &&
+				typeof entry === 'object' &&
+				RESEARCH_IDENTITY_FIELDS.includes(entry.field) &&
+				!stored[entry.field]
+			) {
+				stored[entry.field] = entry;
 			}
-		);
-
-		let manualFields =
-			company.manually_verified_fields;
-
+		});
+		let manualFields = company.manually_verified_fields;
 		if (typeof manualFields === 'string') {
 			try {
-				manualFields =
-					JSON.parse(
-						manualFields
-					);
-
+				manualFields = JSON.parse(manualFields);
 			} catch (error) {
 				manualFields = [];
 			}
 		}
-
 		if (!Array.isArray(manualFields)) {
 			manualFields = [];
 		}
-
-		return RESEARCH_IDENTITY_FIELDS.map(
-			field => {
-				const columnValue =
-					company[field] || null;
-
-				if (
-					manualFields.includes(field) &&
-					columnValue
-				) {
-					return {
-						field,
-						value: columnValue,
-						state: 'verified',
-						strength: 'manual',
-						source_urls: []
-					};
-				}
-
-				const entry =
-					stored[field];
-
-				if (entry) {
-					return {
-						field,
-						value:
-							columnValue ||
-							entry.value ||
-							null,
-						state:
-							['verified', 'inferred', 'unknown']
-								.includes(entry.state)
-								? entry.state
-								: (
-									columnValue
-										? 'inferred'
-										: 'unknown'
-								),
-						strength:
-							[
-								'manual',
-								'official',
-								'external',
-								'inferred',
-								'unknown'
-							].includes(entry.strength)
-								? entry.strength
-								: 'unknown',
-						source_urls:
-							Array.isArray(entry.source_urls)
-								? entry.source_urls
-								: []
-					};
-				}
-
-				if (!columnValue) {
-					return {
-						field,
-						value: null,
-						state: 'unknown',
-						strength: 'unknown',
-						source_urls: []
-					};
-				}
-
+		return RESEARCH_IDENTITY_FIELDS.map(field => {
+			const columnValue = company[field] || null;
+			if (manualFields.includes(field) && columnValue) {
 				return {
 					field,
 					value: columnValue,
-					state:
-						field === 'verified_name'
-							? 'verified'
-							: 'inferred',
-					strength:
-						field === 'verified_name'
-							? 'external'
-							: 'inferred',
+					state: 'verified',
+					strength: 'manual',
 					source_urls: []
 				};
 			}
-		);
+			const entry = stored[field];
+			if (entry) {
+				return {
+					field,
+					value: columnValue || entry.value || null,
+					state: ['verified', 'inferred', 'unknown'].includes(
+						entry.state
+					)
+						? entry.state
+						: columnValue
+							? 'inferred'
+							: 'unknown',
+					strength: [
+						'manual',
+						'official',
+						'external',
+						'inferred',
+						'unknown'
+					].includes(entry.strength)
+						? entry.strength
+						: 'unknown',
+					source_urls: Array.isArray(entry.source_urls)
+						? entry.source_urls
+						: []
+				};
+			}
+			if (!columnValue) {
+				return {
+					field,
+					value: null,
+					state: 'unknown',
+					strength: 'unknown',
+					source_urls: []
+				};
+			}
+			return {
+				field,
+				value: columnValue,
+				state:
+					field === 'verified_name'
+						? 'verified'
+						: 'inferred',
+				strength:
+					field === 'verified_name'
+						? 'external'
+						: 'inferred',
+				source_urls: []
+			};
+		});
 	}
 
-
-	function renderResearchIdentityFields(
-		company
-	) {
-		const items =
-			researchIdentityFields(
-				company
-			).map(
-				entry => {
-					const stateLabel =
-						researchTr(
-							`state_${entry.state}`,
-							entry.state.charAt(0).toUpperCase() +
-								entry.state.slice(1)
-						);
-
-					const strengthLabel =
-						researchTr(
-							`strength_${entry.strength}`,
-							entry.strength.charAt(0).toUpperCase() +
-								entry.strength.slice(1)
-						);
-
-					const sourceLinks =
-						(entry.source_urls || [])
-							.map(
-								url =>
-									renderResearchSourceLink(
-										url
-									)
-							)
-							.filter(Boolean)
-							.join(' ');
-
-					return `
-						<li>
-							<strong>
-								${escapeHtml(
-									researchIdentityFieldLabel(
-										entry.field
-									)
-								)}:
-							</strong>
-							${escapeHtml(entry.value || '—')}
-							<span class="bubble bubble-neutral">
-								${escapeHtml(stateLabel)}
-								·
-								${escapeHtml(strengthLabel)}
-							</span>
-							${sourceLinks}
-						</li>
-					`;
-				}
-			);
-
+	function renderResearchIdentityFields(company) {
+		// The verified name lives in the card header and the
+		// description in the lead paragraph; the grid shows
+		// each remaining field once.
+		const items = researchIdentityFields(company)
+			.filter(
+				entry =>
+					entry.field !== 'verified_name' &&
+					entry.field !== 'description'
+			)
+			.map(entry => {
+				const sourceLinks = [
+					...new Set(entry.source_urls || [])
+				]
+					.map(url => renderResearchSourceLink(url, true))
+					.filter(Boolean)
+					.join('');
+				const wide =
+					entry.field === 'business_activity'
+						? ' is-wide'
+						: '';
+				return `
+					<div class="ai-sales-research-identity-item${wide}">
+						<dt>${escapeHtml(researchIdentityFieldLabel(entry.field))}</dt>
+						<dd>
+							<span class="ai-sales-research-identity-value">${escapeHtml(entry.value || '—')}</span>
+							<span class="ai-sales-research-identity-meta">${researchStateIndicator(entry.state, entry.strength)}${sourceLinks}</span>
+						</dd>
+					</div>`;
+			})
+			.join('');
 		return `
-			<div class="ai-sales-research-section">
-				<strong>
-					${escapeHtml(
-						researchTr(
-							'identity_fields',
-							'Identity fields'
-						)
-					)}
-				</strong>
-
-				<ul class="ai-sales-research-claim-list">
-					${items.join('')}
-				</ul>
-			</div>
-		`;
+			<div class="ai-sales-research-block">
+				<h4 class="ai-sales-research-block-title">${escapeHtml(researchTr('identity_fields', 'Identity fields'))}</h4>
+				<dl class="ai-sales-research-identity-grid">${items}</dl>
+			</div>`;
 	}
 
-
-	function renderResearchEvidenceList(
-		company
-	) {
+	function hasPreviousVerifiedResearch(company) {
 		const researchEvidence =
-			parseResearchEvidence(
-				company
-			);
-
-		const items =
-			researchEvidence.evidence
-				.filter(
-					entry =>
-						entry &&
-						typeof entry === 'object' &&
-						(entry.url || entry.source_url)
-				)
-				.map(
-					entry => {
-						const url =
-							entry.url ||
-							entry.source_url;
-
-						const safeUrl =
-							safeResearchSourceUrl(
-								url
-							);
-
-						if (!safeUrl) {
-							return '';
-						}
-
-						const label =
-							entry.title ||
-							researchSourceDomain(url) ||
-							url;
-
-						const meta = [
-							entry.source_type,
-							entry.page_kind,
-							entry.corroborated === true
-								? 'corroborated'
-								: null
-						].filter(Boolean);
-
-						return `
-							<li>
-								<a
-									href="${escapeHtml(safeUrl)}"
-									target="_blank"
-									rel="noopener noreferrer"
-								>
-									${escapeHtml(label)}
-								</a>
-								${
-									meta.length > 0
-										? `
-											<span class="bubble bubble-neutral">
-												${escapeHtml(meta.join(' · '))}
-											</span>
-										`
-										: ''
-								}
-							</li>
-						`;
-					}
-				)
-				.filter(Boolean);
-
-		if (items.length === 0) {
-			return '';
-		}
-
-		return `
-			<div class="ai-sales-research-section">
-				<ul class="ai-sales-research-claim-list">
-					${items.join('')}
-				</ul>
-			</div>
-		`;
-	}
-
-
-	// Latest insufficient attempt, shown next to the
-	// preserved previous evidence instead of replacing it.
-	function renderLatestResearchAttempt(
-		company
-	) {
-		const researchEvidence =
-			parseResearchEvidence(
-				company
-			);
-
-		const attempt =
-			researchEvidence.latest_attempt;
-
-		if (
-			!attempt ||
-			typeof attempt !== 'object'
-		) {
-			return '';
-		}
-
-		const hasPreviousVerified =
+			parseResearchEvidence(company);
+		return (
 			researchEvidence.identity_fields.some(
 				entry =>
-					entry &&
-					entry.state === 'verified' &&
-					entry.value
+					entry && entry.state === 'verified' && entry.value
 			) ||
 			researchEvidence.claims.some(
 				claim =>
 					claim &&
-					String(
-						claim.status || ''
-					).toLowerCase() === 'verified'
-			);
-
-		// Without previous verified evidence the attempt
-		// already is the top-level evidence rendered by
-		// renderResearchClaims(); do not repeat it.
-		if (!hasPreviousVerified) {
-			return '';
-		}
-
-		const unknowns =
-			Array.isArray(attempt.unknowns)
-				? attempt.unknowns
-				: [];
-
-		const items =
-			unknowns
-				.map(
-					unknown => {
-						const text =
-							typeof unknown === 'string'
-								? unknown
-								: (
-									unknown &&
-									typeof unknown === 'object'
-										? (
-											unknown.text ||
-											unknown.field ||
-											''
-										)
-										: ''
-								);
-
-						return text
-							? `<li>${escapeHtml(text)}</li>`
-							: '';
-					}
-				)
-				.filter(Boolean);
-
-		return `
-			<div class="ai-sales-research-section">
-				<strong>
-					${escapeHtml(
-						researchTr(
-							'latest_attempt',
-							'Latest research attempt'
-						)
-					)}
-					${
-						attempt.attempted_at
-							? `
-								(${escapeHtml(
-									researchTr(
-										'attempted_at',
-										'Attempted'
-									)
-								)}
-								${escapeHtml(attempt.attempted_at)})
-							`
-							: ''
-					}
-				</strong>
-
-				${
-					items.length > 0
-						? `
-							<p>
-								${escapeHtml(
-									researchTr(
-										'latest_unknowns',
-										'Still unknown after the latest attempt'
-									)
-								)}
-							</p>
-
-							<ul class="ai-sales-research-claim-list">
-								${items.join('')}
-							</ul>
-						`
-						: ''
-				}
-			</div>
-		`;
+					String(claim.status || '').toLowerCase() ===
+						'verified'
+			)
+		);
 	}
 
+	function latestAttemptUnknownKeys(company) {
+		const attempt =
+			parseResearchEvidence(company).latest_attempt;
+		const unknowns =
+			attempt && Array.isArray(attempt.unknowns)
+				? attempt.unknowns
+				: [];
+		return new Set(
+			unknowns
+				.map(unknown =>
+					researchDedupeKey(researchUnknownText(unknown))
+				)
+				.filter(Boolean)
+		);
+	}
 
-	function renderManualIdentityCorrection(
-		company
+	// Latest insufficient attempt, kept visually separate
+	// from the preserved previous research above it.
+	function renderLatestResearchAttempt(
+		company,
+		diagnosticsHtml = ''
 	) {
+		const researchEvidence =
+			parseResearchEvidence(company);
+		const attempt = researchEvidence.latest_attempt;
+		if (!attempt || typeof attempt !== 'object') {
+			return '';
+		}
+		// Without previous verified evidence the attempt
+		// already is the top-level evidence; the caller
+		// labels that section as the latest attempt instead
+		// of repeating it here.
+		if (!hasPreviousVerifiedResearch(company)) {
+			return '';
+		}
+		const seen = new Set();
+		const unknownItems = (
+			Array.isArray(attempt.unknowns)
+				? attempt.unknowns
+				: []
+		)
+			.map(unknown => researchUnknownText(unknown))
+			.filter(text => {
+				const key = researchDedupeKey(text);
+				if (!text || seen.has(key)) {
+					return false;
+				}
+				seen.add(key);
+				return true;
+			})
+			.map(
+				text => `
+					<li class="ai-sales-research-claim is-unknown">
+						<span class="ai-sales-research-claim-icon">${researchIcon('unknown')}</span>
+						<span class="ai-sales-research-claim-body"><span class="ai-sales-research-claim-text">${escapeHtml(text)}</span></span>
+					</li>`
+			)
+			.join('');
+		return `
+			<div class="ai-sales-research-latest">
+				<div class="ai-sales-research-latest-header">
+					<h4>${researchIcon('clock')}<span>${escapeHtml(researchTr('latest_attempt', 'Latest research attempt'))}</span></h4>
+					${attempt.attempted_at ? `<time>${escapeHtml(researchTr('attempted_at', 'Attempted'))} ${escapeHtml(attempt.attempted_at)}</time>` : ''}
+				</div>
+				${unknownItems ? `<p class="ai-sales-research-latest-note">${escapeHtml(researchTr('latest_unknowns', 'Still unknown after the latest attempt'))}</p><ul class="ai-sales-research-claim-list">${unknownItems}</ul>` : ''}
+				${diagnosticsHtml}
+			</div>`;
+	}
+
+	function renderManualIdentityCorrectionToggle() {
+		return `
+			<button
+				type="button"
+				class="ai-sales-research-btn ai-sales-research-btn--secondary"
+				data-identity-correction-toggle
+				aria-expanded="false"
+				aria-controls="ai-sales-identity-correction-form"
+			>
+				${researchIcon('pencil')}
+				<span>${escapeHtml(researchTr('correct_identity', 'Correct identity manually'))}</span>
+			</button>`;
+	}
+
+	function renderManualIdentityCorrectionForm(company) {
 		const maxLengths = {
 			verified_name: 255,
 			country: 100,
@@ -3469,337 +3484,188 @@ window.loadAiSales = async function () {
 			language: 10,
 			description: 10000
 		};
-
-		const inputs =
-			RESEARCH_IDENTITY_FIELDS.map(
-				field => {
-					const value =
-						company[field] || '';
-
-					const label =
-						researchIdentityFieldLabel(
-							field
-						);
-
-					const control =
-						field === 'business_activity' ||
-						field === 'description'
-							? `
-								<textarea
-									data-identity-field="${field}"
-									data-original="${escapeHtml(value)}"
-									maxlength="${maxLengths[field]}"
-									rows="2"
-								>${escapeHtml(value)}</textarea>
-							`
-							: `
-								<input
-									type="text"
-									data-identity-field="${field}"
-									data-original="${escapeHtml(value)}"
-									maxlength="${maxLengths[field]}"
-									value="${escapeHtml(value)}"
-								>
-							`;
-
-					return `
-						<label>
-							${escapeHtml(label)}
-							${control}
-						</label>
-					`;
-				}
-			).join('');
-
+		const inputs = RESEARCH_IDENTITY_FIELDS.map(field => {
+			const value = company[field] || '';
+			const label = researchIdentityFieldLabel(field);
+			const inputId = `ai-sales-identity-${field}`;
+			const wide =
+				field === 'business_activity' ||
+				field === 'description'
+					? ' is-wide'
+					: '';
+			const control =
+				field === 'business_activity' ||
+				field === 'description'
+					? `<textarea id="${inputId}" data-identity-field="${field}" data-original="${escapeHtml(value)}" maxlength="${maxLengths[field]}" rows="2">${escapeHtml(value)}</textarea>`
+					: `<input id="${inputId}" type="text" data-identity-field="${field}" data-original="${escapeHtml(value)}" maxlength="${maxLengths[field]}" value="${escapeHtml(value)}" autocomplete="off">`;
+			return `
+				<div class="ai-sales-research-correction-field${wide}">
+					<label for="${inputId}">${escapeHtml(label)}</label>
+					${control}
+				</div>`;
+		}).join('');
 		return `
-			<div class="ai-sales-research-section">
-				<button
-					type="button"
-					class="button-style-agree"
-					data-identity-correction-toggle
-				>
-					${escapeHtml(
-						researchTr(
-							'correct_identity',
-							'Correct identity manually'
-						)
-					)}
-				</button>
-
-				<div
-					data-identity-correction-form
-					hidden
-				>
-					<p class="ai-sales-research-message">
-						${escapeHtml(
-							researchTr(
-								'correct_identity_hint',
-								'Corrected fields become manually verified and research will not overwrite them.'
-							)
-						)}
-					</p>
-
-					${inputs}
-
-					<button
-						type="button"
-						class="button-style-agree"
-						data-identity-correction-save
-					>
-						${escapeHtml(
-							researchTr(
-								'save_correction',
-								'Save correction'
-							)
-						)}
+			<div
+				id="ai-sales-identity-correction-form"
+				class="ai-sales-research-correction"
+				data-identity-correction-form
+				hidden
+			>
+				<p class="ai-sales-research-correction-hint">${escapeHtml(researchTr('correct_identity_hint', 'Corrected fields become manually verified and research will not overwrite them.'))}</p>
+				<div class="ai-sales-research-correction-grid">${inputs}</div>
+				<div class="ai-sales-research-correction-actions">
+					<button type="button" class="ai-sales-research-btn ai-sales-research-btn--primary button-style-agree" data-identity-correction-save>
+						<span>${escapeHtml(researchTr('save_correction', 'Save correction'))}</span>
 					</button>
-
-					<button
-						type="button"
-						data-identity-correction-cancel
-					>
-						${escapeHtml(
-							researchTr(
-								'cancel',
-								'Cancel'
-							)
-						)}
+					<button type="button" class="ai-sales-research-btn ai-sales-research-btn--secondary" data-identity-correction-cancel>
+						<span>${escapeHtml(researchTr('cancel', 'Cancel'))}</span>
 					</button>
 				</div>
-			</div>
-		`;
+			</div>`;
 	}
 
-
-	function bindManualIdentityCorrection(
-		company
-	) {
-		const salesCompanyId =
-			Number(
-				company.sales_company_id
-			);
-
-		const container =
-			document.getElementById(
-				'ai-sales-company-research'
-			);
-
-		if (
-			!container ||
-			salesCompanyId <= 0
-		) {
+	function bindManualIdentityCorrection(company) {
+		const salesCompanyId = Number(company.sales_company_id);
+		const container = document.getElementById(
+			'ai-sales-company-research'
+		);
+		if (!container || salesCompanyId <= 0) {
 			return;
 		}
-
-		const toggle =
-			container.querySelector(
-				'[data-identity-correction-toggle]'
-			);
-
-		const form =
-			container.querySelector(
-				'[data-identity-correction-form]'
-			);
-
-		const saveButton =
-			container.querySelector(
-				'[data-identity-correction-save]'
-			);
-
-		const cancelButton =
-			container.querySelector(
-				'[data-identity-correction-cancel]'
-			);
-
-		if (
-			!toggle ||
-			!form ||
-			!saveButton ||
-			!cancelButton
-		) {
+		const toggle = container.querySelector(
+			'[data-identity-correction-toggle]'
+		);
+		const form = container.querySelector(
+			'[data-identity-correction-form]'
+		);
+		const saveButton = container.querySelector(
+			'[data-identity-correction-save]'
+		);
+		const cancelButton = container.querySelector(
+			'[data-identity-correction-cancel]'
+		);
+		if (!toggle || !form || !saveButton || !cancelButton) {
 			return;
 		}
-
-		const inputs =
-			[
-				...form.querySelectorAll(
-					'[data-identity-field]'
-				)
-			];
-
-		toggle.addEventListener(
-			'click',
-			() => {
-				form.hidden =
-					!form.hidden;
+		const inputs = [
+			...form.querySelectorAll('[data-identity-field]')
+		];
+		const setOpen = open => {
+			form.hidden = !open;
+			toggle.setAttribute(
+				'aria-expanded',
+				open ? 'true' : 'false'
+			);
+			if (open) {
+				inputs[0]?.focus?.();
 			}
-		);
-
-		cancelButton.addEventListener(
-			'click',
-			() => {
-				inputs.forEach(
-					input => {
-						input.value =
-							input.dataset.original || '';
-					}
-				);
-
-				form.hidden = true;
+		};
+		toggle.addEventListener('click', () => {
+			setOpen(form.hidden);
+		});
+		form.addEventListener?.('keydown', event => {
+			if (event.key === 'Escape') {
+				setOpen(false);
+				toggle.focus?.();
 			}
-		);
-
-		saveButton.addEventListener(
-			'click',
-			async () => {
-				const fields = {};
-
-				inputs.forEach(
-					input => {
-						const value =
-							input.value.trim();
-
-						if (
-							value !== '' &&
-							value !==
-								(
-									input.dataset.original ||
-									''
-								).trim()
-						) {
-							fields[
-								input.dataset.identityField
-							] = value;
-						}
-					}
-				);
-
+		});
+		cancelButton.addEventListener('click', () => {
+			inputs.forEach(input => {
+				input.value = input.dataset.original || '';
+			});
+			setOpen(false);
+			toggle.focus?.();
+		});
+		saveButton.addEventListener('click', async () => {
+			const fields = {};
+			inputs.forEach(input => {
+				const value = input.value.trim();
 				if (
-					Object.keys(fields).length === 0
+					value !== '' &&
+					value !==
+						(input.dataset.original || '').trim()
 				) {
-					alert(
-						researchTr(
-							'no_identity_changes',
-							'No identity changes to save.'
-						)
-					);
-
-					return;
+					fields[input.dataset.identityField] = value;
 				}
-
-				const originalText =
-					saveButton.textContent;
-
-				saveButton.disabled = true;
-				cancelButton.disabled = true;
-				toggle.disabled = true;
-				saveButton.textContent =
+			});
+			if (Object.keys(fields).length === 0) {
+				alert(
 					researchTr(
-						'saving',
-						'Saving...'
-					);
-
-				try {
-					const response =
-						await fetch(
-							'api/correct_sales_company_identity.php',
-							{
-								method: 'POST',
-
-								headers: {
-									'Accept':
-										'application/json',
-
-									'Content-Type':
-										'application/json'
-								},
-
-								body:
-									JSON.stringify(
-										{
-											sales_company_id:
-												salesCompanyId,
-
-											fields
-										}
-									)
-							}
-						);
-
-					const responseText =
-						await response.text();
-
-					let data;
-
-					try {
-						data =
-							JSON.parse(
-								responseText
-							);
-
-					} catch (error) {
-						throw new Error(
-							`Server returned HTTP ${response.status} instead of JSON.`
-						);
+						'no_identity_changes',
+						'No identity changes to save.'
+					)
+				);
+				return;
+			}
+			const originalText = saveButton.textContent;
+			saveButton.disabled = true;
+			cancelButton.disabled = true;
+			toggle.disabled = true;
+			saveButton.textContent = researchTr(
+				'saving',
+				'Saving...'
+			);
+			try {
+				const response = await fetch(
+					'api/correct_sales_company_identity.php',
+					{
+						method: 'POST',
+						headers: {
+							'Accept': 'application/json',
+							'Content-Type': 'application/json'
+						},
+						body: JSON.stringify({
+							sales_company_id: salesCompanyId,
+							fields
+						})
 					}
-
-					if (
-						!response.ok ||
-						!data.success
-					) {
-						throw new Error(
-							data.message ||
+				);
+				const responseText = await response.text();
+				let data;
+				try {
+					data = JSON.parse(responseText);
+				} catch (error) {
+					throw new Error(
+						`Server returned HTTP ${response.status} instead of JSON.`
+					);
+				}
+				if (!response.ok || !data.success) {
+					throw new Error(
+						data.message ||
 							researchTr(
 								'correction_failed',
 								'Could not save the correction.'
 							)
-						);
-					}
-
-					await refreshCompanyDetails(
-						salesCompanyId
 					);
-
-				} catch (error) {
-					console.error(
-						'Error correcting company identity:',
-						error
-					);
-
-					alert(
-						error.message ||
+				}
+				await refreshCompanyDetails(salesCompanyId);
+			} catch (error) {
+				console.error(
+					'Error correcting company identity:',
+					error
+				);
+				alert(
+					error.message ||
 						researchTr(
 							'correction_failed',
 							'Could not save the correction.'
 						)
-					);
-
-					// Keep the typed correction visible
-					// so it can be fixed and retried.
-					saveButton.disabled = false;
-					cancelButton.disabled = false;
-					toggle.disabled = false;
-					saveButton.textContent =
-						originalText;
-				}
+				);
+				// Keep the typed correction visible so it
+				// can be fixed and retried.
+				saveButton.disabled = false;
+				cancelButton.disabled = false;
+				toggle.disabled = false;
+				saveButton.textContent = originalText;
 			}
-		);
+		});
 	}
 
-
-	function stripHtmlTags(
-		value
-	) {
-		return String(
-			value || ''
-		)
-			.replace(
-				/<[^>]*>/g,
-				''
-			)
+	function stripHtmlTags(value) {
+		return String(value || '')
+			.replace(/<[^>]*>/g, '')
 			.trim();
 	}
-
 
 	// Re-run/retry/start control for the research card.
 	// COMPLETED, FAILED and INSUFFICIENT_EVIDENCE are
@@ -3811,654 +3677,370 @@ window.loadAiSales = async function () {
 	// first-research workflow. While a run is in
 	// progress the control is rendered disabled; the
 	// server also allows only one active job per company.
-	function renderResearchRunButton(
-		company,
-		status
-	) {
-		const salesCompanyId =
-			Number(
-				company.sales_company_id
-			);
-
+	function renderResearchRunButton(company, status) {
+		const salesCompanyId = Number(
+			company.sales_company_id
+		);
 		if (status === 'RESEARCHING') {
 			return `
 				<button
 					type="button"
-					class="button-style-agree"
+					class="ai-sales-research-btn ai-sales-research-btn--primary button-style-agree is-busy"
 					data-research-company-id="${salesCompanyId}"
 					data-research-only="1"
+					aria-busy="true"
 					disabled
 				>
-					${escapeHtml(
-						researchTr(
-							'researching',
-							'Researching...'
-						)
-					)}
-				</button>
-			`;
+					${researchIcon('refresh')}
+					<span data-research-button-label>${escapeHtml(researchTr('rerun_research', 'Re-run research'))}</span>
+				</button>`;
 		}
-
-		const researchOnly =
-			status !== 'PENDING';
-
+		const researchOnly = status !== 'PENDING';
 		const label =
 			status === 'PENDING'
-				? researchTr(
-					'start_research',
-					'Start research'
-				)
+				? researchTr('start_research', 'Start research')
 				: status === 'COMPLETED'
-					? researchTr(
-						'rerun_research',
-						'Re-run research'
-					)
-					: researchTr(
-						'retry_research',
-						'Retry research'
-					);
-
+					? researchTr('rerun_research', 'Re-run research')
+					: researchTr('retry_research', 'Retry research');
 		return `
 			<button
 				type="button"
-				class="button-style-agree"
+				class="ai-sales-research-btn ai-sales-research-btn--primary button-style-agree"
 				data-research-company-id="${salesCompanyId}"
-				${
-					researchOnly
-						? 'data-research-only="1"'
-						: ''
-				}
+				${researchOnly ? 'data-research-only="1"' : ''}
 			>
-				${escapeHtml(label)}
-			</button>
-		`;
+				${researchIcon('refresh')}
+				<span data-research-button-label>${escapeHtml(label)}</span>
+			</button>`;
 	}
 
+	function renderResearchCardHeader(company, status) {
+		const name =
+			company.verified_name ||
+			company.company_name ||
+			researchTr('company_research', 'Company Research');
+		const nameEntry = researchIdentityFields(company).find(
+			entry => entry.field === 'verified_name'
+		);
+		const nameVerified =
+			Boolean(company.verified_name) &&
+			nameEntry?.state === 'verified';
+		const websiteUrl = safeCompanyWebsiteUrl(
+			company.website
+		);
+		const websiteDomain = websiteUrl
+			? researchSourceDomain(websiteUrl)
+			: null;
+		return `
+			<div class="ai-sales-research-header">
+				<span class="ai-sales-research-header-icon">${researchIcon('building')}</span>
+				<div class="ai-sales-research-header-main">
+					<p class="ai-sales-research-eyebrow">${escapeHtml(researchTr('company_research', 'Company Research'))}</p>
+					<h3 class="ai-sales-research-company-name">
+						<span>${escapeHtml(name)}</span>
+						${nameVerified ? researchStateIndicator('verified', nameEntry.strength) : ''}
+					</h3>
+					<div class="ai-sales-research-header-meta">
+						${websiteUrl && websiteDomain ? `<a class="ai-sales-research-website" href="${escapeHtml(websiteUrl)}" target="_blank" rel="noopener noreferrer" aria-label="${escapeHtml(researchTr('open_website', 'Open website'))}: ${escapeHtml(websiteDomain)}">${researchIcon('link')}<span>${escapeHtml(websiteDomain)}</span>${researchIcon('external')}</a>` : ''}
+						${company.researched_at ? `<span class="ai-sales-research-researched-at">${researchIcon('clock')}<span>${escapeHtml(researchTr('researched_at', 'Researched'))} ${escapeHtml(company.researched_at)}</span></span>` : ''}
+					</div>
+				</div>
+				<span class="${getResearchStatusBubble(status)} ai-sales-research-status">${escapeHtml(researchStatusLabel(status))}</span>
+			</div>`;
+	}
 
-	// Test hook, same pattern as __aiSalesGeneratingHtml.
-	window.__aiSalesRenderCompanyResearch =
-		company => renderCompanyResearch(company);
+	function renderResearchLead(company) {
+		const summary = String(
+			company.research_summary || ''
+		).trim();
+		const description = stripHtmlTags(
+			company.description || ''
+		);
+		const lead = summary || description;
+		if (!lead) {
+			return '';
+		}
+		return `
+			<div class="ai-sales-research-lead">
+				<h4 class="ai-sales-research-block-title">${escapeHtml(researchTr('research_summary', 'Summary'))}</h4>
+				<p id="ai-sales-research-summary" class="ai-sales-research-summary-text">${escapeHtml(lead)}</p>
+				<button type="button" class="ai-sales-read-more" data-research-summary-toggle aria-expanded="false" aria-controls="ai-sales-research-summary" hidden>${escapeHtml(researchTr('read_more', 'Read more'))}</button>
+			</div>`;
+	}
+
+	function renderResearchInventoryContext(company) {
+		const context = String(
+			company.research_inventory_context || ''
+		).trim();
+		if (!context) {
+			return '';
+		}
+		return `
+			<div class="ai-sales-research-inventory">
+				<h4 class="ai-sales-research-block-title">${escapeHtml(researchTr('inventory_context', 'Inventory context'))}</h4>
+				<p>${escapeHtml(context)}</p>
+			</div>`;
+	}
+
+	// Test hooks, same pattern as __aiSalesGeneratingHtml.
+	window.__aiSalesRenderCompanyResearch = company =>
+		renderCompanyResearch(company);
+	window.__aiSalesRenderCompanyQualification = company =>
+		renderCompanyQualification(company);
 	window.__aiSalesResearchJob = {
 		submit: submitResearchRerun,
 		poll: pollResearchJob,
 		recover: recoverResearchJob,
-		diagnosticsHtml: researchDiagnosticsHtml
+		diagnosticsHtml: researchDiagnosticsHtml,
+		progressHtml: researchProgressHtml
 	};
 
-
-	function renderCompanyResearch(
-		company
-	) {
-		const status =
-			String(
-				company.research_status ||
-				'PENDING'
-			).toUpperCase();
-
-
-		if (status === 'RESEARCHING') {
-			return `
-				<section
-					class="ai-sales-card ai-sales-research-card"
-					id="ai-sales-company-research"
-				>
-					<div class="ai-sales-header">
-						<h3>
-							Company Research
-						</h3>
-
-						<span class="${getResearchStatusBubble(status)}">
-							RESEARCHING
-						</span>
-					</div>
-
-					<div class="ai-sales-processing">
-						<img
-							src="images/sys-img/loading2.gif"
-							alt="Processing"
-							class="ai-sales-processing-gif"
-						>
-
-						<div>
-							<strong>
-								Researching company...
-							</strong>
-
-							<p>
-								AI is analyzing company information
-								and verified sources.
-							</p>
-						</div>
-					</div>
-
-					<div id="ai-sales-research-job-status"></div>
-
+	function renderCompanyResearch(company) {
+		const status = String(
+			company.research_status || 'PENDING'
+		).toUpperCase();
+		const header = renderResearchCardHeader(company, status);
+		const jobStatus =
+			'<div id="ai-sales-research-job-status" class="ai-sales-research-job-status"></div>';
+		const actions = (withManual = true) => `
+			<div class="ai-sales-research-actions">
 				${renderResearchRunButton(company, status)}
-				</section>
-			`;
-		}
-
-
-		if (status === 'FAILED') {
-			return `
-				<section
-					class="ai-sales-card ai-sales-research-card"
-					id="ai-sales-company-research"
-				>
-					<div class="ai-sales-header">
-						<h3>
-							Company Research
-						</h3>
-
-						<span class="${getResearchStatusBubble(status)}">
-							FAILED
-						</span>
-					</div>
-
-					<p class="ai-sales-research-message">
-						Company research could not be completed.
-					</p>
-
-					${renderResearchDiagnostics(company)}
-
-					${renderManualIdentityCorrection(company)}
-
-					<div id="ai-sales-research-job-status"></div>
-
-				${renderResearchRunButton(company, status)}
-				</section>
-			`;
-		}
-
-
-		if (status === 'INSUFFICIENT_EVIDENCE') {
-			return `
-				<section
-					class="ai-sales-card ai-sales-research-card"
-					id="ai-sales-company-research"
-				>
-					<div class="ai-sales-header">
-						<h3>
-							Company Research
-						</h3>
-
-						<span class="${getResearchStatusBubble(status)}">
-							INSUFFICIENT EVIDENCE
-						</span>
-					</div>
-
-					<p class="ai-sales-research-message">
-						Not enough verified evidence was found
-						to confirm this company's identity.
-						Qualification was not run and any
-						previous research was kept unchanged.
-					</p>
-
-					${
-						company.research_summary
-							? `
-								<div class="ai-sales-research-section">
-									<strong>
-										Previous summary
-									</strong>
-
-									<p>
-										${escapeHtml(
-											company.research_summary
-										)}
-									</p>
-								</div>
-							`
-							: ''
-					}
-
-					${renderResearchIdentityFields(company)}
-
-					${renderResearchClaims(company)}
-
-					${renderResearchEvidenceList(company)}
-
-					${renderResearchSources(company)}
-
-					${renderLatestResearchAttempt(company)}
-
-					${renderResearchDiagnostics(company)}
-
-					${renderManualIdentityCorrection(company)}
-
-					<div id="ai-sales-research-job-status"></div>
-
-				${renderResearchRunButton(company, status)}
-				</section>
-			`;
-		}
-
-
-		if (status === 'PENDING') {
-			return `
-				<section
-					class="ai-sales-card ai-sales-research-card"
-					id="ai-sales-company-research"
-				>
-					<div class="ai-sales-header">
-						<h3>
-							Company Research
-						</h3>
-
-						<span class="${getResearchStatusBubble(status)}">
-							PENDING
-						</span>
-					</div>
-
-					<p class="ai-sales-research-message">
-						Waiting for company research.
-					</p>
-
-					${renderManualIdentityCorrection(company)}
-
-					<div id="ai-sales-research-job-status"></div>
-
-				${renderResearchRunButton(company, status)}
-				</section>
-			`;
-		}
-
-
-		return `
+				${withManual ? renderManualIdentityCorrectionToggle() : ''}
+			</div>
+			${withManual ? renderManualIdentityCorrectionForm(company) : ''}`;
+		const shell = body => `
 			<section
 				class="ai-sales-card ai-sales-research-card"
 				id="ai-sales-company-research"
+				aria-label="${escapeHtml(researchTr('company_research', 'Company Research'))}"
 			>
-				<div class="ai-sales-header">
-					<h3>
-						Company Research
-					</h3>
+				${header}
+				${body}
+			</section>`;
 
-					<span class="${getResearchStatusBubble(status)}">
-						COMPLETED
-					</span>
+		if (status === 'RESEARCHING') {
+			return shell(`
+				${researchProgressHtml('processing', researchTr('researching', 'Researching...'))}
+				${jobStatus}
+				${actions(false)}
+			`);
+		}
+
+		if (status === 'FAILED') {
+			return shell(`
+				<div class="ai-sales-research-alert ai-sales-research-alert--error" role="alert">
+					${researchIcon('warning')}
+					<p>${escapeHtml(researchTr('research_failed', 'Company research could not be completed.'))}</p>
 				</div>
-
-				<div class="ai-sales-research-content">
-
-					${
-						company.verified_name ||
-						company.business_activity
-							? `
-								<div class="ai-sales-research-section">
-									<strong>
-										Verified identity
-									</strong>
-
-									<p>
-										${escapeHtml(
-											company.verified_name ||
-											company.company_name ||
-											''
-										)}
-										${
-											company.business_activity
-												? ` — ${escapeHtml(
-													company.business_activity
-												)}`
-												: ''
-										}
-									</p>
-								</div>
-							`
-							: ''
-					}
-
-					<div class="ai-sales-research-section">
-						<strong>
-							Summary
-						</strong>
-
-						<p
-							id="ai-sales-research-summary"
-							class="ai-sales-research-summary-text"
-						>
-							${escapeHtml(
-								company.research_summary ||
-								'No research summary available.'
-							)}
-						</p>
-
-						<button
-							type="button"
-							class="ai-sales-read-more"
-							data-research-summary-toggle
-							hidden
-						>
-							Read more
-						</button>
-					</div>
-
-					<div class="ai-sales-research-section">
-						<strong>
-							Inventory context
-						</strong>
-
-						<p>
-							${escapeHtml(
-								company.research_inventory_context ||
-								'No inventory-related context was confirmed.'
-							)}
-						</p>
-					</div>
-
-				</div>
-
-				${renderResearchIdentityFields(company)}
-
-				${renderResearchClaims(company)}
-
-				${renderResearchEvidenceList(company)}
-
-				${renderResearchSources(company)}
-
 				${renderResearchDiagnostics(company)}
+				${jobStatus}
+				${actions()}
+			`);
+		}
 
-				${renderManualIdentityCorrection(company)}
+		if (status === 'PENDING') {
+			return shell(`
+				<div class="ai-sales-research-alert ai-sales-research-alert--neutral" role="status">
+					${researchIcon('clock')}
+					<p>${escapeHtml(researchTr('waiting_research', 'Waiting for company research.'))}</p>
+				</div>
+				${jobStatus}
+				${actions()}
+			`);
+		}
 
-				<div id="ai-sales-research-job-status"></div>
+		if (status === 'INSUFFICIENT_EVIDENCE') {
+			const diagnosticsHtml =
+				renderResearchDiagnostics(company);
+			const latestHtml = renderLatestResearchAttempt(
+				company,
+				diagnosticsHtml
+			);
+			const hasPrevious =
+				hasPreviousVerifiedResearch(company);
+			// Unknowns repeated by the latest attempt are
+			// shown there once, not again as previous ones.
+			const excludeUnknowns = latestHtml
+				? latestAttemptUnknownKeys(company)
+				: new Set();
+			return shell(`
+				<div class="ai-sales-research-alert ai-sales-research-alert--warning" role="status">
+					${researchIcon('warning')}
+					<p>${escapeHtml(researchTr('insufficient_evidence_message', "Not enough verified evidence was found to confirm this company's identity. Qualification was not run and any previous research was kept unchanged."))}</p>
+				</div>
+				<div class="ai-sales-research-previous">
+					<h4 class="ai-sales-research-section-title">${escapeHtml(hasPrevious ? researchTr('previous_evidence', 'Previous verified evidence') : researchTr('latest_attempt', 'Latest research attempt'))}</h4>
+					${renderResearchLead(company)}
+					${renderResearchIdentityFields(company)}
+					${renderResearchClaims(company, excludeUnknowns)}
+					${renderResearchSources(company)}
+				</div>
+				${latestHtml || diagnosticsHtml}
+				${jobStatus}
+				${actions()}
+			`);
+		}
 
-				${renderResearchRunButton(company, status)}
-
-				${
-					company.researched_at
-						? `
-							<p class="ai-sales-research-date">
-								Researched:
-								${escapeHtml(
-									company.researched_at
-								)}
-							</p>
-						`
-						: ''
-				}
-			</section>
-		`;
+		// COMPLETED (and any legacy status with research).
+		return shell(`
+			${renderResearchLead(company)}
+			${renderResearchInventoryContext(company)}
+			${renderResearchIdentityFields(company)}
+			${renderResearchClaims(company)}
+			${renderResearchSources(company)}
+			${renderResearchDiagnostics(company)}
+			${jobStatus}
+			${actions()}
+		`);
 	}
 
-
-	function getQualificationStatusBubble(
-		status
-	) {
-		switch (
-			String(
-				status || ''
-			).toUpperCase()
-		) {
+	function getQualificationStatusBubble(status) {
+		switch (String(status || '').toUpperCase()) {
 			case 'COMPLETED':
-				return 'bubble bubble-success';
-
 			case 'QUALIFYING':
 				return 'bubble bubble-info';
-
 			case 'FAILED':
 				return 'bubble bubble-danger';
-
 			case 'PENDING':
 			default:
 				return 'bubble bubble-warning';
 		}
 	}
 
-
-	function getQualificationLevelBubble(
-		level
-	) {
-		switch (
-			String(
-				level || ''
-			).toUpperCase()
-		) {
+	function getQualificationLevelBubble(level) {
+		// Green is reserved for verified evidence; a high
+		// qualification level is blue, never green.
+		switch (String(level || '').toUpperCase()) {
 			case 'HIGH':
-				return 'bubble bubble-success';
-
+				return 'bubble bubble-info';
 			case 'MEDIUM':
 				return 'bubble bubble-warning';
-
 			case 'LOW':
 				return 'bubble bubble-danger';
-
 			default:
 				return 'bubble bubble-neutral';
 		}
 	}
 
-
-	function renderCompanyQualification(
-		company
-	) {
-		const status =
-			String(
-				company.qualification_status ||
-				'PENDING'
-			).toUpperCase();
-
-
-		if (
-			company.research_status !==
-				'COMPLETED'
-		) {
-			return `
-				<section
-					class="ai-sales-card ai-sales-qualification-card"
-					id="ai-sales-company-qualification"
-				>
-					<div class="ai-sales-header">
-						<h3>
-							Company Qualification
-						</h3>
-
-						<span class="bubble bubble-neutral">
-							WAITING
-						</span>
-					</div>
-
-					<p class="ai-sales-qualification-message">
-						${
-							company.research_status ===
-								'INSUFFICIENT_EVIDENCE'
-								? 'Research found insufficient verified evidence, so qualification was not run.'
-								: 'Company research must be completed first.'
-						}
-					</p>
-				</section>
-			`;
-		}
-
-
-		if (status === 'QUALIFYING') {
-			return `
-				<section
-					class="ai-sales-card ai-sales-qualification-card"
-					id="ai-sales-company-qualification"
-				>
-					<div class="ai-sales-header">
-						<h3>
-							Company Qualification
-						</h3>
-
-						<span class="${getQualificationStatusBubble(status)}">
-							QUALIFYING
-						</span>
-					</div>
-
-					<div class="ai-sales-processing">
-						<img
-							src="images/sys-img/loading2.gif"
-							alt="Processing"
-							class="ai-sales-processing-gif"
-						>
-
-						<div>
-							<strong>
-								Qualifying company...
-							</strong>
-
-							<p>
-								AI is evaluating the company as
-								a potential AllStockControl prospect.
-							</p>
-						</div>
-					</div>
-				</section>
-			`;
-		}
-
-
-		if (status === 'FAILED') {
-			return `
-				<section
-					class="ai-sales-card ai-sales-qualification-card"
-					id="ai-sales-company-qualification"
-				>
-					<div class="ai-sales-header">
-						<h3>
-							Company Qualification
-						</h3>
-
-						<span class="${getQualificationStatusBubble(status)}">
-							FAILED
-						</span>
-					</div>
-
-					<p class="ai-sales-qualification-message">
-						Company qualification could not be completed.
-					</p>
-
-					<button
-						type="button"
-						class="button-style-agree"
-						data-qualify-company-id="${
-							Number(
-								company.sales_company_id
-							)
-						}"
-					>
-						Retry qualification
-					</button>
-				</section>
-			`;
-		}
-
-
-		if (status === 'PENDING') {
-			return `
-				<section
-					class="ai-sales-card ai-sales-qualification-card"
-					id="ai-sales-company-qualification"
-				>
-					<div class="ai-sales-header">
-						<h3>
-							Company Qualification
-						</h3>
-
-						<span class="${getQualificationStatusBubble(status)}">
-							PENDING
-						</span>
-					</div>
-
-					<p class="ai-sales-qualification-message">
-						Waiting for automatic qualification.
-					</p>
-				</section>
-			`;
-		}
-
-
-		const score =
-			Number(
-				company.qualification_score ?? 0
-			);
-
-		const level =
-			String(
-				company.qualification_level || ''
-			).toUpperCase();
-
-
-		return `
+	function renderCompanyQualification(company) {
+		const status = String(
+			company.qualification_status || 'PENDING'
+		).toUpperCase();
+		const researchStatus = String(
+			company.research_status || ''
+		).toUpperCase();
+		const header = pill => `
+			<div class="ai-sales-header ai-sales-qualification-header">
+				<h3>${escapeHtml(researchTr('company_qualification', 'Company Qualification'))}</h3>
+				${pill}
+			</div>`;
+		const shell = body => `
 			<section
 				class="ai-sales-card ai-sales-qualification-card"
 				id="ai-sales-company-qualification"
+				aria-label="${escapeHtml(researchTr('company_qualification', 'Company Qualification'))}"
 			>
-				<div class="ai-sales-header">
-					<h3>
-						Company Qualification
-					</h3>
+				${body}
+			</section>`;
 
-					<span class="${getQualificationStatusBubble(status)}">
-						COMPLETED
-					</span>
-				</div>
-
-				<div class="ai-sales-qualification-summary">
-
-					<div class="ai-sales-qualification-score">
-						<span>
-							Score
-						</span>
-
-						<strong>
-							${score}
-						</strong>
-
-						<small>
-							/ 100
-						</small>
-					</div>
-
-
-					<div class="ai-sales-qualification-level">
-						<span>
-							Qualification
-						</span>
-
-						<div class="${getQualificationLevelBubble(level)}">
-							${escapeHtml(
-								level || '-'
-							)}
+		if (researchStatus !== 'COMPLETED') {
+			const hasPreviousScore =
+				company.qualification_score !== null &&
+				company.qualification_score !== undefined &&
+				company.qualification_score !== '' &&
+				Number.isFinite(
+					Number(company.qualification_score)
+				);
+			// A score from before an insufficient-evidence
+			// attempt stays visible, but only as historical
+			// and stale — never as the current result.
+			if (
+				researchStatus === 'INSUFFICIENT_EVIDENCE' &&
+				hasPreviousScore
+			) {
+				const level = String(
+					company.qualification_level || ''
+				).toUpperCase();
+				return shell(`
+					${header(`<span class="bubble bubble-warning">${escapeHtml(researchTr('qualification_stale_badge', 'STALE'))}</span>`)}
+					<div class="ai-sales-qualification-stale">
+						<div class="ai-sales-qualification-stale-score">
+							<span>${escapeHtml(researchTr('previous_qualification', 'Previous qualification'))}</span>
+							<strong>${escapeHtml(Number(company.qualification_score))}<small> / 100</small></strong>
+							${level ? `<span class="bubble bubble-neutral">${escapeHtml(level)}</span>` : ''}
+						</div>
+						<div class="ai-sales-qualification-stale-note">
+							<p><strong>${escapeHtml(researchTr('qualification_stale', 'Historical score — stale, not current.'))}</strong></p>
+							<p>${escapeHtml(researchTr('qualification_not_rerun', 'Qualification was not re-run because the latest research found insufficient verified evidence.'))}</p>
+							${company.qualified_at ? `<p class="ai-sales-qualification-date">${escapeHtml(researchTr('qualified_at', 'Qualified'))}: ${escapeHtml(company.qualified_at)}</p>` : ''}
 						</div>
 					</div>
+				`);
+			}
+			return shell(`
+				${header(`<span class="bubble bubble-neutral">${escapeHtml(researchTr('status_waiting', 'WAITING'))}</span>`)}
+				<p class="ai-sales-qualification-message">${escapeHtml(researchStatus === 'INSUFFICIENT_EVIDENCE' ? researchTr('qualification_waiting_insufficient', 'Research found insufficient verified evidence, so qualification was not run.') : researchTr('qualification_waiting_research', 'Company research must be completed first.'))}</p>
+			`);
+		}
 
+		if (status === 'QUALIFYING') {
+			return shell(`
+				${header(`<span class="${getQualificationStatusBubble(status)}">${escapeHtml(researchTr('status_qualifying', 'QUALIFYING'))}</span>`)}
+				<div class="ai-sales-research-progress" role="status" aria-live="polite">
+					<span class="ai-sales-research-spinner" aria-hidden="true"></span>
+					<span class="ai-sales-research-progress-text">
+						<strong>${escapeHtml(researchTr('qualifying_company', 'Qualifying company...'))}</strong>
+						<small>${escapeHtml(researchTr('qualifying_text', 'AI is evaluating the company as a potential AllStockControl prospect.'))}</small>
+					</span>
+					<span class="ai-sales-research-progress-bar" aria-hidden="true"><span></span></span>
 				</div>
+			`);
+		}
 
-
-				<div class="ai-sales-qualification-reason">
-					<strong>
-						Reason
-					</strong>
-
-					<p>
-						${escapeHtml(
-							company.qualification_reason ||
-							'No qualification reason available.'
-						)}
-					</p>
+		if (status === 'FAILED') {
+			return shell(`
+				${header(`<span class="${getQualificationStatusBubble(status)}">${escapeHtml(researchTr('status_failed', 'FAILED'))}</span>`)}
+				<div class="ai-sales-research-alert ai-sales-research-alert--error" role="alert">
+					${researchIcon('warning')}
+					<p>${escapeHtml(researchTr('qualification_failed', 'Company qualification could not be completed.'))}</p>
 				</div>
+				<div class="ai-sales-research-actions">
+					<button type="button" class="ai-sales-research-btn ai-sales-research-btn--primary button-style-agree" data-qualify-company-id="${Number(company.sales_company_id)}">
+						${researchIcon('refresh')}
+						<span>${escapeHtml(researchTr('retry_qualification', 'Retry qualification'))}</span>
+					</button>
+				</div>
+			`);
+		}
 
+		if (status === 'PENDING') {
+			return shell(`
+				${header(`<span class="${getQualificationStatusBubble(status)}">${escapeHtml(researchTr('status_pending', 'PENDING'))}</span>`)}
+				<p class="ai-sales-qualification-message">${escapeHtml(researchTr('qualification_waiting', 'Waiting for automatic qualification.'))}</p>
+			`);
+		}
 
-				${
-					company.qualified_at
-						? `
-							<p class="ai-sales-qualification-date">
-								Qualified:
-								${escapeHtml(
-									company.qualified_at
-								)}
-							</p>
-						`
-						: ''
-				}
-
-			</section>
-		`;
+		const score = Number(company.qualification_score ?? 0);
+		const level = String(
+			company.qualification_level || ''
+		).toUpperCase();
+		return shell(`
+			${header(`<span class="${getQualificationStatusBubble(status)}">${escapeHtml(researchTr('status_completed', 'COMPLETED'))}</span>`)}
+			<div class="ai-sales-qualification-summary">
+				<div class="ai-sales-qualification-score">
+					<span>${escapeHtml(researchTr('qualification_score', 'Score'))}</span>
+					<strong>${escapeHtml(score)}</strong>
+					<small>/ 100</small>
+				</div>
+				<div class="ai-sales-qualification-level">
+					<span>${escapeHtml(researchTr('qualification_level', 'Qualification'))}</span>
+					<div class="${getQualificationLevelBubble(level)}">${escapeHtml(level || '-')}</div>
+				</div>
+			</div>
+			${company.qualification_reason ? `<div class="ai-sales-qualification-reason"><strong>${escapeHtml(researchTr('qualification_reason', 'Reason'))}</strong><p>${escapeHtml(company.qualification_reason)}</p></div>` : ''}
+			${company.qualified_at ? `<p class="ai-sales-qualification-date">${escapeHtml(researchTr('qualified_at', 'Qualified'))}: ${escapeHtml(company.qualified_at)}</p>` : ''}
+		`);
 	}
-
 
 	function getContactSearchStatusBubble(
 		status
@@ -4872,45 +4454,29 @@ window.loadAiSales = async function () {
 					salesCompanyId
 				);
 
-				researchButton.disabled =
-					true;
-
-				researchButton.textContent =
-					researchTr(
-						'researching',
-						'Researching...'
-					);
-
+				researchButton.disabled = true;
+				researchButton.setAttribute?.('aria-busy', 'true');
+				researchButton.classList?.add('is-busy');
 
 				const researchContainer =
 					document.getElementById(
 						'ai-sales-company-research'
 					);
 
-
 				if (researchContainer) {
-					researchContainer.innerHTML = `
-						<div class="ai-sales-processing">
-							<img
-								src="images/sys-img/loading2.gif"
-								alt="Processing"
-								class="ai-sales-processing-gif"
-							>
-
-							<div>
-								<strong>
-									Researching company...
-								</strong>
-
-								<p>
-									AI is analyzing company information
-									and verified sources.
-								</p>
-							</div>
-						</div>
-					`;
+					researchContainer.innerHTML =
+						renderResearchCardHeader(
+							company,
+							'RESEARCHING'
+						) +
+						researchProgressHtml(
+							'processing',
+							researchTr(
+								'researching',
+								'Researching...'
+							)
+						);
 				}
-
 
 				try {
 					const researchResult =
@@ -5090,8 +4656,19 @@ window.loadAiSales = async function () {
 
 					researchSummaryToggle.textContent =
 						isExpanded
-							? 'Read less'
-							: 'Read more';
+							? researchTr(
+									'read_less',
+									'Read less'
+								)
+							: researchTr(
+									'read_more',
+									'Read more'
+								);
+
+					researchSummaryToggle.setAttribute(
+						'aria-expanded',
+						isExpanded ? 'true' : 'false'
+					);
 				}
 			);
 		}

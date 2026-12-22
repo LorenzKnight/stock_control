@@ -519,6 +519,34 @@ class CompanyResearchDiagnostics(BaseModel):
     retrieved_count: int = Field(default=0, ge=0)
     accepted_evidence_count: int = Field(default=0, ge=0)
     rejected_count: int = Field(default=0, ge=0)
+    # Exact pre-AI evidence-gate condition that decided whether the
+    # AI ran (e.g. official_retrieved_relevant,
+    # official_content_unrelated, external_uncorroborated_only), so
+    # an INSUFFICIENT_EVIDENCE with accepted official sources is
+    # explainable instead of opaque.  Controlled code, never content.
+    gate_code: str | None = Field(
+        default=None, pattern=r"^[a-z0-9_]+$"
+    )
+    # Accepted/rejected *sources* (evidence items) are distinct from
+    # verified/rejected *claims* (post-AI proposals): a run can
+    # accept official sources yet verify no claim, and vice versa a
+    # claim can be rejected while its source stays accepted.
+    accepted_source_count: int = Field(default=0, ge=0)
+    rejected_source_count: int = Field(default=0, ge=0)
+    verified_claim_count: int = Field(default=0, ge=0)
+    inferred_claim_count: int = Field(default=0, ge=0)
+    unknown_claim_count: int = Field(default=0, ge=0)
+    rejected_claim_count: int = Field(default=0, ge=0)
+    rejected_field_count: int = Field(default=0, ge=0)
+    # AI lifecycle: ai_started records that the provider call began;
+    # ai_status is the terminal state (skipped when the evidence
+    # gate stopped the run before the AI, completed/failed/timeout
+    # otherwise).  ai_elapsed_ms stays 0 exactly when skipped.
+    ai_started: bool = False
+    ai_status: Literal[
+        "not_started", "started", "skipped", "completed",
+        "failed", "timeout",
+    ] = "not_started"
     stages: list[CompanyResearchDiagnosticStageSummary] = Field(
         default_factory=list
     )

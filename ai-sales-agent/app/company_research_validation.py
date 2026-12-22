@@ -189,6 +189,43 @@ _SYNONYM_GROUPS: tuple[frozenset[str], ...] = tuple(
         {"tires", "neumaticos", "gomas", "llantas", "tyres"},
         {"batteries", "baterias", "bateria", "battery"},
         {"motors", "motores", "motor", "engines", "engine"},
+        {"accessories", "accesorios", "accesorio", "accessory"},
+        {"workshop", "workshops", "taller", "talleres"},
+        {"delivery", "entrega", "entregas", "despacho", "despachos",
+         "delivers", "entregan"},
+        {"order", "orders", "pedido", "pedidos", "orden", "ordenes"},
+        {"brand", "brands", "marca", "marcas"},
+        {"brakes", "brake", "frenos", "freno"},
+        {"filters", "filter", "filtros", "filtro"},
+        {"headlights", "headlight", "faros", "faro"},
+        {"energy", "energia", "solar"},
+        {"specializes", "specialised", "specialized", "especializa",
+         "especializada", "especializado", "especialistas"},
+        {"leading", "lider", "lideres", "principal", "principales"},
+        {"country", "pais"},
+        {"name", "nombre"},
+        {"verified", "verificado", "verificada"},
+        {"located", "ubicada", "ubicado", "situada", "situado", "based",
+         "sede", "headquartered"},
+        {"car", "carro", "carros", "auto", "autos", "vehiculo",
+         "vehiculos", "vehicle", "vehicles", "automovil", "automoviles"},
+        {"accessory", "accesorios"},
+        {"replacement", "repuesto", "repuestos", "parts", "piezas"},
+        {"store", "tienda", "shop", "comercio", "retail", "minorista"},
+        {"warehouse", "almacen", "bodega", "inventory", "inventario",
+         "stock", "almacenamiento"},
+        {"sell", "sells", "selling", "vende", "venden", "venta",
+         "ventas", "sales", "comercializa", "comercializacion"},
+        {"light", "lights", "lighting", "iluminacion", "luminarias",
+         "lamparas", "lamps"},
+        {"electric", "electrical", "electrico", "electrica",
+         "electricos", "electricas", "electricidad"},
+        {"material", "materials", "materiales"},
+        {"equipment", "equipos", "equipo", "maquinaria", "machinery"},
+        {"home", "hogar", "casa", "household", "residential",
+         "residencial"},
+        {"business", "negocio", "negocios", "company", "empresa",
+         "commercial", "comercial", "comerciales"},
     )
 )
 
@@ -439,6 +476,281 @@ def name_matches_text(name: str | None, text: str) -> bool:
     return name_supported(name, text)
 
 
+# ----------------------------------------------------------------------
+# Brand / legal / trading / domain aliases
+# ----------------------------------------------------------------------
+#
+# Source relevance (pre-AI) and identity verification (post-AI) are
+# different questions.  A prospect record may carry the full legal
+# name ("Pro American VD SRL", "Onelux Car SRL") while the official
+# site and directories use the trading brand ("ProAmerican",
+# "One Lux"), omit initials, or concatenate/split the brand, and the
+# domain may append a descriptor ("oneluxcar.com").  Requiring the
+# full legal name contiguously before the AI ever sees safely
+# retrieved official content conflates those questions and discards
+# relevant evidence.  The helpers below recognise alias forms for
+# *relevance*; ``name_supported`` above stays strict, and a proposed
+# verified name must still have every non-alias token supported
+# (``name_alias_supported``), so invented descriptors are rejected.
+
+# Descriptor tokens describe what a company does / its legal or
+# organisational form; they never identify it on their own and may be
+# present in the legal name but absent from the brand (or vice versa,
+# or translated).  Multilingual on purpose.
+_DESCRIPTOR_TOKENS = {
+    "auto", "autos", "automotriz", "automotrices", "automotive",
+    "car", "cars", "carro", "carros", "vehiculos", "vehicles",
+    "motor", "motors", "motores", "parts", "repuestos", "autopartes",
+    "piezas", "distribuidora", "distribuidor", "distribucion",
+    "distribution", "distributor", "comercial", "commercial",
+    "comercio", "industrial", "industria", "industry", "group",
+    "grupo", "holding", "holdings", "international", "internacional",
+    "global", "services", "servicios", "servicio", "service",
+    "solutions", "soluciones", "company", "empresa", "compania",
+    "trading", "import", "imports", "importadora", "importacion",
+    "export", "exports", "exportadora", "exportacion", "lighting",
+    "iluminacion", "electric", "electrical", "electrico", "electrica",
+    "electricos", "products", "productos", "producto", "store",
+    "tienda", "shop", "center", "centre", "centro", "inversiones",
+    "investments", "investment", "inversion", "negocios", "business",
+    "enterprises", "enterprise", "corporacion", "corporation",
+    "logistics", "logistica", "cargo", "express", "systems",
+    "sistemas", "technology", "tecnologia", "online", "web",
+    "market", "mercado", "supply", "suministros", "equipment",
+    "equipos", "materials", "materiales", "accessories",
+    "accesorios", "workshop", "taller", "talleres", "retail",
+    "wholesale", "mayorista", "ventas", "sales",
+}
+
+# Weak tokens stay part of the alias sequence (dropping them would
+# over-match) but a name made only of them is ambiguous: it needs
+# corroboration (geography, industry, domain, official overlap or a
+# second independent source) before it can identify a company.
+_WEAK_NAME_TOKENS = {
+    "pro", "american", "americana", "americano", "dominican",
+    "dominicana", "dominicano", "national", "nacional", "general",
+    "central", "united", "quality", "best", "first", "premier",
+    "prime", "plus", "max", "super", "mega", "real", "new",
+    "nueva", "nuevo", "one", "uno", "una", "san", "santo", "santa",
+    "america", "americas", "caribe", "caribbean", "latam", "norte",
+    "sur", "este", "oeste", "north", "south", "east", "west",
+    "city", "ciudad", "capital", "metro", "direct", "directo",
+}
+
+# Generic affixes a domain label may append/prepend to the brand
+# (oneluxcar -> onelux, rodasisrl -> rodasi, gruporodasi -> rodasi).
+_DOMAIN_AFFIXES = (
+    "autopartes", "repuestos", "distribuidora", "comercial",
+    "industrial", "iluminacion", "lighting", "electric", "group",
+    "grupo", "online", "store", "tienda", "shop", "parts", "autos",
+    "auto", "cars", "car", "srl", "sas", "inc", "ltd", "corp", "do",
+    "rd", "net", "com", "web", "pro",
+)
+
+
+def core_name_tokens(name: str | None) -> list[str]:
+    """Brand-core tokens: distinctive minus descriptors and initials.
+
+    ``Pro American VD SRL`` -> ``[pro, american]`` (initials and legal
+    form dropped, weak tokens kept so the sequence stays specific);
+    ``Onelux Car`` -> ``[onelux]``; ``Rodasi SRL`` -> ``[rodasi]``.
+    When nothing but descriptors/initials remains, the distinctive
+    tokens are returned so callers can treat the name as ambiguous
+    instead of matching everything.
+    """
+    distinctive = distinctive_name_tokens(name)
+    core = [
+        token for token in distinctive
+        if token not in _DESCRIPTOR_TOKENS and len(token) > 2
+    ]
+    return core or distinctive
+
+
+def _strip_domain_affixes(compact_form: str) -> str:
+    """Brand core of a concatenated form, generic affixes removed."""
+    result = compact_form
+    changed = True
+    while changed and len(result) > 4:
+        changed = False
+        for affix in _DOMAIN_AFFIXES:
+            if result.endswith(affix) and len(result) - len(affix) >= 4:
+                result = result[: -len(affix)]
+                changed = True
+            elif result.startswith(affix) and len(result) - len(affix) >= 4:
+                result = result[len(affix):]
+                changed = True
+    return result
+
+
+def domain_core_token(domain_label: str | None) -> str | None:
+    """Brand core implied by a domain label, or ``None`` if too weak."""
+    label = compact(domain_label)
+    if len(label) < 3:
+        return None
+    core = _strip_domain_affixes(label)
+    return core if len(core) >= 3 else None
+
+
+def _alias_strength(core: list[str]) -> str:
+    """``strong`` when the core can identify, else ``ambiguous``."""
+    if not core:
+        return "ambiguous"
+    if all(token in _WEAK_NAME_TOKENS or token in _DESCRIPTOR_TOKENS
+           for token in core):
+        return "ambiguous"
+    if len(core) == 1 and len(core[0]) <= 3:
+        # Short acronyms (EPS) match many companies: corroborate.
+        return "ambiguous"
+    if "".join(core) in _WEAK_NAME_TOKENS:
+        return "ambiguous"
+    return "strong"
+
+
+def _compact_alias_in_text(compact_core: str, text: str) -> bool:
+    """Concatenated brand at whole-token boundaries, affix-tolerant.
+
+    ``onelux`` matches the token ``oneluxcar`` (generic suffix) and
+    the split ``one lux``; it never matches inside an unrelated
+    longer token (``rodasi`` inside ``rodasimple``: the remainder
+    ``mple`` is not a generic affix or initials).
+    """
+    if len(compact_core) < 3:
+        return False
+    stripped = _strip_domain_affixes(compact_core)
+    candidates = {compact_core, stripped} - {""}
+    for segment in _segments(text):
+        visible = [t for t in segment if t not in _LEGAL_SUFFIXES]
+        for start in range(len(visible)):
+            built = ""
+            for token in visible[start:]:
+                built += token
+                if built in candidates:
+                    return True
+                # Evidence token carries a generic/initial suffix on
+                # the brand core (oneluxcar, proamericanvd).
+                for candidate in candidates:
+                    if built.startswith(candidate) and len(candidate) >= 4:
+                        remainder = built[len(candidate):]
+                        if remainder in _DOMAIN_AFFIXES or (
+                            len(remainder) <= 3
+                            and remainder.isalpha()
+                            and built == visible[start]
+                        ):
+                            return True
+                if len(built) > max(len(c) for c in candidates) + 12:
+                    break
+    return False
+
+
+def name_alias_match(
+    name: str | None,
+    text: str,
+    domain_label: str | None = None,
+) -> str | None:
+    """How ``text`` relates to a company name: exact|alias|ambiguous.
+
+    ``exact``: the full distinctive name occurs contiguously.
+    ``alias``: the brand core (legal form, initials and descriptors
+    dropped, concatenation/splitting and domain affixes tolerated)
+    occurs, and the core is distinctive enough to identify.
+    ``ambiguous``: a match exists but the name is made of weak/generic
+    tokens or a short acronym, so corroboration is required.
+    ``None``: no relation -- an unrelated result.
+    """
+    if not name or not text:
+        return None
+    core = core_name_tokens(name)
+    strength = _alias_strength(core)
+    if name_supported(name, text):
+        return "exact" if strength == "strong" else "ambiguous"
+    matched = bool(core) and (
+        _sequence_supported(
+            core, text, ignore_tokens=_LEGAL_SUFFIXES,
+            allow_synonyms=False,
+        )
+        or _compact_alias_in_text("".join(core), text)
+    )
+    if not matched and domain_label:
+        domain_core = domain_core_token(domain_label)
+        if domain_core and (
+            _compact_alias_in_text(domain_core, text)
+            or name_supported(domain_core, text)
+        ):
+            # The domain the prospect record itself supplied implies
+            # this brand core; a text carrying it is related even
+            # when the legal name's core is spelled differently.
+            matched = True
+            if _alias_strength([domain_core]) == "strong":
+                strength = "strong"
+    if not matched:
+        return None
+    return "alias" if strength == "strong" else "ambiguous"
+
+
+def name_alias_supported(name: str | None, text: str) -> bool:
+    """Post-AI verified-name check, alias-tolerant but not inventive.
+
+    Exact strict support passes.  Otherwise the brand core must occur
+    in the evidence *and* every other proposed token must be a legal
+    form, initials, or a descriptor actually supported (in any
+    language) by the evidence -- so ``Pro American VD SRL`` can be
+    verified from brand-only evidence and ``Onelux Lighting`` from
+    ``Onelux Iluminación``, while ``Rodasi International Holdings``
+    is still rejected when the evidence never says so.
+    """
+    if not name or not text:
+        return False
+    if name_supported(name, text):
+        return True
+    core = core_name_tokens(name)
+    if not core or _alias_strength(core) != "strong":
+        # Weak/acronym names need exact support; alias loosening on
+        # generic tokens would verify the wrong company.
+        return False
+    if not (
+        _sequence_supported(
+            core, text, ignore_tokens=_LEGAL_SUFFIXES,
+            allow_synonyms=False,
+        )
+        or _compact_alias_in_text("".join(core), text)
+    ):
+        return False
+    evidence_tokens = set(tokens(text))
+    for token in distinctive_name_tokens(name):
+        if token in core or len(token) <= 2:
+            continue  # core token or initials: alias form, see above
+        if token in _DESCRIPTOR_TOKENS and token_supported(
+            token, evidence_tokens
+        ):
+            continue
+        return False
+    return True
+
+
+def names_alias_related(
+    left: str | None,
+    right: str | None,
+    domain_label: str | None = None,
+) -> bool:
+    """True when two name forms plausibly denote the same company."""
+    if not left or not right:
+        return False
+    if name_alias_match(left, right, domain_label) in {"exact", "alias"}:
+        return True
+    if name_alias_match(right, left, domain_label) in {"exact", "alias"}:
+        return True
+    left_core = _strip_domain_affixes("".join(core_name_tokens(left)))
+    right_core = _strip_domain_affixes("".join(core_name_tokens(right)))
+    if left_core and left_core == right_core and len(left_core) >= 4:
+        return True
+    domain_core = domain_core_token(domain_label)
+    return bool(
+        domain_core
+        and domain_core in {left_core, right_core}
+        and len(domain_core) >= 4
+    )
+
+
 def overlap_ratio(text: str | None, evidence_text: str) -> float:
     needed = content_tokens(text)
     if not needed:
@@ -477,6 +789,8 @@ def unsupported_proper_nouns_or_numbers(
             folded = fold_text(word)
             if folded in _STOPWORDS or folded in allowed:
                 continue
+            if folded in _LEGAL_SUFFIXES:
+                continue  # SRL/Inc/Ltd forms are not factual claims
             if folded in evidence_folded or folded in evidence_compact:
                 continue
             # Country adjectives etc. via synonyms (Dominican/Dominicana).
@@ -526,7 +840,14 @@ def detect_country(evidence_text: str) -> tuple[str, str] | None:
 
 
 def mentions_other_country(evidence_text: str, expected_code: str | None) -> bool:
+    """True only when another country is mentioned *instead of* the
+    expected one.  Importing from, shipping to or comparing with
+    another country while the expected country is also present is
+    normal company text, not evidence of a different company."""
     if not expected_code:
+        return False
+    expected_name = COUNTRY_NAME_BY_CODE.get(expected_code)
+    if expected_name and country_supported(expected_name, evidence_text):
         return False
     detected = detect_country(evidence_text)
     return detected is not None and detected[1] != expected_code
