@@ -761,7 +761,12 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 					],
 				],
 			]],
-			$seed['user_id']
+			$seed['user_id'],
+			[
+				'official_pages_retrieved' => 2,
+				'official_retrieval_failures' => [],
+				'transient_failure' => false,
+			]
 		);
 		$this->assertSame(0, $counts['created']);
 		$this->assertSame(

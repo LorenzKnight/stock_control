@@ -454,9 +454,13 @@ class SalesContactService
 	 * with different ones; only missing fields are filled.
 	 * Verification status only ever upgrades, with one
 	 * narrow correction: a machine-generated WhatsApp
-	 * classification that fresh official evidence proves
-	 * was a phone-only number (the extraction defect
-	 * that labelled phone numbers as WhatsApp) is
+	 * classification is corrected only when the same
+	 * official source page re-extracts as phone-only
+	 * under sufficient retrieval coverage and no
+	 * independently verified WhatsApp evidence for the
+	 * number exists in the complete result (the
+	 * extraction defect that labelled phone numbers as
+	 * WhatsApp); the classification is then
 	 * downgraded and the WhatsApp channel cleared, the
 	 * valid phone retained and the correction recorded
 	 * in evidence/channel_provenance for audit. Manual
@@ -486,7 +490,8 @@ class SalesContactService
 	public function persistDiscoveredContacts(
 		int $salesCompanyId,
 		array $contacts,
-		int $userId
+		int $userId,
+		?array $diagnostics = null
 	): array {
 		if ($salesCompanyId <= 0) {
 			throw new \InvalidArgumentException(
@@ -518,6 +523,13 @@ class SalesContactService
 		$skipped = 0;
 		$contactIds = [];
 
+		// Evaluate the complete discovery result before
+		// correcting any stored channel: independently
+		// verified WhatsApp evidence anywhere in this
+		// result protects that number, and correction
+		// additionally requires sufficient retrieval
+		// coverage (see whatsappPhoneOnlyCorrection).
+		$normalizedContacts = [];
 		foreach ($contacts as $raw) {
 			if (!is_array($raw)) {
 				$skipped++;
@@ -528,6 +540,34 @@ class SalesContactService
 				$skipped++;
 				continue;
 			}
+			$normalizedContacts[] = $incoming;
+		}
+		$correctionContext = [
+			'coverage_sufficient' =>
+				$this->correctionCoverageSufficient(
+					$diagnostics
+				),
+			'verified_whatsapp_numbers' => [],
+		];
+		foreach ($normalizedContacts as $incoming) {
+			$entry =
+				$incoming['channel_provenance']['whatsapp']
+				?? null;
+			if (
+				is_array($entry)
+				&& $this->verificationRank(
+					$entry['verification_status'] ?? null
+				) >= 3
+			) {
+				$correctionContext[
+					'verified_whatsapp_numbers'
+				][] = $this->digits(
+					$incoming['whatsapp'] ?? null
+				);
+			}
+		}
+
+		foreach ($normalizedContacts as $incoming) {
 
 			$matchIndex = $this->findDuplicateIndex(
 				$existing,
@@ -615,7 +655,8 @@ class SalesContactService
 
 			$changes = $this->mergeDiscovered(
 				$current,
-				$incoming
+				$incoming,
+				$correctionContext
 			);
 			if ($changes === []) {
 				$skipped++;
@@ -914,6 +955,19 @@ class SalesContactService
 		array $incoming
 	): ?int {
 		foreach ($existing as $index => $current) {
+			// A shared channel only dedupes when merging
+			// would not discard a distinct published
+			// channel of the same person/department:
+			// a second email or number stays a separate
+			// contact record with its own provenance.
+			if (
+				!$this->channelsCompatible(
+					$current,
+					$incoming
+				)
+			) {
+				continue;
+			}
 			if (
 				$incoming["email"] !== null &&
 				strtolower(trim((string)(
@@ -942,6 +996,10 @@ class SalesContactService
 					$current,
 					$incoming
 				)
+				|| !$this->channelsCompatible(
+					$current,
+					$incoming
+				)
 			) {
 				continue;
 			}
@@ -956,15 +1014,15 @@ class SalesContactService
 				),
 			]);
 			foreach ($incomingNumbers as $number) {
-				if (
-					strlen($number) >= 7 &&
-					in_array(
-						$number,
-						$currentNumbers,
-						true
-					)
-				) {
-					return $index;
+				foreach ($currentNumbers as $currentNumber) {
+					if (
+						$this->sameNumber(
+							$number,
+							$currentNumber
+						)
+					) {
+						return $index;
+					}
 				}
 			}
 			if (
@@ -1039,7 +1097,8 @@ class SalesContactService
 	 */
 	private function mergeDiscovered(
 		array $current,
-		array $incoming
+		array $incoming,
+		array $correctionContext = []
 	): array {
 		$manual =
 			strtoupper(trim((string)(
@@ -1178,7 +1237,8 @@ class SalesContactService
 		$correction = $this->whatsappPhoneOnlyCorrection(
 			$current,
 			$incoming,
-			$currentProvenance
+			$currentProvenance,
+			$correctionContext
 		);
 		$correctionEvidence = null;
 		if ($correction !== null) {
@@ -1240,7 +1300,8 @@ class SalesContactService
 						")"
 					: "") .
 				" was not supported; fresh official " .
-				"evidence confirms this number as " .
+				"re-extraction of the same source " .
+				"publishes this number as " .
 				"phone only (source " .
 				$correction["fresh_source_url"] .
 				"). Phone retained.";
@@ -1463,13 +1524,35 @@ class SalesContactService
 	 *   independently supported WhatsApp
 	 *   (EXTERNALLY_CORROBORATED / VERIFIED) are
 	 *   preserved, as are REJECTED / do_not_contact
-	 *   rows.
+	 *   rows;
+	 * - publishing a number as a telephone does not by
+	 *   itself prove it is not also WhatsApp, so the
+	 *   previous extraction defect must be evidenced:
+	 *   the stored WhatsApp provenance and the fresh
+	 *   phone evidence come from the SAME official
+	 *   source page, re-extracted by the fixed
+	 *   extractor as phone-only. A different source is
+	 *   independent support and is preserved;
+	 * - retrieval coverage of the complete discovery
+	 *   result was sufficient (official pages retrieved,
+	 *   no transient/retrieval failures, no skipped
+	 *   contact-page discovery or exhausted budget),
+	 *   and no contact in the complete result carries
+	 *   independently verified WhatsApp evidence for
+	 *   the same number. Partial retrieval never
+	 *   downgrades a valid channel.
 	 */
 	private function whatsappPhoneOnlyCorrection(
 		array $current,
 		array $incoming,
-		array $currentProvenance
+		array $currentProvenance,
+		array $correctionContext = []
 	): ?array {
+		if (
+			empty($correctionContext['coverage_sufficient'])
+		) {
+			return null;
+		}
 		if (
 			$this->isDatabaseTrue(
 				$current["do_not_contact"] ?? false
@@ -1568,6 +1651,41 @@ class SalesContactService
 				true
 			)
 			|| $previousSourceType === "MANUAL"
+		) {
+			return null;
+		}
+
+		// Independently verified WhatsApp evidence for
+		// this number anywhere in the complete result
+		// protects it, even on another contact record.
+		foreach (
+			$correctionContext['verified_whatsapp_numbers']
+				?? [] as $verifiedNumber
+		) {
+			if (
+				$this->sameNumber(
+					(string)$verifiedNumber,
+					$number
+				)
+			) {
+				return null;
+			}
+		}
+
+		// Evidence of the previous extraction defect:
+		// the very page that produced the stored
+		// WhatsApp classification now re-extracts as
+		// phone-only. Without that, a telephone
+		// listing elsewhere does not disprove WhatsApp.
+		$previousSourceUrl = is_array($whatsappEntry)
+			? $this->httpUrl(
+				$whatsappEntry["source_url"] ?? null
+			)
+			: null;
+		if (
+			$previousSourceUrl === null
+			|| $this->normalizeUrl($previousSourceUrl)
+				!== $this->normalizeUrl($freshSourceUrl)
 		) {
 			return null;
 		}
@@ -1868,9 +1986,10 @@ class SalesContactService
 		string $right
 	): bool {
 		if (in_array($field, ["phone", "whatsapp"], true)) {
-			return $this->digits($left) !== ''
-				&& $this->digits($left)
-					=== $this->digits($right);
+			return $this->sameNumber(
+				$this->digits($left),
+				$this->digits($right)
+			);
 		}
 		if (in_array(
 			$field,
@@ -2082,6 +2201,120 @@ class SalesContactService
 	{
 		$url = strtolower(trim((string)($value ?? '')));
 		return rtrim($url, '/');
+	}
+
+
+	/**
+	 * Sufficient official retrieval coverage to trust a
+	 * phone-only re-extraction: at least one official
+	 * page retrieved and no transient failure, retrieval
+	 * failure, skipped contact-page discovery or
+	 * exhausted evidence budget in the diagnostics.
+	 * Missing diagnostics are never sufficient.
+	 */
+	private function correctionCoverageSufficient(
+		?array $diagnostics
+	): bool {
+		if ($diagnostics === null) {
+			return false;
+		}
+		if (
+			(int)($diagnostics['official_pages_retrieved']
+				?? 0) < 1
+			|| !empty($diagnostics['transient_failure'])
+			|| ($diagnostics['retryable'] ?? null) === true
+			|| !empty(
+				$diagnostics['official_retrieval_failures']
+			)
+			|| !empty(
+				$diagnostics['contact_page_discovery_skipped']
+			)
+			|| !empty(
+				$diagnostics['evidence_budget_exhausted']
+			)
+		) {
+			return false;
+		}
+		return true;
+	}
+
+
+	/**
+	 * True when merging incoming into current discards
+	 * no distinct published channel value.
+	 */
+	private function channelsCompatible(
+		array $current,
+		array $incoming
+	): bool {
+		foreach (
+			[
+				'email', 'phone', 'whatsapp',
+				'contact_form_url', 'linkedin_url',
+			] as $field
+		) {
+			$currentValue = trim(
+				(string)($current[$field] ?? '')
+			);
+			$incomingValue = trim(
+				(string)($incoming[$field] ?? '')
+			);
+			if (
+				$currentValue !== ''
+				&& $incomingValue !== ''
+				&& !$this->channelValuesEqual(
+					$field,
+					$currentValue,
+					$incomingValue
+				)
+			) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+
+	/**
+	 * Same subscriber number, national vs international
+	 * format. A suffix match only counts when the
+	 * shorter form can be a national number (at most
+	 * 10 digits, optionally with a trunk 0) and the
+	 * longer adds a 1-3 digit country code. Two
+	 * international-length numbers sharing a suffix
+	 * are distinct numbers in different countries.
+	 */
+	private function sameNumber(
+		string $left,
+		string $right
+	): bool {
+		if ($left === '' || $right === '') {
+			return false;
+		}
+		if ($left === $right) {
+			return true;
+		}
+		$shorter = strlen($left) <= strlen($right)
+			? $left
+			: $right;
+		$longer = $shorter === $left ? $right : $left;
+		if (
+			strlen($shorter) < 7
+			|| strlen($shorter) > 10
+		) {
+			return false;
+		}
+		$national = str_starts_with($shorter, '0')
+			? substr($shorter, 1)
+			: $shorter;
+		if (strlen($national) < 7) {
+			return false;
+		}
+		$prefixLength =
+			strlen($longer) - strlen($national);
+		return $prefixLength >= 1
+			&& $prefixLength <= 3
+			&& str_ends_with($longer, $national);
 	}
 
 

@@ -839,6 +839,92 @@ class ChannelProvenanceMergeTest(unittest.TestCase):
         )
 
 
+
+class DedupeIntegrityTest(unittest.TestCase):
+    def _contact(self, **overrides):
+        values = dict(
+            contact_type="department", department="sales",
+            source_url="https://acme.example/contacto",
+            source_type="COMPANY_WEBSITE",
+            verification_status=OFFICIAL_PUBLISHED,
+            confidence_score=90, relevance_score=58,
+        )
+        values.update(overrides)
+        return ExtractedContact(**values)
+
+    def testDistinctInternationalSuffixesAreNotMerged(self):
+        # +1 809 555 0100 and +34 809 555 0100 share the
+        # national suffix but are different numbers.
+        merged = dedupe_and_rank([
+            self._contact(phone="+18095550100"),
+            self._contact(phone="+348095550100"),
+            self._contact(whatsapp="+18095550100"),
+        ])
+        self.assertEqual(len(merged), 2)
+        numbers = sorted(
+            (c.phone or "") + "/" + (c.whatsapp or "")
+            for c in merged
+        )
+        self.assertIn("+348095550100/", numbers)
+        self.assertIn("+18095550100/+18095550100", numbers)
+
+    def testNationalAndInternationalFormsStillMerge(self):
+        merged = dedupe_and_rank([
+            self._contact(phone="809-555-0100"),
+            self._contact(whatsapp="+18095550100"),
+            self._contact(phone="070-123 45 67"),
+            self._contact(whatsapp="+46701234567"),
+        ])
+        self.assertEqual(len(merged), 2)
+
+    def testMultipleChannelsOfSamePersonArePreserved(self):
+        merged = dedupe_and_rank([
+            self._contact(
+                contact_type="named_person", name="Ana Ruiz",
+                email="ana@acme.example",
+                phone="+18095550100",
+            ),
+            self._contact(
+                contact_type="named_person", name="Ana Ruiz",
+                email="ana.ruiz@acme.example",
+                phone="+18095550100",
+            ),
+            self._contact(
+                contact_type="named_person", name="Ana Ruiz",
+                email="ana@acme.example",
+                phone="+18095550200",
+            ),
+        ])
+        self.assertEqual(len(merged), 3)
+        self.assertEqual(
+            sorted(c.email for c in merged),
+            [
+                "ana.ruiz@acme.example",
+                "ana@acme.example",
+                "ana@acme.example",
+            ],
+        )
+        self.assertEqual(
+            sorted(c.phone for c in merged),
+            [
+                "+18095550100",
+                "+18095550100",
+                "+18095550200",
+            ],
+        )
+        for contact in merged:
+            self.assertEqual(
+                contact.channel_provenance["email"]
+                ["verification_status"],
+                OFFICIAL_PUBLISHED,
+            )
+            self.assertEqual(
+                contact.channel_provenance["phone"]
+                ["verification_status"],
+                OFFICIAL_PUBLISHED,
+            )
+
+
 _HAS_SERVICE_DEPS = all(
     importlib.util.find_spec(name) is not None
     for name in ("pydantic", "openai", "httpx")

@@ -492,13 +492,15 @@ class SalesContactDiscoveryJobProcessor
 						$companyId,
 						$contacts,
 						$userId,
-						$outcome
+						$outcome,
+						$diagnostics
 					): array {
 						$counts = $this->contactService
 							->persistDiscoveredContacts(
 								$companyId,
 								$contacts,
-								$userId
+								$userId,
+								$diagnostics
 							);
 						$searchedAt =
 							date('Y-m-d H:i:s');

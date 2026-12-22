@@ -1596,6 +1596,48 @@ def _merge_key(contact: ExtractedContact) -> str:
     return "source:" + contact.source_url
 
 
+def _can_merge(
+    target: ExtractedContact, other: ExtractedContact
+) -> bool:
+    """True when merging discards no distinct channel.
+
+    A person or department may publish several emails or
+    numbers; the contact model holds one value per channel,
+    so records carrying different values for the same
+    channel stay separate instead of silently losing the
+    additional valid channel and its provenance.
+    """
+    for field_name in ("email", "contact_form_url", "linkedin_url"):
+        left = getattr(target, field_name, None)
+        right = getattr(other, field_name, None)
+        if left and right and _normalised_field(
+            field_name, left
+        ) != _normalised_field(field_name, right):
+            return False
+    for field_name in ("phone", "whatsapp"):
+        left = _number_digits(getattr(target, field_name, None))
+        right = _number_digits(getattr(other, field_name, None))
+        if left and right and not _same_number(left, right):
+            return False
+    return True
+
+
+def _shares_number(
+    target: ExtractedContact, other: ExtractedContact
+) -> bool:
+    left = [
+        _number_digits(value)
+        for value in (target.phone, target.whatsapp) if value
+    ]
+    right = [
+        _number_digits(value)
+        for value in (other.phone, other.whatsapp) if value
+    ]
+    return any(
+        _same_number(a, b) for a in left for b in right
+    )
+
+
 def dedupe_and_rank(
     contacts: list[ExtractedContact],
 ) -> list[ExtractedContact]:
@@ -1604,30 +1646,33 @@ def dedupe_and_rank(
     Merging keeps the strongest verification status and confidence,
     fills missing fields from the duplicate (e.g. a name from
     JSON-LD plus the same email from a mailto), and unions evidence.
-    Ranking is relevance first, then verification, then confidence:
+    Records that would lose a distinct published email, number,
+    form or profile by merging are kept separate. Ranking is
+    relevance first, then verification, then confidence:
     confidence never disguises a low-relevance channel as relevant.
     """
-    merged: dict[str, ExtractedContact] = {}
-    by_name: dict[str, ExtractedContact] = {}
+    merged: list[ExtractedContact] = []
     for contact in contacts:
         ensure_channel_provenance(contact)
-        key = _merge_key(contact)
-        existing = merged.get(key)
-        if existing is None and contact.name:
-            # The same person found with and without a channel
-            # (JSON-LD Person vs 'Name – Title' line vs mailto with
-            # a name label) is one contact.
-            existing = by_name.get(fold(contact.name))
+        existing = None
+        for candidate in merged:
+            same_identity = (
+                _merge_key(candidate) == _merge_key(contact)
+                or (
+                    candidate.name and contact.name
+                    and fold(candidate.name) == fold(contact.name)
+                )
+                or _shares_number(candidate, contact)
+            )
+            if same_identity and _can_merge(candidate, contact):
+                existing = candidate
+                break
         if existing is None:
-            merged[key] = contact
-            if contact.name:
-                by_name[fold(contact.name)] = contact
+            merged.append(contact)
             continue
         _merge_into(existing, contact)
-        if existing.name:
-            by_name[fold(existing.name)] = existing
     ranked = sorted(
-        merged.values(),
+        merged,
         key=lambda item: (
             -item.relevance_score,
             -_VERIFICATION_RANK.get(item.verification_status, 0),
@@ -1637,7 +1682,8 @@ def dedupe_and_rank(
     )
     # A phone and the same number on WhatsApp are one channel set:
     # fold the whatsapp number into the phone contact (and vice
-    # versa) instead of listing the number twice.
+    # versa) instead of listing the number twice, unless folding
+    # would discard a distinct channel of either record.
     numbered: list[tuple[str, ExtractedContact]] = []
     result: list[ExtractedContact] = []
     for contact in ranked:
@@ -1645,7 +1691,9 @@ def dedupe_and_rank(
         twin = None
         if number:
             for known_number, known in numbered:
-                if _same_number(known_number, number):
+                if _same_number(known_number, number) and _can_merge(
+                    known, contact
+                ):
                     twin = known
                     break
         if twin is not None and twin is not contact:
@@ -1665,11 +1713,29 @@ def dedupe_and_rank(
 
 
 def _same_number(left: str, right: str) -> bool:
-    """Same subscriber number, national vs international format."""
+    """Same subscriber number, national vs international format.
+
+    A suffix match only counts when the shorter form can be
+    a national number (at most 10 digits, optionally with a
+    trunk 0) and the longer adds a 1-3 digit country code.
+    Two international-length numbers that merely share a
+    suffix are distinct numbers in different countries and
+    are never merged.
+    """
+    if not left or not right:
+        return False
     if left == right:
         return True
     shorter, longer = sorted((left, right), key=len)
-    return len(shorter) >= 9 and longer.endswith(shorter)
+    if len(shorter) < 7 or len(shorter) > 10:
+        return False
+    national = shorter[1:] if shorter.startswith("0") else shorter
+    if len(national) < 7:
+        return False
+    return (
+        1 <= len(longer) - len(national) <= 3
+        and longer.endswith(national)
+    )
 
 
 def _normalised_field(field_name: str, value) -> str:
