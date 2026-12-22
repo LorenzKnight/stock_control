@@ -414,6 +414,39 @@
 	box-sizing: border-box;
 }
 
+/* AI Sales icons: scoped size guard. Inline icons are
+   16-20px, section/header icons 20-24px; the caps keep a
+   global svg rule (or a stale stylesheet) from blowing
+   them up, and flex:none stops flex layouts stretching
+   or squashing them. Explicit width/height attributes in
+   the markup are the no-CSS fallback. */
+.ai-sales-icon,
+.ai-sales-research-icon {
+	display: inline-block;
+	width: 20px;
+	height: 20px;
+	min-width: 12px;
+	min-height: 12px;
+	max-width: 24px;
+	max-height: 24px;
+	aspect-ratio: 1;
+	flex: 0 0 auto;
+	vertical-align: middle;
+}
+.ai-sales-research-icon {
+	width: 18px;
+	height: 18px;
+}
+.ai-sales-company-icon .ai-sales-icon,
+.ai-sales-message-avatar .ai-sales-icon {
+	width: 22px;
+	height: 22px;
+}
+.ai-sales-conversation-icon .ai-sales-icon {
+	width: 20px;
+	height: 20px;
+}
+
 .ai-sales-company-icon {
 	width: 37px;
 	height: 37px;
@@ -751,8 +784,8 @@
 }
 
 .ai-sales-message-meta-item svg {
-	width: 14px;
-	height: 14px;
+	width: 16px;
+	height: 16px;
 	color: var(--max-blue);
 }
 
@@ -1467,11 +1500,7 @@
 	font-size: 13px;
 	color: var(--text-primary);
 }
-.ai-sales-research-icon {
-	width: 16px;
-	height: 16px;
-	flex: 0 0 auto;
-}
+/* .ai-sales-research-icon base size: see icon guard above. */
 .ai-sales-research-header {
 	display: flex;
 	align-items: flex-start;
@@ -1492,8 +1521,8 @@
 	flex: 0 0 auto;
 }
 .ai-sales-research-header-icon .ai-sales-research-icon {
-	width: 21px;
-	height: 21px;
+	width: 22px;
+	height: 22px;
 }
 .ai-sales-research-header-main {
 	min-width: 0;
@@ -1559,8 +1588,8 @@
 }
 .ai-sales-research-website .ai-sales-research-icon,
 .ai-sales-research-researched-at .ai-sales-research-icon {
-	width: 13px;
-	height: 13px;
+	width: 16px;
+	height: 16px;
 	color: var(--text-muted);
 }
 .ai-sales-research-status {
@@ -1705,8 +1734,8 @@
 	line-height: 1.2;
 }
 .ai-sales-research-state .ai-sales-research-icon {
-	width: 12px;
-	height: 12px;
+	width: 14px;
+	height: 14px;
 }
 .ai-sales-research-state.is-verified {
 	border-color: var(--agree-green);
@@ -1734,8 +1763,8 @@
 	color: var(--main-bg-dark-blue);
 }
 .ai-sales-research-source-icon .ai-sales-research-icon {
-	width: 12px;
-	height: 12px;
+	width: 14px;
+	height: 14px;
 }
 .ai-sales-research-source-icon:hover,
 .ai-sales-research-source-chip:hover {
@@ -1787,8 +1816,8 @@
 	flex: 0 0 auto;
 }
 .ai-sales-research-claim-icon .ai-sales-research-icon {
-	width: 12px;
-	height: 12px;
+	width: 14px;
+	height: 14px;
 }
 .ai-sales-research-claim.is-verified .ai-sales-research-claim-icon {
 	background: var(--alert-green);
@@ -1834,8 +1863,8 @@
 	white-space: nowrap;
 }
 .ai-sales-research-source-chip .ai-sales-research-icon {
-	width: 12px;
-	height: 12px;
+	width: 14px;
+	height: 14px;
 }
 .ai-sales-research-source-list {
 	display: grid;
@@ -1865,8 +1894,8 @@
 	color: var(--max-blue);
 }
 .ai-sales-research-evidence-link > .ai-sales-research-icon:last-child {
-	width: 13px;
-	height: 13px;
+	width: 16px;
+	height: 16px;
 	margin-left: auto;
 	color: var(--text-muted);
 }
@@ -1977,8 +2006,8 @@
 	align-items: flex-start;
 }
 .ai-sales-research-diagnostic-reason .ai-sales-research-icon {
-	width: 14px;
-	height: 14px;
+	width: 16px;
+	height: 16px;
 	margin-top: 2px;
 	color: var(--warning-orange);
 }
@@ -1990,6 +2019,14 @@
 	font-size: 11px;
 	color: var(--text-secondary);
 	overflow-wrap: anywhere;
+}
+.ai-sales-research-diagnostic-technical-title {
+	margin: 12px 0 6px;
+	font-size: 11px;
+	font-weight: 700;
+	letter-spacing: .04em;
+	text-transform: uppercase;
+	color: var(--text-muted);
 }
 .ai-sales-research-diagnostic-details {
 	display: grid;
@@ -2094,8 +2131,8 @@
 	box-shadow: none;
 }
 .ai-sales-research-btn .ai-sales-research-icon {
-	width: 15px;
-	height: 15px;
+	width: 16px;
+	height: 16px;
 }
 .ai-sales-research-btn--primary {
 	border: 1px solid transparent;

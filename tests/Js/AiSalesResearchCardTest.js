@@ -313,12 +313,42 @@ const baseCompany = {
 	);
 	assert(completed.includes('retrieved_count: 9'));
 	assert(completed.includes('duration_ms: 45200 (45.2 s)'));
+	// Unknown diagnostic code: localized generic message
+	// as the reason; raw code + server sentence only in
+	// the expanded technical details.
 	assert(
 		completed.includes(
+			'Part of the research could not be completed.'
+		)
+	);
+	assert(completed.includes('Technical details'));
+	assert(
+		completed.includes(
+			'<span class="ai-sales-research-code">' +
+				'slow_official_site</span>'
+		)
+	);
+	assert(
+		completed.includes(
+			'<span class="ai-sales-research-code">' +
+				'official_website_timeout</span>'
+		)
+	);
+	assert(
+		!completed.includes(
 			'failure_code: official_website_timeout'
 		)
 	);
 	assert(!completed.includes('retryable'));
+	// Icons carry explicit size attributes so a stale
+	// stylesheet cannot render them at SVG default size.
+	assert(
+		completed.includes(
+			'class="ai-sales-research-icon" ' +
+				'width="18" height="18"'
+		)
+	);
+	assert(!/<svg(?![^>]*\bwidth=)/.test(completed));
 	// Primary re-run (research-only) + secondary outlined
 	// manual correction; accessible toggle/form wiring.
 	assert(completed.includes('Re-run research'));
@@ -587,6 +617,105 @@ const baseCompany = {
 		researchButton.textContent,
 		'Retry research'
 	);
+
+	// ---- ES diagnostics: no mixed-language UI ----
+	context.__aiSalesResearchTranslations = {
+		research_diagnostics: 'Diagnóstico de la investigación',
+		diag_technical_details: 'Detalles técnicos',
+		diag_name_mismatch:
+			'El nombre encontrado en la evidencia no ' +
+			'coincide con esta empresa.',
+		diag_http_status:
+			'Una fuente respondió con el estado HTTP {status}.',
+		diag_generic:
+			'Parte de la investigación no pudo completarse. ' +
+			'Consulta los detalles técnicos.',
+		detail_retrieved_count: 'Páginas recuperadas',
+		stage_evidence_validation: 'Verificación de evidencia',
+		stage_status_rejected: 'rechazado',
+		diag_stage_retrieved: 'recuperados {count}',
+		diag_stage_rejected: 'rechazados {count}',
+		unknown_verified_country:
+			'El país verificado no pudo establecerse a ' +
+			'partir de la evidencia.'
+	};
+	const spanish = render({
+		...baseCompany,
+		research_status: 'INSUFFICIENT_EVIDENCE',
+		research_evidence: JSON.stringify({
+			unknowns: [
+				'Verified country could not be established ' +
+					'from the evidence.'
+			],
+			diagnostics: {
+				reasons: [
+					{
+						code: 'name_mismatch',
+						message:
+							'The name found in the evidence ' +
+							'does not match this company.'
+					},
+					{
+						code: 'http_503',
+						message: 'HTTP 503 from source.'
+					}
+				],
+				retrieved_count: 3,
+				stages: [
+					{
+						stage: 'evidence_validation',
+						status: 'rejected',
+						retrieved_count: 3,
+						rejected_count: 3,
+						codes: ['name_mismatch']
+					}
+				]
+			}
+		})
+	});
+	assert(spanish.includes('Diagnóstico de la investigación'));
+	assert(
+		spanish.includes(
+			'El nombre encontrado en la evidencia no coincide'
+		)
+	);
+	// English server sentence for a known code is replaced,
+	// not shown next to the Spanish message.
+	assert(
+		!spanish.includes(
+			'The name found in the evidence does not match'
+		)
+	);
+	assert(
+		spanish.includes(
+			'Una fuente respondió con el estado HTTP 503.'
+		)
+	);
+	assert(spanish.includes('Detalles técnicos'));
+	assert(
+		spanish.includes(
+			'<span class="ai-sales-research-code">' +
+				'name_mismatch</span>'
+		)
+	);
+	assert(spanish.includes('Páginas recuperadas: 3'));
+	assert(
+		spanish.includes(
+			'Verificación de evidencia: rechazado · ' +
+				'recuperados 3 · rechazados 3'
+		)
+	);
+	assert(
+		spanish.includes(
+			'El país verificado no pudo establecerse'
+		)
+	);
+	assert(
+		!spanish.includes(
+			'Verified country could not be established'
+		)
+	);
+	context.__aiSalesResearchTranslations = {};
 
 	console.log('AiSalesResearchCardTest: OK');
 })().catch(error => {

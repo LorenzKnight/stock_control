@@ -700,32 +700,207 @@ def _make_claim(
     )
 
 
+# Claim-field spellings the model (or a persisted legacy payload) may
+# use for one canonical identity field.  Claims and identity_fields
+# must agree on the field name or the UI grid cannot derive its
+# indicator from a verified claim (Rodasi city / ProAmerican
+# country+city showed unknown next to verified claims).
+_CLAIM_FIELD_ALIASES = {
+    "verified_name": {
+        "verified_name", "name", "company_name", "legal_name",
+        "trading_name", "company", "identity_name",
+    },
+    "verified_country": {
+        "verified_country", "country", "nation", "country_name",
+    },
+    "verified_country_code": {
+        "verified_country_code", "country_code", "iso_country_code",
+        "iso_code",
+    },
+    "verified_city": {
+        "verified_city", "city", "headquarters_city", "location_city",
+        "municipality", "town",
+    },
+    "verified_activity": {
+        "verified_activity", "business_activity", "activity",
+        "operations", "business_operations", "business",
+    },
+    "industry": {"industry", "sector", "vertical"},
+    "language": {"language", "primary_language"},
+    "description": {"description", "summary"},
+}
+
+# Field nouns (EN/ES/SV) an unknown statement may name.  Only an
+# explicit field noun maps an unknown to a field: "legal identity
+# not reconfirmed" stays a general latest-attempt note and never
+# silently contradicts (or is pruned by) a verified name.
+_UNKNOWN_FIELD_NOUNS = (
+    ("verified_name", (
+        "company name", "verified name", "legal name", "trading name",
+        "nombre de la empresa", "nombre verificado", "nombre legal",
+        "foretagsnamn", "företagsnamn",
+    )),
+    ("verified_country_code", (
+        "country code", "codigo de pais", "código de país", "landskod",
+    )),
+    ("verified_country", (
+        "country", "pais", "país", "land",
+    )),
+    ("verified_city", (
+        "city", "ciudad", "stad", "municipality", "municipio",
+    )),
+    ("verified_activity", (
+        "activity", "business activity", "operations", "actividad",
+        "verksamhet",
+    )),
+    ("industry", ("industry", "industria", "sector", "bransch")),
+    ("language", ("language", "idioma", "sprak", "språk")),
+)
+
+_UNKNOWN_NEGATIONS = (
+    "could not", "couldn't", "cannot", "can not", "not established",
+    "not confirmed", "not verified", "not reconfirmed", "unknown",
+    "unconfirmed", "unverified", "no se pudo", "no pudo",
+    "sin confirmar", "no confirmado", "no confirmada", "desconocid",
+    "okand", "okänd", "inte faststalld", "inte fastställd",
+    "could not be established", "not be established",
+)
+
+
+def _dedupe_key(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", fold_text(text)).strip()
+
+
+def _unknown_identity_field(text: str) -> str | None:
+    """Canonical field an unknown statement explicitly names, if any.
+
+    Requires both a field noun and a negation/unknown marker, so a
+    verified claim mentioning a city is never read as an unknown.
+    """
+    folded = fold_text(text)
+    if not any(marker in folded for marker in _UNKNOWN_NEGATIONS):
+        return None
+    for canonical, nouns in _UNKNOWN_FIELD_NOUNS:
+        if any(
+            re.search(rf"\b{re.escape(fold_text(noun))}\b", folded)
+            for noun in nouns
+        ):
+            return canonical
+    return None
+
+
 def _normalise_claim_field(field: str | None, text: str) -> str:
-    candidate = (field or "").strip().lower().replace(" ", "_")
+    candidate = re.sub(
+        r"[^a-z0-9]+", "_", (field or "").strip().lower()
+    ).strip("_")
     aliases = {
         alias: canonical
-        for canonical, names in _MANUAL_FIELD_ALIASES.items()
+        for canonical, names in _CLAIM_FIELD_ALIASES.items()
         for alias in names
     }
-    if candidate in _IDENTITY_FIELDS:
+    if candidate in _IDENTITY_FIELDS or candidate == "description":
         return candidate
     if candidate in aliases:
         return aliases[candidate]
+    # A non-canonical label ("location", "headquarters", "address")
+    # or a general/empty one: the text itself decides when it names
+    # a field, otherwise keep the cleaned label.
+    unknown_field = _unknown_identity_field(text)
+    if unknown_field:
+        return unknown_field
+    labelled = re.match(
+        r"^(?:verified\s+)?(name|country(?:\s+code)?|city|activity|"
+        r"industry|language)\s*[:\-]",
+        fold_text(text).strip(),
+    )
+    if labelled:
+        return aliases.get(labelled.group(1).replace(" ", "_"), "general")
     if candidate and candidate != "general":
-        cleaned = re.sub(r"[^a-z0-9_]+", "_", candidate).strip("_")
-        return cleaned[:100] or "general"
-    lowered = text.lower()
-    for canonical, keywords in (
-        ("verified_name", ("company name", "verified name")),
-        ("verified_country", ("country",)),
-        ("verified_city", ("city",)),
-        ("verified_activity", ("activity", "operations")),
-        ("industry", ("industry",)),
-        ("language", ("language",)),
-    ):
-        if any(keyword in lowered for keyword in keywords):
-            return canonical
+        return candidate[:100]
     return "general"
+
+
+def _claim_label_value(text: str) -> str | None:
+    """Value of an explicit ``Field: value`` claim, else None."""
+    match = re.match(r"^[^:]{1,60}:\s*(.+)$", text.strip())
+    if not match:
+        return None
+    value = match.group(1).strip().strip(".")
+    return value or None
+
+
+def _source_url_key(url: str) -> str:
+    parts = urlsplit(url.strip())
+    host = (parts.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = re.sub(r"/+$", "", parts.path or "")
+    return f"{host}{path}?{parts.query}" if parts.query else f"{host}{path}"
+
+
+def _dedupe_sources(urls: list[str]) -> list[str]:
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for url in urls:
+        key = _source_url_key(url)
+        if key and key not in seen:
+            seen.add(key)
+            deduped.append(url)
+    return deduped
+
+
+def _reconcile_claims_unknowns(
+    claims: list[CompanyResearchClaim],
+    unknowns: list[str],
+    established_fields: set[str],
+    by_index: dict[int, _Evidence],
+) -> tuple[list[CompanyResearchClaim], list[str]]:
+    """One consistent claims/unknowns contract.
+
+    * claim fields are canonical;
+    * an unknown (list entry or unknown claim) naming a field that
+      is established (verified, or manual) is pruned -- it must
+      never contradict the identity grid;
+    * claims and unknowns are de-duplicated on normalized text;
+    * every unknown statement also has an unknown claim, and
+      consumers de-duplicate the two carriers by normalized text.
+    """
+    kept: list[CompanyResearchClaim] = []
+    seen: set[tuple[str, str]] = set()
+    for claim in claims:
+        field = _normalise_claim_field(claim.field, claim.text)
+        if claim.status == "unknown" and (
+            field in established_fields
+            or _unknown_identity_field(claim.text) in established_fields
+        ):
+            continue
+        key = (claim.status, _dedupe_key(claim.text))
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(claim.model_copy(update={"field": field}))
+
+    unknown_texts: list[str] = []
+    seen_unknowns: set[str] = set()
+    for text in unknowns:
+        if _unknown_identity_field(text) in established_fields:
+            continue
+        key = _dedupe_key(text)
+        if key and key not in seen_unknowns:
+            seen_unknowns.add(key)
+            unknown_texts.append(text)
+    for text in unknown_texts:
+        if ("unknown", _dedupe_key(text)) not in seen:
+            kept.append(
+                _make_claim(
+                    _normalise_claim_field(None, text),
+                    text,
+                    "unknown",
+                    [],
+                    by_index,
+                )
+            )
+    return kept, unknown_texts[:12]
 
 
 def _identity_fields(
@@ -1974,7 +2149,10 @@ OUTPUT:
   evidence, or "unknown" when it cannot be established.
   Verified/inferred claims must cite source_indexes.
 - unknowns: list important facts that could not be established
-  (for example country or city when unsupported).
+  (for example country or city when unsupported).  Never list a
+  field as unknown when you filled it as verified, and never emit
+  an "unknown" claim for a field you verified; claim fields must
+  use exactly the canonical names above.
 - language: short code (es, en, pt, ...) only when clearly supported by
   the evidence language; otherwise null.  Do not infer it from country.
 - source_indexes: only indexes of evidence actually used.  Never invent
@@ -2594,33 +2772,80 @@ Research this company using only the numbered evidence above.
         if dropped_claim_count:
             unknowns.append("Some proposed claims could not be verified from the evidence and were removed.")
 
-        # Synthesise field claims when the model omitted them, so the
-        # verified fields always carry explicit claim/source provenance.
-        if not any(claim.status == "verified" for claim in claims):
-            for field, label, value, indexes in (
-                ("verified_name", "Verified name", verified_name, name_indexes),
-                ("verified_activity", "Verified activity", verified_activity, activity_indexes),
-                ("verified_country", "Verified country", verified_country, country_indexes),
-                ("verified_city", "Verified city", verified_city, city_indexes),
-            ):
-                if value and indexes:
-                    claims.append(
-                        _make_claim(
-                            field,
-                            f"{label}: {value}",
-                            "verified",
-                            indexes,
-                            by_index,
+        # A verified claim can establish a field the flat analysis
+        # left null (explicit "City: Santo Domingo" style).  Fill
+        # the flat field from it only when the value itself is
+        # supported by the evidence, so identity_fields never show
+        # unknown next to a verified claim for the same field.
+        for claim in claims:
+            if claim.status != "verified":
+                continue
+            field = _normalise_claim_field(claim.field, claim.text)
+            value = _claim_label_value(claim.text)
+            if not value:
+                continue
+            if field == "verified_name" and not verified_name:
+                indexes = [
+                    item.index for item in evidence
+                    if name_alias_supported(
+                        value, f"{item.title}\n{item.text}"
+                    )
+                ]
+                if indexes and (
+                    not official_text
+                    or any(by_index[i].is_official for i in indexes)
+                    or names_alias_related(value, request.name, domain_label)
+                ):
+                    verified_name, name_indexes = value, indexes
+            elif field == "verified_country" and not verified_country:
+                if country_supported(value, all_text):
+                    verified_country = value
+                    verified_country_code = country_code_for(value)
+                    country_indexes = supporting_indexes(
+                        lambda text: country_supported(value, text)
+                    )
+            elif field == "verified_city" and not verified_city:
+                if phrase_supported(value, all_text, strict=True) and not (
+                    verified_country
+                    and fold_text(value) == fold_text(verified_country)
+                ):
+                    verified_city = value
+                    city_indexes = supporting_indexes(
+                        lambda text: phrase_supported(
+                            value, text, strict=True
                         )
                     )
-        for unknown in unknowns:
-            if not any(claim.text == unknown for claim in claims):
+            elif field == "verified_activity" and not verified_activity:
+                if overlap_ratio(value, all_text) >= 0.5:
+                    verified_activity = value
+                    activity_indexes = supporting_indexes(
+                        lambda text: overlap_ratio(value, text) >= 0.5
+                    ) or supporting_indexes(
+                        lambda text: overlap_ratio(value, text) > 0
+                    )
+
+        # Synthesise a canonical field claim for every verified
+        # field the model did not already claim, so each verified
+        # identity field always carries explicit claim/source
+        # provenance under its canonical field name.
+        claimed_fields = {
+            _normalise_claim_field(claim.field, claim.text)
+            for claim in claims
+            if claim.status == "verified"
+        }
+        for field, label, value, indexes in (
+            ("verified_name", "Verified name", verified_name, name_indexes),
+            ("verified_activity", "Verified activity", verified_activity, activity_indexes),
+            ("verified_country", "Verified country", verified_country, country_indexes),
+            ("verified_city", "Verified city", verified_city, city_indexes),
+        ):
+            if value and indexes and field not in claimed_fields:
                 claims.append(
                     _make_claim(
-                        _normalise_claim_field(None, unknown),
-                        unknown,
-                        "unknown",
-                        [],
+                        field,
+                        f"{label}: {value}",
+                        "verified",
+                        indexes,
                         by_index,
                     )
                 )
@@ -2712,6 +2937,32 @@ Research this company using only the numbered evidence above.
                 for index in cited_indexes
                 if not by_index[index].is_official
             }
+        # Reconcile claims/unknowns against the fields actually
+        # established (verified with supporting indexes, manual, or
+        # a present industry/language): AI unknowns such as
+        # "Verified city could not be established" must not survive
+        # next to a verified city, and duplicates collapse.
+        established_fields = {
+            field
+            for field, value, indexes in (
+                ("verified_name", verified_name, name_indexes),
+                ("verified_country", verified_country, country_indexes),
+                ("verified_city", verified_city, city_indexes),
+                ("verified_activity", verified_activity, activity_indexes),
+            )
+            if value and indexes
+        }
+        if "verified_country" in established_fields:
+            established_fields.add("verified_country_code")
+        if industry:
+            established_fields.add("industry")
+        if language:
+            established_fields.add("language")
+        established_fields |= _manual_identity_fields(request)
+        claims, unknowns = _reconcile_claims_unknowns(
+            claims, unknowns, established_fields, by_index
+        )
+
         # Partial verified core: a supported summary plus a supported
         # name *or* activity, cited from official evidence or two
         # corroborated external hosts.  Unresolved fields stay
@@ -2789,8 +3040,10 @@ Research this company using only the numbered evidence above.
                     "evidence_validation", "ok", "claims_source_remapped",
                     count=remapped_claim_count,
                 )
-        unknowns = list(dict.fromkeys(unknowns))[:12]
-        sources = [by_index[index].url for index in sorted(cited_indexes)]
+        unknowns = unknowns[:12]
+        sources = _dedupe_sources(
+            [by_index[index].url for index in sorted(cited_indexes)]
+        )
         identity_fields = _identity_fields(
             request,
             {
@@ -2968,16 +3221,7 @@ Research this company using only the numbered evidence above.
                 CompanyResearchRequest(name="unknown"), {}, evidence
             )
         )
-        claims = [
-            _make_claim(
-                _normalise_claim_field(None, unknown),
-                unknown,
-                "unknown",
-                [],
-                by_index,
-            )
-            for unknown in unknowns
-        ]
+        claims = []
         for field in identity_fields:
             if field.strength == "manual" and field.value:
                 claims.append(
@@ -2990,6 +3234,18 @@ Research this company using only the numbered evidence above.
                         manual=True,
                     )
                 )
+        # Unknowns never contradict a manually verified field, and
+        # duplicates collapse; unknowns/unknown claims stay in sync.
+        established = {
+            field.field
+            for field in identity_fields
+            if field.strength == "manual" and field.value
+        }
+        if "verified_country" in established:
+            established.add("verified_country_code")
+        claims, unknowns = _reconcile_claims_unknowns(
+            claims, list(unknowns), established, by_index
+        )
         if diagnostics is not None:
             diagnostics.verified_claim_count = sum(
                 1 for claim in claims if claim.status == "verified"
