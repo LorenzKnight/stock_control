@@ -1458,6 +1458,949 @@ window.loadAiSales = async function () {
 	}
 
 
+	// ---- Asynchronous research-only re-run/retry ----
+	// Re-runs are queued server-side (HTTP 202) and polled;
+	// disconnecting or refreshing does not cancel them.
+	// Browser state is kept per company in sessionStorage
+	// bound to the authenticated user id BEFORE the enqueue
+	// POST (verified fresh from the server, never taken
+	// from page state), and every status read is scoped to
+	// the authenticated owner server-side. A lost 202 is
+	// therefore only ever resubmitted by the same account:
+	// after a logout/login as someone else the saved state
+	// is cleared without resubmitting it, polling it or
+	// showing any of its status/diagnostics. Unbound legacy
+	// state (saved before this binding existed) is likewise
+	// never resubmitted; recovery falls back to the
+	// owner-scoped latest-job lookup.
+	const researchPolling = new Map();
+
+	function researchJobStorage() {
+		try {
+			return window.sessionStorage;
+		} catch {
+			return null;
+		}
+	}
+
+	function readResearchJobStates() {
+		try {
+			const parsed = JSON.parse(
+				researchJobStorage()
+					?.getItem('aiSalesResearchJobs') || '{}'
+			);
+			return parsed &&
+				typeof parsed === 'object' &&
+				!Array.isArray(parsed)
+				? parsed
+				: {};
+		} catch {
+			return {};
+		}
+	}
+
+	function readResearchJobState(salesCompanyId) {
+		const state =
+			readResearchJobStates()[String(salesCompanyId)];
+		return state && typeof state === 'object'
+			? state
+			: null;
+	}
+
+	function saveResearchJobState(salesCompanyId, state) {
+		const states = readResearchJobStates();
+		if (state) {
+			states[String(salesCompanyId)] = state;
+		} else {
+			delete states[String(salesCompanyId)];
+		}
+		try {
+			researchJobStorage()?.setItem(
+				'aiSalesResearchJobs',
+				JSON.stringify(states)
+			);
+		} catch {
+			// Storage unavailable: polling still works for
+			// this view; refresh recovery falls back to the
+			// latest-job lookup by company.
+		}
+	}
+
+	function newResearchRequestKey() {
+		const uuid =
+			window.crypto?.randomUUID?.() ||
+			`${Date.now()}-${Math.random()
+				.toString(36)
+				.slice(2, 12)}`;
+		return `research-${uuid}`.slice(0, 64);
+	}
+
+	// Structured diagnostics: understandable reasons first,
+	// then the remaining counters/notes. Everything is
+	// escaped; the server already sanitized the payload.
+	function researchDiagnosticsHtml(diagnostics) {
+		if (
+			!diagnostics ||
+			typeof diagnostics !== 'object' ||
+			Array.isArray(diagnostics)
+		) {
+			return '';
+		}
+		const reasons = Array.isArray(diagnostics.reasons)
+			? diagnostics.reasons
+			: [];
+		const reasonItems = reasons
+			.map(reason => {
+				if (!reason || typeof reason !== 'object') {
+					return '';
+				}
+				const message = String(
+					reason.message || ''
+				).trim();
+				if (!message) {
+					return '';
+				}
+				const code = String(reason.code || '').trim();
+				return `<li>${escapeHtml(message)}${
+					code
+						? ` <span class="bubble bubble-neutral">${escapeHtml(code)}</span>`
+						: ''
+				}</li>`;
+			})
+			.filter(Boolean);
+
+		const detailItems = [];
+		const renderValue = value => {
+			if (
+				value === null ||
+				typeof value === 'boolean' ||
+				typeof value === 'number'
+			) {
+				return String(value);
+			}
+			if (typeof value === 'string') {
+				return value;
+			}
+			if (Array.isArray(value)) {
+				const scalars = value.filter(
+					item =>
+						item === null ||
+						['string', 'number', 'boolean']
+							.includes(typeof item)
+				);
+				return scalars.length === value.length
+					? scalars.join(', ')
+					: '';
+			}
+			return '';
+		};
+		Object.entries(diagnostics).forEach(
+			([key, value]) => {
+				if (
+					[
+						'reasons',
+						'code',
+						'message',
+						'retryable',
+						'failure_class',
+						'failure_code'
+					]
+						.includes(key)
+				) {
+					return;
+				}
+				if (key === 'stages' && Array.isArray(value)) {
+					value.forEach(stage => {
+						if (
+							!stage ||
+							typeof stage !== 'object' ||
+							stage.status === 'skipped'
+						) {
+							return;
+						}
+						const parts = [
+							`${stage.stage || 'stage'}: ${stage.status || ''}`
+						];
+						if (Number(stage.retrieved_count) > 0) {
+							parts.push(
+								`retrieved ${stage.retrieved_count}`
+							);
+						}
+						if (Number(stage.rejected_count) > 0) {
+							parts.push(
+								`rejected ${stage.rejected_count}`
+							);
+						}
+						if (
+							Array.isArray(stage.codes) &&
+							stage.codes.length > 0
+						) {
+							parts.push(stage.codes.join(', '));
+						}
+						detailItems.push(
+							`<li>${escapeHtml(parts.join(' · '))}</li>`
+						);
+					});
+					return;
+				}
+				if (key === 'events' && Array.isArray(value)) {
+					// Non-ok events are already explained as
+					// reasons when they matter; keep the raw
+					// event list out of the card.
+					return;
+				}
+				const rendered = renderValue(value);
+				if (rendered !== '') {
+					detailItems.push(
+						`<li>${escapeHtml(key)}: ${escapeHtml(rendered)}</li>`
+					);
+					return;
+				}
+				if (
+					value &&
+					typeof value === 'object' &&
+					!Array.isArray(value)
+				) {
+					Object.entries(value).forEach(
+						([subKey, subValue]) => {
+							const subRendered =
+								renderValue(subValue);
+							if (subRendered !== '') {
+								detailItems.push(
+									`<li>${escapeHtml(key)}.${escapeHtml(subKey)}: ${escapeHtml(subRendered)}</li>`
+								);
+							}
+						}
+					);
+				}
+			}
+		);
+
+		if (
+			reasonItems.length === 0 &&
+			detailItems.length === 0
+		) {
+			return '';
+		}
+		return `
+			<div class="ai-sales-research-diagnostics">
+				<strong>${escapeHtml(
+					researchTr(
+						'research_diagnostics',
+						'Research diagnostics'
+					)
+				)}</strong>
+				${
+					reasonItems.length > 0
+						? `<ul class="ai-sales-research-claim-list">${reasonItems.join('')}</ul>`
+						: ''
+				}
+				${
+					detailItems.length > 0
+						? `<ul class="ai-sales-research-claim-list">${detailItems
+								.slice(0, 20)
+								.join('')}</ul>`
+						: ''
+				}
+			</div>
+		`;
+	}
+
+	function renderResearchDiagnostics(company) {
+		const researchEvidence =
+			parseResearchEvidence(company);
+		const status = String(
+			company.research_status || ''
+		).toUpperCase();
+		// For an insufficient attempt the relevant reasons
+		// are the latest attempt's; top-level diagnostics
+		// then belong to the preserved previous research.
+		const diagnostics =
+			status === 'INSUFFICIENT_EVIDENCE'
+				? researchEvidence.latest_attempt
+						?.diagnostics ||
+					researchEvidence.diagnostics
+				: researchEvidence.diagnostics;
+		const html = researchDiagnosticsHtml(diagnostics);
+		return html
+			? `<div class="ai-sales-research-section">${html}</div>`
+			: '';
+	}
+
+	function researchJobElements(salesCompanyId) {
+		return {
+			panel: document.getElementById(
+				'ai-sales-research-job-status'
+			),
+			button: document.querySelector(
+				`[data-research-company-id="${salesCompanyId}"]`
+			)
+		};
+	}
+
+	function showResearchJobStatus(
+		salesCompanyId,
+		message,
+		diagnostics = null,
+		isError = false
+	) {
+		const { panel } =
+			researchJobElements(salesCompanyId);
+		if (!panel) {
+			return;
+		}
+		panel.innerHTML = `
+			<div
+				class="ai-sales-research-message"
+				role="status"
+				aria-live="polite"
+			>
+				<p>${escapeHtml(message)}</p>
+				${researchDiagnosticsHtml(diagnostics)}
+			</div>
+		`;
+		panel.dataset.error = isError ? '1' : '';
+	}
+
+	function setResearchButtonBusy(
+		salesCompanyId,
+		busy,
+		label = null
+	) {
+		const { button } =
+			researchJobElements(salesCompanyId);
+		if (!button) {
+			return;
+		}
+		button.disabled = busy;
+		if (label) {
+			button.textContent = label;
+		}
+	}
+
+	async function pollResearchJob(salesCompanyId, jobId) {
+		if (researchPolling.has(salesCompanyId)) {
+			return researchPolling.get(salesCompanyId);
+		}
+		const polling = (async () => {
+			while (true) {
+				let result;
+				try {
+					result = await fetchDiscoveryJson(
+						'api/get_sales_research_status.php' +
+							`?job_id=${encodeURIComponent(jobId)}`,
+						{
+							headers: {
+								'Accept': 'application/json'
+							}
+						},
+						window.__AI_SALES_FETCH_TIMEOUT_MS ||
+							10000
+					);
+				} catch (networkError) {
+					showResearchJobStatus(
+						salesCompanyId,
+						researchTr(
+							'research_connection_retry',
+							'Connection interrupted. Retrying research status...'
+						)
+					);
+					await discoveryDelay(
+						window.__AI_SALES_POLL_MS || 3000
+					);
+					continue;
+				}
+				const { response, data } = result;
+				if (!response.ok || !data?.success) {
+					if (response.status >= 500) {
+						await discoveryDelay(
+							window.__AI_SALES_POLL_MS || 3000
+						);
+						continue;
+					}
+					if (response.status === 404) {
+						// Another account's job, or it is
+						// gone: clear the saved state and
+						// show none of its details.
+						saveResearchJobState(
+							salesCompanyId,
+							null
+						);
+						setResearchButtonBusy(
+							salesCompanyId,
+							false,
+							researchTr(
+								'rerun_research',
+								'Re-run research'
+							)
+						);
+						showResearchJobStatus(
+							salesCompanyId,
+							''
+						);
+						return;
+					}
+					// 401/403 keep the saved job so polling
+					// can resume after signing in again.
+					showResearchJobStatus(
+						salesCompanyId,
+						response.status === 401
+							? researchTr(
+									'research_session_expired',
+									'Your session has expired. Sign in again to resume checking the research.'
+								)
+							: data?.message ||
+								researchTr(
+									'research_failed',
+									'Company research could not be completed.'
+								),
+						null,
+						true
+					);
+					setResearchButtonBusy(
+						salesCompanyId,
+						false,
+						researchTr(
+							'rerun_research',
+							'Re-run research'
+						)
+					);
+					return;
+				}
+
+				const job = data.data || {};
+				const saved =
+					readResearchJobState(salesCompanyId);
+				if (
+					saved?.userId &&
+					job.user_id &&
+					Number(saved.userId) !==
+						Number(job.user_id)
+				) {
+					saveResearchJobState(
+						salesCompanyId,
+						null
+					);
+					return;
+				}
+				if (job.user_id) {
+					saveResearchJobState(salesCompanyId, {
+						...(saved || {}),
+						companyId: salesCompanyId,
+						jobId,
+						userId: Number(job.user_id)
+					});
+				}
+
+				if (job.status === 'COMPLETED') {
+					// INSUFFICIENT_EVIDENCE is a completed
+					// job with that outcome; the refreshed
+					// card shows it with its diagnostics.
+					saveResearchJobState(
+						salesCompanyId,
+						null
+					);
+					await refreshCompanyDetails(
+						salesCompanyId
+					);
+					return;
+				}
+				if (job.status === 'FAILED') {
+					saveResearchJobState(salesCompanyId, {
+						...(readResearchJobState(
+							salesCompanyId
+						) || {}),
+						companyId: salesCompanyId,
+						jobId,
+						failed: true
+					});
+					showResearchJobStatus(
+						salesCompanyId,
+						job.error ||
+							researchTr(
+								'research_job_failed',
+								'Company research could not be completed. Please retry.'
+							),
+						job.diagnostics,
+						true
+					);
+					setResearchButtonBusy(
+						salesCompanyId,
+						false,
+						researchTr(
+							'retry_research',
+							'Retry research'
+						)
+					);
+					return;
+				}
+
+				const queued = job.status === 'PENDING';
+				showResearchJobStatus(
+					salesCompanyId,
+					queued
+						? Number(job.attempts) > 0
+							? researchTr(
+									'research_retrying',
+									'Research will be retried automatically...'
+								)
+							: researchTr(
+									'research_queued',
+									'Research queued...'
+								)
+						: researchTr(
+								'researching',
+								'Researching...'
+							),
+					job.diagnostics
+				);
+				setResearchButtonBusy(
+					salesCompanyId,
+					true,
+					queued
+						? researchTr(
+								'research_queued',
+								'Research queued...'
+							)
+						: researchTr(
+								'researching',
+								'Researching...'
+							)
+				);
+				await discoveryDelay(
+					window.__AI_SALES_POLL_MS || 3000
+				);
+			}
+		})();
+		researchPolling.set(salesCompanyId, polling);
+		try {
+			await polling;
+		} finally {
+			researchPolling.delete(salesCompanyId);
+		}
+	}
+
+	// Fresh authenticated identity from the server. The
+	// saved research state is bound to this user id before
+	// any enqueue POST; page globals are never trusted for
+	// it because they can lag a logout/login.
+	async function currentResearchUser() {
+		try {
+			const { response, data } =
+				await fetchDiscoveryJson(
+					'api/get_sales_research_status.php' +
+						'?current_user=1',
+					{
+						headers: {
+							'Accept': 'application/json'
+						}
+					},
+					window.__AI_SALES_FETCH_TIMEOUT_MS ||
+						10000
+				);
+			const userId = Number(data?.data?.user_id);
+			if (
+				response.ok &&
+				data?.success &&
+				Number.isInteger(userId) &&
+				userId > 0
+			) {
+				return { userId, status: response.status };
+			}
+			return { userId: null, status: response.status };
+		} catch (networkError) {
+			return { userId: null, status: 0 };
+		}
+	}
+
+	function showResearchAuthFailure(
+		salesCompanyId,
+		status
+	) {
+		showResearchJobStatus(
+			salesCompanyId,
+			status === 401 || status === 403
+				? researchTr(
+						'research_session_expired',
+						'Your session has expired. Sign in again to resume checking the research.'
+					)
+				: researchTr(
+						'research_queue_failed',
+						'Could not queue company research. Submit again to safely resume the same request.'
+					),
+			null,
+			true
+		);
+		setResearchButtonBusy(
+			salesCompanyId,
+			false,
+			researchTr('retry_research', 'Retry research')
+		);
+	}
+
+	async function submitResearchRerun(
+		salesCompanyId,
+		options = {}
+	) {
+		// Bind first, enqueue second: without a verified
+		// authenticated user nothing is saved or posted, so
+		// a lost 202 can never be replayed by whoever signs
+		// in next on this browser.
+		const auth = options.currentUserId
+			? {
+					userId: Number(options.currentUserId),
+					status: 200
+				}
+			: await currentResearchUser();
+		if (!auth.userId) {
+			showResearchAuthFailure(
+				salesCompanyId,
+				auth.status
+			);
+			return;
+		}
+
+		const saved = readResearchJobState(salesCompanyId);
+		const sameAccount =
+			Boolean(saved) &&
+			Number(saved.userId) === auth.userId;
+
+		if (sameAccount && saved.jobId && !saved.failed) {
+			await pollResearchJob(
+				salesCompanyId,
+				Number(saved.jobId)
+			);
+			return;
+		}
+
+		if (options.recovery && !sameAccount) {
+			// Automatic recovery must never submit another
+			// account's (or an unbound legacy) request.
+			if (saved) {
+				saveResearchJobState(salesCompanyId, null);
+			}
+			return;
+		}
+
+		// A same-account saved state without a job id means
+		// the 202 was lost: resubmitting reuses the exact
+		// idempotency key, so the server returns the same
+		// job. Another account's state, a failed job and
+		// unbound legacy state are discarded and a manual
+		// submit starts a fresh request for this user.
+		const state =
+			sameAccount &&
+			!saved.jobId &&
+			!saved.failed &&
+			saved.requestKey
+				? {
+						...saved,
+						companyId: salesCompanyId,
+						userId: auth.userId
+					}
+				: {
+						companyId: salesCompanyId,
+						requestKey: newResearchRequestKey(),
+						jobId: null,
+						userId: auth.userId
+					};
+		saveResearchJobState(salesCompanyId, state);
+		setResearchButtonBusy(
+			salesCompanyId,
+			true,
+			researchTr('research_queued', 'Research queued...')
+		);
+
+		let result;
+		try {
+			result = await fetchDiscoveryJson(
+				'api/rerun_sales_company_research.php',
+				{
+					method: 'POST',
+					headers: {
+						'Accept': 'application/json',
+						'Content-Type': 'application/json'
+					},
+					body: JSON.stringify({
+						sales_company_id: salesCompanyId,
+						idempotency_key: state.requestKey,
+						// Compared server-side with the
+						// session user (never trusted as
+						// identity): an account switch
+						// between binding and enqueue
+						// cannot enqueue this request
+						// under the other account.
+						expected_user_id: auth.userId
+					})
+				},
+				window.__AI_SALES_FETCH_TIMEOUT_MS || 15000
+			);
+		} catch (networkError) {
+			showResearchJobStatus(
+				salesCompanyId,
+				researchTr(
+					'research_queue_failed',
+					'Connection failed while queueing research. Submit again to safely resume the same request.'
+				),
+				null,
+				true
+			);
+			setResearchButtonBusy(
+				salesCompanyId,
+				false,
+				researchTr('retry_research', 'Retry research')
+			);
+			return;
+		}
+
+		const { response, data } = result;
+		if (
+			!response.ok ||
+			!data?.success ||
+			!data.data?.job_id
+		) {
+			if (
+				response.status === 400 ||
+				response.status === 409
+			) {
+				saveResearchJobState(salesCompanyId, null);
+			}
+			// 401/403 (including an expected-user mismatch
+			// after an account switch) keep the bound state
+			// so the owning account can still recover the
+			// same request after signing in again.
+			showResearchJobStatus(
+				salesCompanyId,
+				response.status === 401 ||
+					response.status === 403
+					? researchTr(
+							'research_session_expired',
+							'Your session has expired. Sign in again to resume checking the research.'
+						)
+					: data?.success === false &&
+							response.status < 500
+						? data.message ||
+							researchTr(
+								'research_queue_failed',
+								'Could not queue company research.'
+							)
+						: researchTr(
+								'research_queue_failed',
+								'Could not queue company research. Submit again to safely resume the same request.'
+							),
+				null,
+				true
+			);
+			setResearchButtonBusy(
+				salesCompanyId,
+				false,
+				researchTr('retry_research', 'Retry research')
+			);
+			return;
+		}
+
+		if (
+			data.data.user_id &&
+			Number(data.data.user_id) !== auth.userId
+		) {
+			// Queued under a different account than the one
+			// this state is bound to: do not poll or adopt
+			// it here.
+			showResearchAuthFailure(salesCompanyId, 403);
+			return;
+		}
+
+		saveResearchJobState(salesCompanyId, {
+			...state,
+			jobId: Number(data.data.job_id),
+			userId: auth.userId,
+			failed: false
+		});
+		await pollResearchJob(
+			salesCompanyId,
+			Number(data.data.job_id)
+		);
+	}
+
+	// Refresh recovery: resume polling a saved job, resubmit
+	// a lost 202, or discover this user's latest job for the
+	// company when browser state was cleared. Saved state is
+	// only ever acted on for the account it is bound to.
+	async function recoverResearchJob(company) {
+		const salesCompanyId = Number(
+			company?.sales_company_id
+		);
+		if (salesCompanyId <= 0) {
+			return;
+		}
+		const status = String(
+			company.research_status || ''
+		).toUpperCase();
+		let saved = readResearchJobState(salesCompanyId);
+
+		try {
+			if (saved) {
+				const auth = await currentResearchUser();
+				if (!auth.userId) {
+					// Cannot prove this state belongs to
+					// the current session: keep it for
+					// its owner, act on nothing.
+					if (
+						auth.status === 401 ||
+						auth.status === 403
+					) {
+						showResearchAuthFailure(
+							salesCompanyId,
+							auth.status
+						);
+					}
+					return;
+				}
+				if (Number(saved.userId) !== auth.userId) {
+					// Another account's (or unbound
+					// legacy) state: clear it without
+					// resubmitting, polling or showing
+					// it, then fall through to the
+					// owner-scoped latest-job lookup
+					// for the current account.
+					saveResearchJobState(
+						salesCompanyId,
+						null
+					);
+					showResearchJobStatus(
+						salesCompanyId,
+						''
+					);
+					saved = null;
+				} else if (saved.jobId && !saved.failed) {
+					setResearchButtonBusy(
+						salesCompanyId,
+						true,
+						researchTr(
+							'researching',
+							'Researching...'
+						)
+					);
+					await pollResearchJob(
+						salesCompanyId,
+						Number(saved.jobId)
+					);
+					return;
+				} else if (
+					saved.requestKey &&
+					!saved.jobId &&
+					!saved.failed
+				) {
+					await submitResearchRerun(
+						salesCompanyId,
+						{
+							recovery: true,
+							currentUserId: auth.userId
+						}
+					);
+					return;
+				}
+				// Same-account failed state falls through to
+				// the lookup so the failure panel refreshes.
+			}
+			if (status === 'PENDING' && !saved) {
+				return;
+			}
+
+			const { response, data } =
+				await fetchDiscoveryJson(
+					'api/get_sales_research_status.php' +
+						`?sales_company_id=${encodeURIComponent(salesCompanyId)}`,
+					{
+						headers: {
+							'Accept': 'application/json'
+						}
+					},
+					window.__AI_SALES_FETCH_TIMEOUT_MS ||
+						10000
+				);
+			if (!response.ok || !data?.success) {
+				// No job for this user/company (404) or a
+				// transient error: nothing to recover and
+				// nothing of another account's to show.
+				if (saved?.failed && response.status === 404) {
+					saveResearchJobState(
+						salesCompanyId,
+						null
+					);
+				}
+				return;
+			}
+			const job = data.data || {};
+			if (!job.job_id) {
+				return;
+			}
+			if (
+				job.status === 'PENDING' ||
+				job.status === 'PROCESSING'
+			) {
+				saveResearchJobState(salesCompanyId, {
+					companyId: salesCompanyId,
+					requestKey: null,
+					jobId: Number(job.job_id),
+					userId: job.user_id
+						? Number(job.user_id)
+						: saved?.userId || null
+				});
+				await pollResearchJob(
+					salesCompanyId,
+					Number(job.job_id)
+				);
+				return;
+			}
+			if (job.status === 'FAILED') {
+				// Only surface a failure newer than the
+				// company's last update; a later successful
+				// research supersedes it.
+				const failedAt = String(
+					job.completed_at || job.updated_at || ''
+				);
+				const companyUpdatedAt = String(
+					company.updated_at || ''
+				);
+				if (
+					failedAt &&
+					companyUpdatedAt &&
+					failedAt < companyUpdatedAt &&
+					!saved?.failed
+				) {
+					return;
+				}
+				saveResearchJobState(salesCompanyId, {
+					companyId: salesCompanyId,
+					requestKey: null,
+					jobId: Number(job.job_id),
+					userId: job.user_id
+						? Number(job.user_id)
+						: saved?.userId || null,
+					failed: true
+				});
+				showResearchJobStatus(
+					salesCompanyId,
+					job.error ||
+						researchTr(
+							'research_job_failed',
+							'Company research could not be completed. Please retry.'
+						),
+					job.diagnostics,
+					true
+				);
+			}
+		} catch (error) {
+			// Recovery is best-effort; the card itself is
+			// already rendered from company data.
+			console.error(
+				'Error recovering research job:',
+				error
+			);
+		}
+	}
+
 	function renderResearchProcessing() {
 		if (!companyDetails) {
 			return;
@@ -1711,6 +2654,7 @@ window.loadAiSales = async function () {
 			unknowns: [],
 			evidence: [],
 			identity_fields: [],
+			diagnostics: null,
 			latest_attempt: null
 		};
 
@@ -1765,6 +2709,13 @@ window.loadAiSales = async function () {
 				Array.isArray(value.identity_fields)
 					? value.identity_fields
 					: [],
+
+			diagnostics:
+				value.diagnostics &&
+				typeof value.diagnostics === 'object' &&
+				!Array.isArray(value.diagnostics)
+					? value.diagnostics
+					: null,
 
 			latest_attempt:
 				value.latest_attempt &&
@@ -2852,13 +3803,14 @@ window.loadAiSales = async function () {
 
 	// Re-run/retry/start control for the research card.
 	// COMPLETED, FAILED and INSUFFICIENT_EVIDENCE are
-	// existing prospects: their button re-runs research
-	// only, without automatically qualifying, searching
-	// contacts or creating leads/outreach again.
-	// PENDING keeps the full first-research workflow.
-	// While a run is in progress the control is
-	// rendered disabled; the server also rejects a
-	// concurrent run for the same company.
+	// existing prospects: their button queues an
+	// asynchronous research-only re-run (HTTP 202 +
+	// polling), without automatically qualifying,
+	// searching contacts or creating leads/outreach
+	// again. PENDING keeps the synchronous full
+	// first-research workflow. While a run is in
+	// progress the control is rendered disabled; the
+	// server also allows only one active job per company.
 	function renderResearchRunButton(
 		company,
 		status
@@ -2926,6 +3878,12 @@ window.loadAiSales = async function () {
 	// Test hook, same pattern as __aiSalesGeneratingHtml.
 	window.__aiSalesRenderCompanyResearch =
 		company => renderCompanyResearch(company);
+	window.__aiSalesResearchJob = {
+		submit: submitResearchRerun,
+		poll: pollResearchJob,
+		recover: recoverResearchJob,
+		diagnosticsHtml: researchDiagnosticsHtml
+	};
 
 
 	function renderCompanyResearch(
@@ -2973,7 +3931,9 @@ window.loadAiSales = async function () {
 						</div>
 					</div>
 
-					${renderResearchRunButton(company, status)}
+					<div id="ai-sales-research-job-status"></div>
+
+				${renderResearchRunButton(company, status)}
 				</section>
 			`;
 		}
@@ -2999,9 +3959,13 @@ window.loadAiSales = async function () {
 						Company research could not be completed.
 					</p>
 
+					${renderResearchDiagnostics(company)}
+
 					${renderManualIdentityCorrection(company)}
 
-					${renderResearchRunButton(company, status)}
+					<div id="ai-sales-research-job-status"></div>
+
+				${renderResearchRunButton(company, status)}
 				</section>
 			`;
 		}
@@ -3058,9 +4022,13 @@ window.loadAiSales = async function () {
 
 					${renderLatestResearchAttempt(company)}
 
+					${renderResearchDiagnostics(company)}
+
 					${renderManualIdentityCorrection(company)}
 
-					${renderResearchRunButton(company, status)}
+					<div id="ai-sales-research-job-status"></div>
+
+				${renderResearchRunButton(company, status)}
 				</section>
 			`;
 		}
@@ -3088,7 +4056,9 @@ window.loadAiSales = async function () {
 
 					${renderManualIdentityCorrection(company)}
 
-					${renderResearchRunButton(company, status)}
+					<div id="ai-sales-research-job-status"></div>
+
+				${renderResearchRunButton(company, status)}
 				</section>
 			`;
 		}
@@ -3187,7 +4157,11 @@ window.loadAiSales = async function () {
 
 				${renderResearchSources(company)}
 
+				${renderResearchDiagnostics(company)}
+
 				${renderManualIdentityCorrection(company)}
+
+				<div id="ai-sales-research-job-status"></div>
 
 				${renderResearchRunButton(company, status)}
 
@@ -3870,8 +4844,27 @@ window.loadAiSales = async function () {
 					researchButton.disabled ||
 					researchInFlight.has(
 						salesCompanyId
-					)
+					) ||
+					researchPolling.has(salesCompanyId)
 				) {
+					return;
+				}
+
+				if (researchOnly) {
+					// Asynchronous research-only re-run:
+					// queue + poll, preserving the current
+					// card (and its evidence) on screen
+					// until the refreshed result arrives.
+					researchInFlight.add(salesCompanyId);
+					try {
+						await submitResearchRerun(
+							salesCompanyId
+						);
+					} finally {
+						researchInFlight.delete(
+							salesCompanyId
+						);
+					}
 					return;
 				}
 
@@ -3977,6 +4970,10 @@ window.loadAiSales = async function () {
 		bindManualIdentityCorrection(
 			company
 		);
+
+		// Resume an async research job after refresh /
+		// reopening; best-effort and user-scoped.
+		recoverResearchJob(company);
 
 		const qualificationButton = document.querySelector('[data-qualify-company-id]');
 

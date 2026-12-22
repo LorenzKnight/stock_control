@@ -442,6 +442,15 @@ class SalesCompanyService
 				"model" =>
 					$incomingModel,
 
+				// Structured reasons/counters for this
+				// attempt, kept next to the preserved
+				// verified evidence for the UI.
+				"diagnostics" =>
+					SalesResearchDiagnostics::normalize(
+						$research["diagnostics"] ?? null,
+						'insufficient_evidence'
+					),
+
 				"attempted_at" =>
 					$now
 			];
@@ -474,6 +483,9 @@ class SalesCompanyService
 
 					"identity_fields" =>
 						$attempt["identity_fields"],
+
+					"diagnostics" =>
+						$attempt["diagnostics"],
 
 					"latest_attempt" =>
 						$attempt
@@ -533,6 +545,20 @@ class SalesCompanyService
 				"Could not encode company research sources."
 			);
 
+		// Diagnostics of this run replace any previous
+		// run's: keeping stale reasons next to fresh
+		// evidence would mislead. Absent diagnostics
+		// (legacy/synchronous responses) store none.
+		$completedEvidence = $merged["evidence"];
+		$diagnostics =
+			SalesResearchDiagnostics::normalize(
+				$research["diagnostics"] ?? null
+			);
+		if ($diagnostics !== null) {
+			$completedEvidence["diagnostics"] =
+				$diagnostics;
+		}
+
 
 		$this->repository->updateResearch(
 			$salesCompanyId,
@@ -583,7 +609,7 @@ class SalesCompanyService
 
 				"research_evidence" =>
 					$this->encodeJson(
-						$merged["evidence"],
+						$completedEvidence,
 						"Could not encode company research evidence."
 					),
 

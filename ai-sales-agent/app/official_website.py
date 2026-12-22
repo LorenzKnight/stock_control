@@ -74,11 +74,13 @@ _ABOUT_KEYWORDS = (
     "om-foretaget", "conocenos", "conoce", "perfil", "profile",
 )
 _CONTACT_KEYWORDS = (
-    "contact", "contact-us", "contactus", "contacto", "contactenos",
-    "contactanos", "contato", "fale-conosco", "kontakt", "contatti",
-    "contattaci", "contactez-nous", "nous-contacter", "contacteer",
-    "contacto-y-ubicacion", "ubicacion", "ubicaciones", "sucursales",
-    "locations", "location", "address", "direccion",
+    "contact", "contacts", "contact-us", "contactus", "contacto",
+    "contactos", "contactenos", "contactanos", "contato",
+    "fale-conosco", "kontakt", "contatti", "contattaci",
+    "contactez-nous", "nous-contacter", "contacteer",
+    "contacto-y-ubicacion", "contactos-y-ubicacion", "ubicacion",
+    "ubicaciones", "sucursales", "locations", "location", "address",
+    "direccion", "direcciones",
 )
 _COMMON_ABOUT_PATHS = (
     "/about-us", "/about", "/nosotros", "/sobre-nosotros",
@@ -86,8 +88,8 @@ _COMMON_ABOUT_PATHS = (
     "/a-propos", "/chi-siamo", "/ueber-uns", "/over-ons", "/om-oss",
 )
 _COMMON_CONTACT_PATHS = (
-    "/contact", "/contacto", "/contato", "/kontakt", "/contact-us",
-    "/contactenos", "/contatti",
+    "/contact", "/contactos", "/contacto", "/contact-us", "/contato",
+    "/kontakt", "/contactenos", "/contactanos", "/contatti",
 )
 
 _INJECTION_PATTERNS = [
@@ -167,6 +169,25 @@ class RetrievalFailure:
 
 
 @dataclass(frozen=True)
+class RetrievalDiagnostic:
+    """Sanitised stage diagnostic: codes/counts/durations only.
+
+    Never carries URLs, hostnames, IP addresses, headers, raw content
+    or exception messages, so it is safe to persist and display.
+    """
+
+    stage: str  # dns|ssrf_validation|tls|robots|redirects|http|parsing|extraction|budget
+    status: str  # ok|failed|rejected|timeout|skipped
+    code: str = "ok"
+    duration_ms: float = 0.0
+    count: int = 0
+    retrieved_count: int = 0
+    rejected_count: int = 0
+    http_status: int | None = None
+    page_kind: str | None = None
+
+
+@dataclass(frozen=True)
 class RetrievalResult:
     start_url: str | None
     pages: tuple[RetrievedPage, ...] = ()
@@ -175,6 +196,7 @@ class RetrievalResult:
     # unreachable (429/5xx/network: complete disallow) | not_fetched
     robots_status: str = "not_fetched"
     total_bytes: int = 0
+    diagnostics: tuple[RetrievalDiagnostic, ...] = ()
 
     @property
     def failure_codes(self) -> list[str]:
@@ -244,6 +266,125 @@ def contains_injection_attempt(text: str | None) -> bool:
     if not text:
         return False
     return any(pattern.search(str(text)) for pattern in _INJECTION_PATTERNS)
+
+
+_IDENTITY_ACTIVITY_TERMS = {
+    # Identity / legal form / structured labels
+    "organization", "organisation", "legal", "empresa", "compania",
+    "company", "corporation", "srl", "sas", "inc", "llc", "ltd",
+    "nosotros", "about", "quienes", "somos", "fundada", "fundado",
+    "founded", "establecida", "sede", "headquartered",
+    # Activity (ES/EN, singular/plural folded by prefix-free matching
+    # against both forms listed where they differ materially)
+    "distribuye", "distribuyen", "distribucion", "distribuidora",
+    "distribuidor", "distribution", "distributor", "distributes",
+    "vende", "venden", "ventas", "venta", "sales", "sells", "selling",
+    "comercializa", "comercializacion", "ofrece", "ofrecen", "offers",
+    "provides", "provee", "servicios", "servicio", "services",
+    "service", "productos", "producto", "products", "product",
+    "repuestos", "autopartes", "piezas", "parts", "iluminacion",
+    "lighting", "electrico", "electrica", "electricos", "electrical",
+    "logistica", "logistics", "transporte", "transport", "envios",
+    "shipping", "inventario", "inventory", "almacen", "warehouse",
+    "mayorista", "wholesale", "minorista", "retail", "tienda",
+    "store", "fabricante", "manufacturer", "manufacturing",
+    "importadora", "importacion", "imports", "exportacion",
+    "clientes", "customers", "sucursales", "sucursal", "branches",
+    # Location / contact identity
+    "address", "direccion", "ubicacion", "ubicada", "ubicado",
+    "located", "ciudad", "city", "avenida", "calle", "republica",
+    "dominicana", "dominican", "contacto", "contactos", "contact",
+    "telefono", "telephone", "email",
+}
+_NOISE_TERMS = {
+    "menu", "carrito", "cart", "login", "registro", "cuenta",
+    "precio", "precios", "price", "comprar", "buy", "oferta",
+    "ofertas", "descuento", "sku", "copyright", "privacidad",
+    "privacy", "cookies", "terminos", "terms", "buscar", "search",
+    "inicio", "home", "categorias", "categories",
+}
+
+
+def prioritize_identity_activity_text(
+    text: str | None,
+    max_chars: int,
+    identity_terms: tuple[str, ...] | list[str] = (),
+) -> str:
+    """Excerpt ``text`` to ``max_chars`` keeping identity/activity first.
+
+    Head-only truncation loses the company name/activity when a page
+    starts with navigation or a long product catalogue and states who
+    it is in an about/footer/contact block.  Segments (sentences) are
+    scored deterministically -- caller identity terms, identity/
+    activity/location vocabulary and early title/meta position score
+    up, commerce/navigation noise scores down -- a small head context
+    is always kept, and selected segments are emitted in their
+    original order.  Text that already fits is returned unchanged
+    (after sanitisation).
+    """
+    cleaned = sanitize_untrusted_text(text)
+    if max_chars <= 0:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+    wanted = {
+        token
+        for term in identity_terms
+        for token in re.findall(r"[a-z0-9]+", _fold(term).lower())
+        if len(token) > 1
+    }
+    segments: list[str] = []
+    for line in cleaned.splitlines():
+        # Split over-long segments so one catalogue paragraph cannot
+        # crowd out every identity segment.
+        pieces = [line] if len(line) <= max_chars else re.split(r"(?<=[,;:])\s+", line)
+        for piece in pieces:
+            piece = piece.strip()
+            if piece:
+                segments.append(piece[:max_chars])
+    if not segments:
+        return cleaned[:max_chars].rsplit(" ", 1)[0].rstrip()
+
+    def score(index: int, segment: str) -> int:
+        tokens = set(re.findall(r"[a-z0-9]+", _fold(segment).lower()))
+        value = 0
+        value += 12 * len(tokens & wanted)
+        value += 4 * len(tokens & _IDENTITY_ACTIVITY_TERMS)
+        value -= 3 * len(tokens & _NOISE_TERMS)
+        if index < 3:
+            value += 6 - index  # title / meta / structured data
+        if ":" in segment[:40]:
+            value += 3  # "Organization name: ...", "Address: ..."
+        return value
+
+    selected: set[int] = set()
+    used = 0
+
+    def take(index: int) -> bool:
+        nonlocal used
+        cost = len(segments[index]) + (1 if selected else 0)
+        if used + cost > max_chars:
+            return False
+        selected.add(index)
+        used += cost
+        return True
+
+    # Small deterministic head context (title/first lines).
+    head_budget = max(200, max_chars // 6)
+    for index in range(min(3, len(segments))):
+        if used >= head_budget:
+            break
+        take(index)
+    ranked = sorted(
+        range(len(segments)),
+        key=lambda index: (-score(index, segments[index]), index),
+    )
+    for index in ranked:
+        if index not in selected:
+            take(index)
+    if not selected:
+        return segments[0][:max_chars].rsplit(" ", 1)[0].rstrip()
+    return "\n".join(segments[index] for index in sorted(selected))
 
 
 # --------------------------------------------------------------------------
@@ -804,7 +945,12 @@ class PinnedHttpTransport:
             raise
         except (asyncio.TimeoutError, TimeoutError):
             raise RetrievalError("request_timeout") from None
-        except (OSError, ssl.SSLError):
+        except ssl.SSLError:
+            # Certificate/handshake failures are a distinct diagnostic
+            # stage from plain TCP connection failures; the controlled
+            # code carries no certificate/host details.
+            raise RetrievalError("tls_failed") from None
+        except OSError:
             raise RetrievalError("connection_failed") from None
         finally:
             if writer is not None:
@@ -821,10 +967,53 @@ class _Budget:
     clock: Callable[[], float] = time.monotonic
     total_bytes: int = 0
     failures: list[RetrievalFailure] = field(default_factory=list)
+    diagnostics: list[RetrievalDiagnostic] = field(default_factory=list)
+    limits: RetrievalLimits = field(default_factory=RetrievalLimits)
+    # Invoked after every diagnostic event so a caller enforcing the
+    # same deadline from outside can keep a partial-result snapshot:
+    # if that outer deadline cancels retrieval at exactly the budget
+    # limit, the pages/diagnostics gathered so far are already in the
+    # caller's hands instead of being discarded with the cancelled
+    # coroutine.  It never extends the deadline.
+    on_record: Callable[[], None] | None = None
 
     def remaining(self) -> float:
         """Seconds left in the one global retrieval budget (may be <= 0)."""
         return self.deadline - self.clock()
+
+    def record(
+        self,
+        stage: str,
+        status: str,
+        code: str = "ok",
+        *,
+        started: float | None = None,
+        count: int = 0,
+        retrieved_count: int = 0,
+        rejected_count: int = 0,
+        http_status: int | None = None,
+        page_kind: str | None = None,
+    ) -> None:
+        if len(self.diagnostics) >= 200:
+            return
+        duration_ms = 0.0
+        if started is not None:
+            duration_ms = max(0.0, (self.clock() - started) * 1000.0)
+        self.diagnostics.append(
+            RetrievalDiagnostic(
+                stage=stage,
+                status=status,
+                code=re.sub(r"[^a-z0-9_]+", "_", code.lower()).strip("_") or "ok",
+                duration_ms=round(duration_ms, 3),
+                count=max(0, count),
+                retrieved_count=max(0, retrieved_count),
+                rejected_count=max(0, rejected_count),
+                http_status=http_status,
+                page_kind=page_kind,
+            )
+        )
+        if self.on_record is not None:
+            self.on_record()
 
 
 @dataclass(frozen=True)
@@ -849,6 +1038,36 @@ class _RobotsDecision:
         return self.parser.can_fetch(_ROBOTS_TOKEN, url)
 
 
+def _diagnostic_stage_for_code(code: str) -> tuple[str, str]:
+    """Map a controlled retrieval code to (diagnostic stage, status)."""
+    if code in {"tls_failed", "ssl_failed", "certificate_failed"}:
+        return "tls", "failed"
+    if code in {
+        "non_public_address", "blocked_host", "host_not_allowed",
+        "unsupported_scheme", "url_credentials_not_allowed",
+        "non_standard_port_not_allowed", "invalid_host", "invalid_url",
+    }:
+        return "ssrf_validation", "rejected"
+    if code in {
+        "invalid_http_response", "response_headers_too_large",
+        "truncated_response", "response_too_large",
+        "unsupported_content_encoding", "unsupported_content_type",
+    }:
+        return "parsing", "rejected"
+    if code in {"redirect_loop", "too_many_redirects", "insecure_redirect"}:
+        return "redirects", "rejected"
+    if code.startswith("robots"):
+        return "robots", "rejected"
+    if code in {"dns_timeout", "dns_resolution_failed"}:
+        return "dns", "timeout" if code.endswith("timeout") else "failed"
+    if code in {"total_timeout", "total_byte_budget_exceeded",
+                "total_text_budget_exceeded"}:
+        return "budget", "timeout" if code == "total_timeout" else "rejected"
+    if "timeout" in code:
+        return "http", "timeout"
+    return "http", "failed"
+
+
 class OfficialWebsiteRetriever:
     """Retrieve homepage + about/contact pages from an official website."""
 
@@ -871,34 +1090,118 @@ class OfficialWebsiteRetriever:
         website: str | None = None,
         domain: str | None = None,
         timeout_seconds: float | None = None,
+        execution_profile: str = "sync",
+        partial_result_callback: Callable[[RetrievalResult], None] | None = None,
     ) -> RetrievalResult:
         start = normalise_start_url(website, domain)
         if start is None:
             return RetrievalResult(
                 start_url=None,
                 failures=(RetrievalFailure(url="", code="no_official_website"),),
+                diagnostics=(
+                    RetrievalDiagnostic(
+                        stage="ssrf_validation",
+                        status="skipped",
+                        code="no_official_website",
+                    ),
+                ),
             )
-        return await self.retrieve_url(start, timeout_seconds=timeout_seconds)
+        return await self.retrieve_url(
+            start,
+            timeout_seconds=timeout_seconds,
+            execution_profile=execution_profile,
+            partial_result_callback=partial_result_callback,
+        )
 
     async def retrieve_url(
-        self, start_url: str, timeout_seconds: float | None = None
+        self,
+        start_url: str,
+        timeout_seconds: float | None = None,
+        execution_profile: str = "sync",
+        partial_result_callback: Callable[[RetrievalResult], None] | None = None,
     ) -> RetrievalResult:
-        limits = self.limits
+        # ``partial_result_callback`` (optional) receives an immutable
+        # snapshot after every diagnostic event and every retrieved
+        # page, so a caller enforcing the same evidence deadline from
+        # outside preserves partial pages + diagnostics when that
+        # deadline cancels retrieval, instead of losing everything
+        # gathered before the budget ran out.  The snapshot is
+        # evidence already retrieved inside the budget; emitting it
+        # never extends the 12s/45s deadline.
+        if execution_profile not in {"sync", "async_research"}:
+            raise ValueError("unknown execution_profile")
         # One global deadline for robots + every page/redirect/retry.
-        # A caller-supplied budget can only shrink it, never extend it.
-        total = limits.total_timeout_seconds
-        if timeout_seconds is not None:
-            total = min(total, timeout_seconds)
-        budget = _Budget(deadline=self.clock() + total, clock=self.clock)
+        # Sync: a caller budget can only shrink the configured limits
+        # (12s total / 4s per request by default).  Async research:
+        # the caller may extend evidence retrieval to at most 45s
+        # total with at most 12s per request/DNS attempt, so a slow
+        # official site is not cut off by the synchronous caps; every
+        # attempt still draws on the one global deadline.
+        if execution_profile == "async_research":
+            total = 45.0 if timeout_seconds is None else min(45.0, timeout_seconds)
+            limits = replace(
+                self.limits,
+                total_timeout_seconds=total,
+                request_timeout_seconds=max(
+                    self.limits.request_timeout_seconds, min(12.0, total)
+                )
+                if total > 0
+                else self.limits.request_timeout_seconds,
+            )
+        else:
+            total = self.limits.total_timeout_seconds
+            if timeout_seconds is not None:
+                total = min(total, timeout_seconds)
+            limits = replace(self.limits, total_timeout_seconds=total)
+        budget = _Budget(
+            deadline=self.clock() + total, clock=self.clock, limits=limits
+        )
+        pages: list[RetrievedPage] = []
+        robots_status = "not_fetched"
+        snapshot_start_url: str | None = start_url
+
+        def emit_partial() -> None:
+            if partial_result_callback is None:
+                return
+            try:
+                partial_result_callback(
+                    RetrievalResult(
+                        start_url=snapshot_start_url,
+                        pages=tuple(pages),
+                        failures=tuple(budget.failures),
+                        robots_status=robots_status,
+                        total_bytes=budget.total_bytes,
+                        diagnostics=tuple(budget.diagnostics),
+                    )
+                )
+            except Exception:
+                # A snapshot consumer must never break retrieval.
+                pass
+
+        budget.on_record = emit_partial
+        budget.record(
+            "budget",
+            "ok" if total > 0 else "timeout",
+            "evidence_budget_async_research"
+            if execution_profile == "async_research"
+            else "evidence_budget_sync",
+            count=int(max(0.0, total) * 1000),
+        )
         dns_cache: dict[str, list[str]] = {}
         robots_cache: dict[str, _RobotsDecision] = {}
         try:
             parsed_start = parse_public_url(start_url)
         except RetrievalError as error:
+            budget.record(
+                "ssrf_validation", "rejected", error.code, rejected_count=1
+            )
             return RetrievalResult(
                 start_url=None,
                 failures=(RetrievalFailure(url="", code=error.code),),
+                diagnostics=tuple(budget.diagnostics),
             )
+        snapshot_start_url = parsed_start.url
+        budget.record("ssrf_validation", "ok", "start_url_validated", count=1)
         allowed_hosts = official_host_variants(parsed_start.host)
         # IP-literal official sites have no www counterpart.
         try:
@@ -907,9 +1210,11 @@ class OfficialWebsiteRetriever:
         except ValueError:
             pass
         if total <= 0:
+            budget.record("budget", "timeout", "total_timeout", rejected_count=1)
             return RetrievalResult(
                 start_url=parsed_start.url,
                 failures=(RetrievalFailure(url=parsed_start.url, code="total_timeout"),),
+                diagnostics=tuple(budget.diagnostics),
             )
 
         start_decision = await self._robots_for_origin(
@@ -920,14 +1225,18 @@ class OfficialWebsiteRetriever:
             budget.failures.append(
                 RetrievalFailure(url=parsed_start.url, code="robots_disallowed")
             )
+            budget.record(
+                "robots", "rejected", "robots_disallowed",
+                rejected_count=1, page_kind="homepage",
+            )
             return RetrievalResult(
                 start_url=parsed_start.url,
                 failures=tuple(budget.failures),
                 robots_status=robots_status,
                 total_bytes=budget.total_bytes,
+                diagnostics=tuple(budget.diagnostics),
             )
 
-        pages: list[RetrievedPage] = []
         attempted: set[str] = set()
         succeeded_kinds: set[str] = set()
         total_text_chars = 0
@@ -960,9 +1269,14 @@ class OfficialWebsiteRetriever:
         while queue and len(attempted) < limits.max_pages:
             if budget.remaining() <= 0:
                 budget.failures.append(RetrievalFailure(url="", code="total_timeout"))
+                budget.record("budget", "timeout", "total_timeout", rejected_count=1)
                 break
             if budget.total_bytes >= limits.max_total_bytes:
                 budget.failures.append(RetrievalFailure(url="", code="total_byte_budget_exceeded"))
+                budget.record(
+                    "budget", "rejected", "total_byte_budget_exceeded",
+                    rejected_count=1, count=budget.total_bytes,
+                )
                 break
             url, kind = queue.pop(0)
             if kind in succeeded_kinds:
@@ -983,10 +1297,19 @@ class OfficialWebsiteRetriever:
                     budget.failures.append(
                         RetrievalFailure(url=url, code="robots_crawl_delay_exceeds_budget")
                     )
+                    budget.record(
+                        "robots", "rejected",
+                        "robots_crawl_delay_exceeds_budget",
+                        rejected_count=1, page_kind=kind,
+                    )
                     break
                 await asyncio.sleep(crawl_delay)
                 if budget.remaining() <= 0:
                     budget.failures.append(RetrievalFailure(url="", code="total_timeout"))
+                    budget.record(
+                        "budget", "timeout", "total_timeout",
+                        rejected_count=1, page_kind=kind,
+                    )
                     break
             attempted.add(url)
             try:
@@ -997,9 +1320,15 @@ class OfficialWebsiteRetriever:
                     dns_cache,
                     limits.max_bytes_per_page,
                     robots_checker=robots_checker,
+                    page_kind=kind,
                 )
             except RetrievalError as error:
                 budget.failures.append(RetrievalFailure(url=url, code=error.code))
+                # The diagnostic for this failure was recorded inside
+                # the fetch, before the failure entry existed; refresh
+                # the partial snapshot so both survive a deadline
+                # cancellation on the next page.
+                emit_partial()
                 if kind == "homepage" and error.code in {
                     "non_public_address", "blocked_host", "host_not_allowed",
                     "unsupported_scheme", "url_credentials_not_allowed",
@@ -1012,6 +1341,11 @@ class OfficialWebsiteRetriever:
                 budget.failures.append(
                     RetrievalFailure(url=url, code=f"http_{response.status}")
                 )
+                budget.record(
+                    "http", "failed", f"http_{response.status}",
+                    rejected_count=1, http_status=response.status,
+                    page_kind=kind,
+                )
                 continue
             content_type = response.headers.get("content-type", "").lower()
             media_type = content_type.split(";", 1)[0].strip()
@@ -1019,18 +1353,45 @@ class OfficialWebsiteRetriever:
                 budget.failures.append(
                     RetrievalFailure(url=url, code="unsupported_content_type")
                 )
+                budget.record(
+                    "parsing", "rejected", "unsupported_content_type",
+                    rejected_count=1, http_status=response.status,
+                    page_kind=kind,
+                )
                 continue
+            extraction_started = self.clock()
             title, text, links = extract_html(response.body, content_type, final_url)
+            budget.record(
+                "parsing", "ok", "html_parsed", started=extraction_started,
+                count=len(response.body), http_status=response.status,
+                page_kind=kind,
+            )
             remaining_text = limits.max_total_text_chars - total_text_chars
             if remaining_text <= 0:
                 budget.failures.append(RetrievalFailure(url=url, code="total_text_budget_exceeded"))
+                budget.record(
+                    "budget", "rejected", "total_text_budget_exceeded",
+                    rejected_count=1, page_kind=kind,
+                )
                 break
-            text = sanitize_untrusted_text(
+            # Identity/activity segments survive truncation even when
+            # navigation/catalogue content precedes them on the page.
+            text = prioritize_identity_activity_text(
                 text, min(limits.max_text_chars_per_page, remaining_text)
             )
             if len(text) < 40:
                 budget.failures.append(RetrievalFailure(url=url, code="insufficient_page_text"))
+                budget.record(
+                    "extraction", "rejected", "insufficient_page_text",
+                    started=extraction_started, count=len(text),
+                    rejected_count=1, page_kind=kind,
+                )
                 continue
+            budget.record(
+                "extraction", "ok", "text_extracted",
+                started=extraction_started, count=len(text),
+                retrieved_count=1, page_kind=kind,
+            )
             total_text_chars += len(text)
             page = RetrievedPage(
                 url=url,
@@ -1044,6 +1405,11 @@ class OfficialWebsiteRetriever:
                 page_kind=kind,
             )
             pages.append(page)
+            # Snapshot immediately: the extraction diagnostic was
+            # recorded before this page existed in the list, and a
+            # budget-exhaustion cancellation on a later page must not
+            # lose a page already retrieved inside the budget.
+            emit_partial()
             if kind in {"about", "contact"}:
                 succeeded_kinds.add(kind)
 
@@ -1078,12 +1444,14 @@ class OfficialWebsiteRetriever:
             if succeeded_kinds >= {"about", "contact"}:
                 break
 
+        emit_partial()
         return RetrievalResult(
             start_url=parsed_start.url,
             pages=tuple(pages),
             failures=tuple(budget.failures),
             robots_status=robots_status,
             total_bytes=budget.total_bytes,
+            diagnostics=tuple(budget.diagnostics),
         )
 
     async def _robots_for_origin(
@@ -1107,17 +1475,20 @@ class OfficialWebsiteRetriever:
         origin = parsed.origin
         cached = robots_cache.get(origin)
         if cached is not None:
+            budget.record("robots", "skipped", "robots_cache_hit", page_kind="robots")
             return cached
         robots_url = f"{origin}/robots.txt"
         decision: _RobotsDecision
+        robots_started = self.clock()
         try:
             _, response = await self._fetch_with_redirects(
                 robots_url,
                 allowed_hosts,
                 budget,
                 dns_cache,
-                self.limits.max_robots_bytes,
-                max_redirects=self.limits.max_robots_redirects,
+                budget.limits.max_robots_bytes,
+                max_redirects=budget.limits.max_robots_redirects,
+                page_kind="robots",
             )
         except RetrievalError as error:
             budget.failures.append(
@@ -1131,6 +1502,12 @@ class OfficialWebsiteRetriever:
                 )
             decision = _RobotsDecision(status="unreachable")
             robots_cache[origin] = decision
+            budget.record(
+                "robots",
+                "timeout" if "timeout" in error.code else "failed",
+                f"robots_{error.code}",
+                started=robots_started, rejected_count=1, page_kind="robots",
+            )
             return decision
         if 200 <= response.status < 300:
             parser = RobotFileParser()
@@ -1144,8 +1521,18 @@ class OfficialWebsiteRetriever:
             decision = _RobotsDecision(
                 status="allowed", parser=parser, crawl_delay=max(0.0, crawl_delay)
             )
+            budget.record(
+                "robots", "ok", "robots_allowed", started=robots_started,
+                count=len(response.body), http_status=response.status,
+                page_kind="robots",
+            )
         elif 400 <= response.status < 500 and response.status != 429:
             decision = _RobotsDecision(status="unavailable")
+            budget.record(
+                "robots", "ok", "robots_unavailable", started=robots_started,
+                count=len(response.body), http_status=response.status,
+                page_kind="robots",
+            )
         else:
             # 429 (temporary server failure), 5xx and anything else:
             # assume complete disallow until robots can be retrieved.
@@ -1155,44 +1542,97 @@ class OfficialWebsiteRetriever:
                 )
             )
             decision = _RobotsDecision(status="unreachable")
+            budget.record(
+                "robots", "failed", f"robots_http_{response.status}",
+                started=robots_started, rejected_count=1,
+                http_status=response.status, page_kind="robots",
+            )
         robots_cache[origin] = decision
         return decision
 
     async def _resolve_validated(
-        self, parsed: ParsedUrl, budget: _Budget, dns_cache: dict[str, list[str]]
+        self,
+        parsed: ParsedUrl,
+        budget: _Budget,
+        dns_cache: dict[str, list[str]],
+        page_kind: str | None = None,
     ) -> list[str]:
         if parsed.host in dns_cache:
+            budget.record(
+                "dns", "skipped", "dns_cache_hit",
+                count=len(dns_cache[parsed.host]), page_kind=page_kind,
+            )
             return dns_cache[parsed.host]
+        dns_started = self.clock()
         try:
             ipaddress.ip_address(parsed.host)
             addresses = [parsed.host]
         except ValueError:
             remaining = budget.remaining()
             if remaining <= 0:
+                budget.record(
+                    "budget", "timeout", "total_timeout",
+                    started=dns_started, rejected_count=1, page_kind=page_kind,
+                )
                 raise RetrievalError("total_timeout") from None
             try:
                 addresses = await asyncio.wait_for(
                     self.resolver.resolve(parsed.host, parsed.port),
-                    timeout=min(self.limits.request_timeout_seconds, remaining),
+                    timeout=min(budget.limits.request_timeout_seconds, remaining),
                 )
             except (asyncio.TimeoutError, TimeoutError):
-                raise RetrievalError(
+                code = (
                     "total_timeout" if budget.remaining() <= 0 else "dns_timeout"
-                ) from None
-            except RetrievalError:
+                )
+                budget.record(
+                    "dns", "timeout", code, started=dns_started,
+                    rejected_count=1, page_kind=page_kind,
+                )
+                raise RetrievalError(code) from None
+            except RetrievalError as error:
+                budget.record(
+                    "dns", "failed", error.code, started=dns_started,
+                    rejected_count=1, page_kind=page_kind,
+                )
                 raise
             except Exception:
+                budget.record(
+                    "dns", "failed", "dns_resolution_failed",
+                    started=dns_started, rejected_count=1, page_kind=page_kind,
+                )
                 raise RetrievalError("dns_resolution_failed") from None
             if budget.remaining() <= 0:
+                budget.record(
+                    "budget", "timeout", "total_timeout",
+                    started=dns_started, rejected_count=1, page_kind=page_kind,
+                )
                 raise RetrievalError("total_timeout")
         unique = list(dict.fromkeys(str(address).strip() for address in addresses if str(address).strip()))
         if not unique:
+            budget.record(
+                "dns", "failed", "dns_resolution_failed",
+                started=dns_started, rejected_count=1, page_kind=page_kind,
+            )
             raise RetrievalError("dns_resolution_failed")
+        budget.record(
+            "dns", "ok", "dns_resolved", started=dns_started,
+            count=len(unique), page_kind=page_kind,
+        )
         # Any non-public answer poisons the whole result (rebinding/mixed
         # answers must never be partially trusted), including a mixed
-        # public-IPv4/private-IPv6 (or vice versa) answer.
+        # public-IPv4/private-IPv6 (or vice versa) answer and fake-IP
+        # answers from intercepting resolvers.  Only the count is
+        # recorded, never an address.
         if any(not is_public_ip(address) for address in unique):
+            budget.record(
+                "ssrf_validation", "rejected", "non_public_address",
+                count=len(unique), rejected_count=1, page_kind=page_kind,
+            )
             raise RetrievalError("non_public_address")
+        budget.record(
+            "ssrf_validation", "ok", "addresses_validated",
+            count=len(unique), page_kind=page_kind,
+        )
         dns_cache[parsed.host] = unique
         return unique
 
@@ -1205,29 +1645,69 @@ class OfficialWebsiteRetriever:
         max_bytes: int,
         max_redirects: int | None = None,
         robots_checker: Callable[[ParsedUrl], Awaitable[None]] | None = None,
+        page_kind: str | None = None,
     ) -> tuple[str, RawResponse]:
         redirect_limit = (
-            self.limits.max_redirects if max_redirects is None else max_redirects
+            budget.limits.max_redirects if max_redirects is None else max_redirects
         )
         current = url
         seen: set[str] = set()
         for hop in range(redirect_limit + 1):
             if budget.remaining() <= 0:
+                budget.record(
+                    "budget", "timeout", "total_timeout",
+                    rejected_count=1, page_kind=page_kind,
+                )
                 raise RetrievalError("total_timeout")
-            parsed = parse_public_url(current, allowed_hosts)
+            try:
+                parsed = parse_public_url(current, allowed_hosts)
+            except RetrievalError as error:
+                budget.record(
+                    "ssrf_validation", "rejected", error.code,
+                    rejected_count=1, page_kind=page_kind,
+                )
+                if hop > 0:
+                    budget.record(
+                        "redirects", "rejected", error.code,
+                        rejected_count=1, page_kind=page_kind,
+                    )
+                raise
             if parsed.url in seen:
+                budget.record(
+                    "redirects", "rejected", "redirect_loop",
+                    rejected_count=1, page_kind=page_kind,
+                )
                 raise RetrievalError("redirect_loop")
             seen.add(parsed.url)
             # Robots for this hop's origin (fetching it first when the
             # hop changed host/scheme) is checked before any connection
             # to the hop itself is attempted.
             if robots_checker is not None:
-                await robots_checker(parsed)
+                try:
+                    await robots_checker(parsed)
+                except RetrievalError as error:
+                    if error.code == "robots_disallowed":
+                        budget.record(
+                            "robots", "rejected", error.code,
+                            rejected_count=1, page_kind=page_kind,
+                        )
+                    raise
                 if budget.remaining() <= 0:
+                    budget.record(
+                        "budget", "timeout", "total_timeout",
+                        rejected_count=1, page_kind=page_kind,
+                    )
                     raise RetrievalError("total_timeout")
-            addresses = await self._resolve_validated(parsed, budget, dns_cache)
-            remaining_total = self.limits.max_total_bytes - budget.total_bytes
+            addresses = await self._resolve_validated(
+                parsed, budget, dns_cache, page_kind=page_kind
+            )
+            remaining_total = budget.limits.max_total_bytes - budget.total_bytes
             if remaining_total <= 0:
+                budget.record(
+                    "budget", "rejected", "total_byte_budget_exceeded",
+                    rejected_count=1, count=budget.total_bytes,
+                    page_kind=page_kind,
+                )
                 raise RetrievalError("total_byte_budget_exceeded")
             hop_max = min(max_bytes, remaining_total)
             response: RawResponse | None = None
@@ -1238,24 +1718,58 @@ class OfficialWebsiteRetriever:
                 # the next attempt a fresh request timeout.
                 remaining_time = budget.remaining()
                 if remaining_time <= 0:
+                    budget.record(
+                        "budget", "timeout", "total_timeout",
+                        rejected_count=1, page_kind=page_kind,
+                    )
                     raise RetrievalError("total_timeout")
-                timeout = min(self.limits.request_timeout_seconds, remaining_time)
+                timeout = min(budget.limits.request_timeout_seconds, remaining_time)
+                attempt_started = self.clock()
                 try:
                     response = await asyncio.wait_for(
                         self.transport.fetch(parsed.url, address, timeout, hop_max),
                         timeout=timeout,
                     )
+                    if parsed.scheme == "https":
+                        budget.record(
+                            "tls", "ok", "tls_ok", started=attempt_started,
+                            count=1, http_status=response.status,
+                            page_kind=page_kind,
+                        )
+                    budget.record(
+                        "http", "ok", "http_response",
+                        started=attempt_started, count=len(response.body),
+                        http_status=response.status, page_kind=page_kind,
+                    )
                     break
                 except RetrievalError as error:
                     last_error = error
+                    stage, status = _diagnostic_stage_for_code(error.code)
+                    budget.record(
+                        stage, status, error.code, started=attempt_started,
+                        rejected_count=1, page_kind=page_kind,
+                    )
                     if error.code in {"response_too_large", "invalid_http_response",
                                       "response_headers_too_large", "truncated_response"}:
                         raise
                     if budget.remaining() <= 0:
+                        budget.record(
+                            "budget", "timeout", "total_timeout",
+                            rejected_count=1, page_kind=page_kind,
+                        )
                         raise RetrievalError("total_timeout") from None
                     continue
                 except (asyncio.TimeoutError, TimeoutError):
+                    budget.record(
+                        "http", "timeout", "request_timeout",
+                        started=attempt_started, rejected_count=1,
+                        page_kind=page_kind,
+                    )
                     if budget.remaining() <= 0:
+                        budget.record(
+                            "budget", "timeout", "total_timeout",
+                            rejected_count=1, page_kind=page_kind,
+                        )
                         raise RetrievalError("total_timeout") from None
                     last_error = RetrievalError("request_timeout")
                     continue
@@ -1264,28 +1778,86 @@ class OfficialWebsiteRetriever:
             if budget.remaining() < 0:
                 # A response that only arrived after the global deadline
                 # is discarded, not counted as retrieved evidence.
+                budget.record(
+                    "budget", "timeout", "total_timeout",
+                    rejected_count=1, page_kind=page_kind,
+                )
                 raise RetrievalError("total_timeout")
             if len(response.body) > hop_max:
+                budget.record(
+                    "parsing", "rejected", "response_too_large",
+                    count=len(response.body), rejected_count=1,
+                    http_status=response.status, page_kind=page_kind,
+                )
                 raise RetrievalError("response_too_large")
             content_encoding = response.headers.get("content-encoding", "").strip().lower()
             if content_encoding not in {"", "identity"}:
+                budget.record(
+                    "parsing", "rejected", "unsupported_content_encoding",
+                    rejected_count=1, http_status=response.status,
+                    page_kind=page_kind,
+                )
                 raise RetrievalError("unsupported_content_encoding")
             budget.total_bytes += len(response.body)
             if response.status in _REDIRECT_STATUSES:
                 location = response.headers.get("location", "").strip()
                 if not location:
+                    budget.record(
+                        "redirects", "failed", "redirect_without_location",
+                        rejected_count=1, http_status=response.status,
+                        page_kind=page_kind,
+                    )
                     return parsed.url, response
                 if hop >= redirect_limit:
+                    budget.record(
+                        "redirects", "rejected", "too_many_redirects",
+                        count=hop + 1, rejected_count=1,
+                        http_status=response.status, page_kind=page_kind,
+                    )
                     raise RetrievalError("too_many_redirects")
                 if budget.remaining() <= 0:
+                    budget.record(
+                        "budget", "timeout", "total_timeout",
+                        rejected_count=1, page_kind=page_kind,
+                    )
                     raise RetrievalError("total_timeout")
+                budget.record(
+                    "redirects", "ok", f"redirect_{response.status}",
+                    count=hop + 1, http_status=response.status,
+                    page_kind=page_kind,
+                )
                 current = urljoin(parsed.url, location)
                 # Validate the next hop immediately (scheme/host/port);
                 # robots + DNS for it are validated at the top of the
                 # next loop, before it is fetched.
-                next_parsed = parse_public_url(current, allowed_hosts)
+                try:
+                    next_parsed = parse_public_url(current, allowed_hosts)
+                except RetrievalError as error:
+                    budget.record(
+                        "ssrf_validation", "rejected", error.code,
+                        rejected_count=1, page_kind=page_kind,
+                    )
+                    budget.record(
+                        "redirects", "rejected", error.code,
+                        rejected_count=1, page_kind=page_kind,
+                    )
+                    raise
                 if parsed.scheme == "https" and next_parsed.scheme == "http":
+                    budget.record(
+                        "redirects", "rejected", "insecure_redirect",
+                        rejected_count=1, http_status=response.status,
+                        page_kind=page_kind,
+                    )
                     raise RetrievalError("insecure_redirect")
                 continue
+            if hop == 0:
+                budget.record(
+                    "redirects", "skipped", "no_redirect",
+                    http_status=response.status, page_kind=page_kind,
+                )
             return parsed.url, response
+        budget.record(
+            "redirects", "rejected", "too_many_redirects",
+            rejected_count=1, page_kind=page_kind,
+        )
         raise RetrievalError("too_many_redirects")

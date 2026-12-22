@@ -226,37 +226,194 @@ def distinctive_name_tokens(name: str | None) -> list[str]:
     ]
 
 
+def singular_token(token: str) -> str:
+    """Conservative ES/EN singular form for identity/activity matching.
+
+    Only regular plural morphology is folded (``productos``/``producto``,
+    ``motores``/``motor``, ``sucursales``/``sucursal``, ``luces``/``luz``,
+    ``companies``/``company``, ``services``/``service``); distinct words
+    that merely share a prefix are never equated, so identity matching
+    stays strict.  Accents/punctuation are already folded by ``tokens``.
+    """
+    candidates = singular_candidates(token)
+    # Prefer the longest candidate other than the token itself is
+    # ambiguous (partes -> parte/part); callers that need exact
+    # equivalence use singular_candidates() intersection instead.
+    return sorted(candidates, key=lambda value: (-len(value), value))[0]
+
+
+def singular_candidates(token: str) -> set[str]:
+    """All regular ES/EN singular forms a token could be the plural of.
+
+    ``partes`` may be plural of ``parte`` (drop -s) while ``motores``
+    is plural of ``motor`` (drop -es) and ``services`` of ``service``;
+    generating both candidates and intersecting candidate sets keeps
+    equivalence strict without guessing which rule applies.
+    """
+    candidates = {token}
+    if len(token) <= 3:
+        return candidates
+    if token.endswith("ies") and len(token) > 4:
+        candidates.add(token[:-3] + "y")
+    if token.endswith("ces") and len(token) > 4:
+        # luces -> luz, veces -> vez (Spanish -z plurals).  English
+        # services/prices also gain a spurious candidate, but it can
+        # only match an evidence token literally equal to it.
+        candidates.add(token[:-3] + "z")
+    if token.endswith(("ches", "shes", "sses", "xes", "zes")):
+        candidates.add(token[:-2])
+    if token.endswith("es") and len(token) > 4 and token[-3] not in "aeiou":
+        # motores -> motor, actividades -> actividad,
+        # distribuciones -> distribucion, sucursales -> sucursal.
+        candidates.add(token[:-2])
+    if token.endswith("s") and not token.endswith(("ss", "us", "is")):
+        candidates.add(token[:-1])
+    return candidates
+
+
+def tokens_equivalent(left: str, right: str) -> bool:
+    return bool(singular_candidates(left) & singular_candidates(right))
+
+
+def _singular_set(values) -> set[str]:
+    result: set[str] = set()
+    for value in values:
+        result.update(singular_candidates(value))
+    return result
+
+
 def token_supported(token: str, evidence_tokens: set[str]) -> bool:
     if token in evidence_tokens:
         return True
-    synonyms = _TOKEN_SYNONYMS.get(token)
-    if synonyms and synonyms & evidence_tokens:
+    singular_evidence = _singular_set(evidence_tokens)
+    if singular_candidates(token) & singular_evidence:
         return True
-    # Light stemming for plurals/verb endings in es/en.
-    if len(token) > 4:
-        stem = token.rstrip("s")
-        if stem in evidence_tokens:
-            return True
+    synonyms: set[str] = set()
+    for candidate in singular_candidates(token):
+        synonyms.update(_TOKEN_SYNONYMS.get(candidate, frozenset()))
+    if synonyms and _singular_set(synonyms) & singular_evidence:
+        return True
+    # Bounded verb-ending stemming for activity/summary overlap only
+    # (never used for identity): a shared stem of at least six chars
+    # with a short ending difference, e.g. distribuye/distribuyen.
+    # The previous five-char prefix rule equated distinct words such
+    # as distribucion/distribuidora; that is no longer accepted here
+    # unless a synonym group above explicitly links them.
+    if len(token) > 6:
         for candidate in evidence_tokens:
-            if len(candidate) > 4 and (
-                candidate.startswith(stem[:5]) and token.startswith(candidate[:5])
-                and abs(len(candidate) - len(token)) <= 3
+            if len(candidate) > 6 and (
+                candidate[:6] == token[:6]
+                and abs(len(candidate) - len(token)) <= 2
             ):
                 return True
     return False
 
 
-def phrase_supported(phrase: str | None, evidence_text: str) -> bool:
+def _segments(evidence_text: str) -> list[list[str]]:
+    """Token sequences per line/sentence/title segment.
+
+    Identity phrases must occur inside one segment: tokens scattered
+    across sentences or pages never assemble into a company name.
+    Punctuation (commas, periods in ``S.R.L.``, hyphens, ``|`` title
+    separators) and accents are folded by ``tokens``/segmentation, so
+    ``Pro-American V.D., S.R.L.`` matches ``Pro American VD SRL``.
+    """
+    segments = []
+    for part in re.split(r"[\n\r.!?;|•·]+", evidence_text or ""):
+        segment_tokens = tokens(part)
+        if segment_tokens:
+            segments.append(segment_tokens)
+    return segments
+
+
+def _sequence_supported(
+    needed: list[str],
+    evidence_text: str,
+    *,
+    ignore_tokens: set[str],
+    allow_synonyms: bool,
+) -> bool:
+    """Contiguous, in-order token sequence inside one evidence segment.
+
+    Legal-form/stop tokens are ignored on both sides.  A concatenated
+    brand form (``One Lux`` <-> ``Onelux``, ``ProAmerican`` <->
+    ``Pro American``) is accepted only when whole evidence tokens
+    concatenate exactly to the needed form -- a substring inside a
+    longer unrelated token (``Rodasi`` inside ``Rodasimple``) is not
+    identity evidence.
+    """
+    needed = [token for token in needed if token not in ignore_tokens]
+    if not needed:
+        return False
+    joined = "".join(needed)
+    for segment in _segments(evidence_text):
+        visible = [token for token in segment if token not in ignore_tokens]
+        for start in range(len(visible)):
+            # Exact/singular-plural (and optionally synonym) sequence.
+            if start + len(needed) <= len(visible) and all(
+                tokens_equivalent(needed[offset], visible[start + offset])
+                or (
+                    allow_synonyms
+                    and token_supported(
+                        needed[offset], {visible[start + offset]}
+                    )
+                )
+                for offset in range(len(needed))
+            ):
+                return True
+            # Concatenated form aligned to whole-token boundaries.
+            if len(joined) >= 4:
+                built = ""
+                for token in visible[start:]:
+                    built += token
+                    if built == joined:
+                        return True
+                    if len(built) >= len(joined) or not joined.startswith(built):
+                        break
+                # Reverse concatenation: needed is one token, evidence
+                # splits it (Onelux <-> One Lux).
+                if len(needed) == 1 and len(needed[0]) >= 4:
+                    built = ""
+                    for token in visible[start:]:
+                        built += token
+                        if built == needed[0]:
+                            return True
+                        if len(built) >= len(needed[0]) or not needed[0].startswith(built):
+                            break
+    return False
+
+
+def phrase_supported(
+    phrase: str | None, evidence_text: str, *, strict: bool = False
+) -> bool:
     if not phrase or not phrase.strip():
         return False
-    evidence_token_set = set(tokens(evidence_text))
     needed = content_tokens(phrase)
     if not needed:
         return False
+    if strict:
+        # Identity phrases (e.g. a verified city) must occur as one
+        # contiguous phrase in one segment, with singular/plural and
+        # explicit synonym tolerance.
+        return _sequence_supported(
+            needed,
+            evidence_text,
+            ignore_tokens=_STOPWORDS,
+            allow_synonyms=True,
+        )
+    # Non-identity hints (industry) may be translated with different
+    # word order (``auto parts`` / ``repuestos automotrices``), so
+    # every token must be supported somewhere, or the whole phrase
+    # must appear concatenated at token boundaries.
+    evidence_token_set = set(tokens(evidence_text))
     if all(token_supported(token, evidence_token_set) for token in needed):
         return True
-    # Concatenated brand forms: "One Lux" <-> "Onelux".
-    return compact(phrase) in compact(evidence_text) and len(compact(phrase)) >= 4
+    return _sequence_supported(
+        needed,
+        evidence_text,
+        ignore_tokens=_STOPWORDS,
+        allow_synonyms=False,
+    )
 
 
 def name_supported(name: str | None, evidence_text: str) -> bool:
@@ -265,11 +422,16 @@ def name_supported(name: str | None, evidence_text: str) -> bool:
     needed = distinctive_name_tokens(name)
     if not needed:
         return False
-    evidence_token_set = set(tokens(evidence_text))
-    if all(token in evidence_token_set for token in needed):
-        return True
-    joined = "".join(needed)
-    return len(joined) >= 4 and joined in compact(evidence_text)
+    # Strict identity: every distinctive token, in order, contiguous
+    # in one segment; only accents, punctuation, legal suffixes and
+    # regular singular/plural morphology may differ.  No synonyms, no
+    # dropped/added distinctive tokens, no substring matches.
+    return _sequence_supported(
+        needed,
+        evidence_text,
+        ignore_tokens=_LEGAL_SUFFIXES,
+        allow_synonyms=False,
+    )
 
 
 def name_matches_text(name: str | None, text: str) -> bool:
