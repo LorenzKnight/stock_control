@@ -33,10 +33,19 @@ class SalesContactRepository
 				"phone",
 				"linkedin_url",
 				"source_url",
-"source_type",
+				"source_type",
 				"language",
 				"is_primary",
 				"do_not_contact",
+				"contact_type",
+				"department",
+				"whatsapp",
+				"contact_form_url",
+				"verification_status",
+				"confidence_score",
+				"relevance_score",
+				"evidence",
+				"discovered_at",
 				"created_by",
 				"created_at",
 				"updated_at"
@@ -71,10 +80,25 @@ class SalesContactRepository
 				"last_name",
 				"job_title",
 				"email",
+				"phone",
 				"linkedin_url",
+				"source_url",
+				"source_type",
 				"language",
 				"is_primary",
-				"do_not_contact"
+				"do_not_contact",
+				"contact_type",
+				"department",
+				"whatsapp",
+				"contact_form_url",
+				"verification_status",
+				"confidence_score",
+				"relevance_score",
+				"evidence",
+				"discovered_at",
+				"created_by",
+				"created_at",
+				"updated_at"
 			],
 			[
 				"sales_contact_id" =>
@@ -133,5 +157,43 @@ class SalesContactRepository
 
 
 		return (int)$result["id"];
+	}
+
+	public function update(
+		int $salesContactId,
+		array $data
+	): void {
+		if ($salesContactId <= 0) {
+			throw new \InvalidArgumentException(
+				"Invalid sales contact ID."
+			);
+		}
+
+		if ($data === []) {
+			return;
+		}
+
+		$result =
+			\update_table(
+				"sales_contacts",
+				$data,
+				[
+					"sales_contact_id" =>
+						$salesContactId
+				],
+				[
+					"return_type" =>
+						"array"
+				]
+			);
+
+		if (
+			!is_array($result) ||
+			empty($result["success"])
+		) {
+			throw new \RuntimeException(
+				"Could not update sales contact."
+			);
+		}
 	}
 }

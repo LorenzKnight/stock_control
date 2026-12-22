@@ -794,6 +794,47 @@ class CompanyContactSearchRequest(BaseModel):
 
     research_summary: str | None = None
 
+    # Evidence URLs already verified by company research.  Official
+    # ones are fetched directly (no homepage/about/contact
+    # rediscovery); external ones are ignored for official retrieval.
+    evidence_urls: list[str] = Field(
+        default_factory=list
+    )
+
+
+ContactType = Literal[
+    "named_person",
+    "department",
+    "generic_corporate",
+    "phone",
+    "whatsapp",
+    "contact_form",
+]
+
+ContactDepartment = Literal[
+    "inventory_warehouse",
+    "purchasing",
+    "logistics",
+    "operations",
+    "management",
+    "sales",
+    "support",
+    "generic",
+    "other",
+]
+
+ContactVerificationStatus = Literal[
+    "OFFICIAL_PUBLISHED",
+    "EXTERNALLY_CORROBORATED",
+    "UNVERIFIED_SUGGESTION",
+]
+
+ContactDiscoveryOutcome = Literal[
+    "COMPLETED",
+    "NO_CONTACTS_FOUND",
+    "INSUFFICIENT_EVIDENCE",
+]
+
 
 class CompanyContactCandidate(BaseModel):
     first_name: str = Field(
@@ -827,7 +868,20 @@ class CompanyContactAnalysis(BaseModel):
 
 
 class CompanyContactResult(BaseModel):
-    first_name: str
+    """One contact channel; a named person is not required.
+
+    Legacy fields keep their meaning.  ``first_name`` may be ``""``
+    for department/generic/phone/WhatsApp/form contacts (``name`` is
+    the full published name when a person is known, else null).
+    ``verification_status`` states how the channel is evidenced --
+    it never claims deliverability.  ``confidence_score`` (evidence
+    strength) is separate from ``relevance_score`` (role/department
+    fit).  ``evidence`` lists human-readable provenance entries
+    naming the source page; ``discovered_at`` is an ISO-8601 UTC
+    timestamp string.
+    """
+
+    first_name: str = ""
     last_name: str | None = None
     job_title: str | None = None
 
@@ -840,9 +894,31 @@ class CompanyContactResult(BaseModel):
     source_url: str
     source_type: str
 
-    relevance_score: int
+    relevance_score: int = Field(
+        default=0,
+        ge=0,
+        le=100,
+    )
 
     is_primary: bool = False
+
+    contact_type: ContactType = "named_person"
+    department: ContactDepartment = "other"
+    name: str | None = None
+    whatsapp: str | None = None
+    contact_form_url: str | None = None
+    verification_status: ContactVerificationStatus = (
+        "UNVERIFIED_SUGGESTION"
+    )
+    confidence_score: int = Field(
+        default=0,
+        ge=0,
+        le=100,
+    )
+    evidence: list[str] = Field(
+        default_factory=list
+    )
+    discovered_at: str | None = None
 
 
 class CompanyContactSearchResponse(BaseModel):
@@ -850,4 +926,25 @@ class CompanyContactSearchResponse(BaseModel):
         CompanyContactResult
     ]
 
-    model: str
+    model: str = ""
+
+    # COMPLETED: at least one contact.  NO_CONTACTS_FOUND: evidence
+    # was retrieved/searched and published no usable channel.
+    # INSUFFICIENT_EVIDENCE: no official page and no search evidence
+    # could be obtained at all.
+    outcome: ContactDiscoveryOutcome = "NO_CONTACTS_FOUND"
+
+    # Sanitised counts/codes only (pages retrieved, channels found
+    # per source, rejection/failure codes); never raw page content,
+    # addresses or exception messages.
+    diagnostics: dict[str, Any] = Field(
+        default_factory=dict
+    )
+
+    @model_validator(mode="after")
+    def _derive_outcome(self) -> "CompanyContactSearchResponse":
+        if "outcome" not in self.model_fields_set:
+            self.outcome = (
+                "COMPLETED" if self.contacts else "NO_CONTACTS_FOUND"
+            )
+        return self

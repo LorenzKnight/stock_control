@@ -1,0 +1,539 @@
+<?php
+
+use App\AiSales\SalesContactDiscoveryEndpoint;
+use App\AiSales\SalesContactDiscoveryJobProcessor;
+use App\AiSales\SalesContactDiscoveryJobRepository;
+use App\AiSales\SalesContactRepository;
+use App\AiSales\SalesContactService;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * Phase 2 verified contact discovery: persistence
+ * deduplication/merge/ranking/preservation, evidence URL
+ * extraction and the job public view. Uses an in-memory
+ * repository fake; PostgreSQL job claiming/fencing is
+ * covered by the integration suite pattern.
+ */
+final class SalesContactDiscoveryTest extends TestCase
+{
+	private function fakeRepository(
+		array $rows = []
+	): SalesContactRepository {
+		return new class($rows)
+			extends SalesContactRepository {
+			public array $rows;
+			private int $nextId = 1000;
+
+			public function __construct(array $rows)
+			{
+				$this->rows = $rows;
+				foreach ($rows as $row) {
+					$this->nextId = max(
+						$this->nextId,
+						(int)$row['sales_contact_id'] + 1
+					);
+				}
+			}
+
+			public function findByCompanyId(
+				int $salesCompanyId,
+				string $search = ''
+			): array {
+				return [
+					'success' => true,
+					'data' => array_values($this->rows),
+				];
+			}
+
+			public function create(array $data): int
+			{
+				$id = $this->nextId++;
+				$data['sales_contact_id'] = $id;
+				$this->rows[] = $data;
+				return $id;
+			}
+
+			public function update(
+				int $salesContactId,
+				array $data
+			): void {
+				foreach ($this->rows as &$row) {
+					if (
+						(int)$row['sales_contact_id'] ===
+							$salesContactId
+					) {
+						$row = array_merge($row, $data);
+					}
+				}
+				unset($row);
+			}
+		};
+	}
+
+	private function existingRow(
+		array $overrides = []
+	): array {
+		return array_merge(
+			[
+				'sales_contact_id' => 10,
+				'sales_company_id' => 77,
+				'first_name' => 'Ana',
+				'last_name' => 'Ruiz',
+				'job_title' => 'Purchasing Manager',
+				'email' => 'ana@example.com',
+				'phone' => null,
+				'linkedin_url' => null,
+				'source_url' => null,
+				'source_type' => 'COMPANY_WEBSITE',
+				'language' => 'es',
+				'is_primary' => false,
+				'do_not_contact' => false,
+				'contact_type' => 'named_person',
+				'department' => 'purchasing',
+				'whatsapp' => null,
+				'contact_form_url' => null,
+				'verification_status' => 'UNVERIFIED',
+				'confidence_score' => 40,
+				'relevance_score' => 50,
+				'evidence' => null,
+				'discovered_at' => null,
+			],
+			$overrides
+		);
+	}
+
+	public function testCreatesVerifiedAndGenericContactsAndRanksPrimaryByRelevance(): void
+	{
+		$repository = $this->fakeRepository();
+		$service = new SalesContactService($repository);
+
+		$result = $service->persistDiscoveredContacts(
+			77,
+			[
+				[
+					'name' => 'Luis Pena',
+					'job_title' => 'Warehouse Lead',
+					'email' => 'LUIS@example.com',
+					'source_url' =>
+						'https://example.com/contacto',
+					'source_type' => 'COMPANY_WEBSITE',
+					'contact_type' => 'named_person',
+					'department' => 'inventory_warehouse',
+					'verification_status' =>
+						'OFFICIAL_PUBLISHED',
+					// Relevance and confidence are
+					// independent: this contact wins
+					// primary on relevance despite
+					// lower confidence.
+					'confidence_score' => 60,
+					'relevance_score' => 95,
+					'evidence' => [
+						'Published on official contact page',
+						'Role matches inventory',
+					],
+					'discovered_at' =>
+						'2026-12-22T10:00:00Z',
+				],
+				[
+					'first_name' => '',
+					'email' => 'info@example.com',
+					'contact_type' => 'generic_corporate',
+					'department' => 'generic',
+					'verification_status' =>
+						'EXTERNALLY_CORROBORATED',
+					'confidence_score' => 99,
+					'relevance_score' => 30,
+				],
+				[
+					'first_name' => '',
+					'contact_form_url' =>
+						'https://example.com/contacto',
+					'contact_type' => 'contact_form',
+					'department' => 'purchasing',
+					'verification_status' =>
+						'OFFICIAL_PUBLISHED',
+					'confidence_score' => 90,
+					'relevance_score' => 80,
+				],
+			],
+			1
+		);
+
+		$this->assertSame(3, $result['created']);
+		$this->assertSame(0, $result['updated']);
+		$this->assertSame(0, $result['skipped']);
+
+		$luis = $repository->rows[0];
+		$this->assertSame('Luis', $luis['first_name']);
+		$this->assertSame('Pena', $luis['last_name']);
+		$this->assertSame(
+			'luis@example.com',
+			$luis['email']
+		);
+		$this->assertSame(
+			'OFFICIAL_PUBLISHED',
+			$luis['verification_status']
+		);
+		$this->assertStringContainsString(
+			"official contact page\nRole matches",
+			$luis['evidence']
+		);
+		$this->assertTrue($luis['is_primary']);
+		$this->assertSame(
+			$luis['sales_contact_id'],
+			$result['primary_contact_id']
+		);
+		$this->assertFalse(
+			$repository->rows[1]['is_primary']
+		);
+		$this->assertSame(
+			'EXTERNALLY_CORROBORATED',
+			$repository->rows[1]['verification_status']
+		);
+	}
+
+	public function testDedupesByEmailMergesMissingAndUpgradesVerification(): void
+	{
+		$repository = $this->fakeRepository([
+			$this->existingRow(),
+		]);
+		$service = new SalesContactService($repository);
+
+		$result = $service->persistDiscoveredContacts(
+			77,
+			[
+				[
+					'first_name' => 'Ana',
+					'last_name' => 'Ruiz',
+					// Must not overwrite existing title.
+					'job_title' => 'CEO',
+					'email' => 'ANA@example.com',
+					'whatsapp' => '+1 809 555 0100',
+					'verification_status' =>
+						'OFFICIAL_PUBLISHED',
+					'confidence_score' => 90,
+					'relevance_score' => 85,
+					'evidence' => ['Official page'],
+				],
+				// Same batch duplicate: merges into the
+				// same row, creates nothing new.
+				[
+					'email' => 'ana@example.com',
+					'phone' => '+18095550100',
+					'verification_status' =>
+						'UNVERIFIED_SUGGESTION',
+				],
+			],
+			1
+		);
+
+		$this->assertSame(0, $result['created']);
+		$this->assertSame(2, $result['updated']);
+		$this->assertCount(1, $repository->rows);
+
+		$row = $repository->rows[0];
+		$this->assertSame(
+			'Purchasing Manager',
+			$row['job_title']
+		);
+		$this->assertSame(
+			'+1 809 555 0100',
+			$row['whatsapp']
+		);
+		$this->assertSame('+18095550100', $row['phone']);
+		// Upgraded once, never downgraded by the second,
+		// weaker sighting.
+		$this->assertSame(
+			'OFFICIAL_PUBLISHED',
+			$row['verification_status']
+		);
+		$this->assertSame(85, $row['relevance_score']);
+		$this->assertTrue($row['is_primary']);
+	}
+
+	public function testManualContactAndExistingPrimaryArePreserved(): void
+	{
+		$repository = $this->fakeRepository([
+			$this->existingRow([
+				'source_type' => 'MANUAL',
+				'verification_status' => 'MANUAL',
+				'confidence_score' => 100,
+				'relevance_score' => 70,
+				'evidence' => 'Confirmed by phone',
+				'is_primary' => true,
+			]),
+		]);
+		$service = new SalesContactService($repository);
+
+		$result = $service->persistDiscoveredContacts(
+			77,
+			[
+				[
+					'email' => 'ana@example.com',
+					'phone' => '+18095550199',
+					'verification_status' =>
+						'UNVERIFIED_SUGGESTION',
+					'confidence_score' => 10,
+					'relevance_score' => 10,
+					'evidence' => ['Weak guess'],
+				],
+				[
+					'first_name' => 'New',
+					'email' => 'new@example.com',
+					'verification_status' =>
+						'OFFICIAL_PUBLISHED',
+					'confidence_score' => 95,
+					'relevance_score' => 99,
+				],
+			],
+			1
+		);
+
+		$this->assertSame(1, $result['created']);
+		$manual = $repository->rows[0];
+		// Missing field filled, everything else kept.
+		$this->assertSame('+18095550199', $manual['phone']);
+		$this->assertSame(
+			'MANUAL',
+			$manual['verification_status']
+		);
+		$this->assertSame(100, $manual['confidence_score']);
+		$this->assertSame(70, $manual['relevance_score']);
+		$this->assertSame(
+			'Confirmed by phone',
+			$manual['evidence']
+		);
+		// Existing primary is never unset, even for a
+		// higher-relevance newcomer.
+		$this->assertTrue($manual['is_primary']);
+		$this->assertFalse(
+			$repository->rows[1]['is_primary']
+		);
+		$this->assertSame(
+			10,
+			$result['primary_contact_id']
+		);
+	}
+
+	public function testSharedPhoneDoesNotMergeDifferentPeople(): void
+	{
+		$repository = $this->fakeRepository([
+			$this->existingRow([
+				'email' => null,
+				'phone' => '+1 (809) 555-0100',
+			]),
+		]);
+		$service = new SalesContactService($repository);
+
+		$result = $service->persistDiscoveredContacts(
+			77,
+			[
+				[
+					'first_name' => 'Carlos',
+					'last_name' => 'Diaz',
+					// Same switchboard, different person.
+					'phone' => '18095550100',
+					'verification_status' =>
+						'OFFICIAL_PUBLISHED',
+					'relevance_score' => 60,
+					'confidence_score' => 80,
+				],
+				[
+					'first_name' => 'Ana',
+					'last_name' => 'Ruiz',
+					// Same person, WhatsApp formatting
+					// differs: dedupes by digits.
+					'whatsapp' => '1-809-555-0100',
+					'verification_status' =>
+						'OFFICIAL_PUBLISHED',
+					'relevance_score' => 90,
+					'confidence_score' => 85,
+				],
+			],
+			1
+		);
+
+		$this->assertSame(1, $result['created']);
+		$this->assertSame(1, $result['updated']);
+		$this->assertCount(2, $repository->rows);
+		$this->assertSame(
+			'1-809-555-0100',
+			$repository->rows[0]['whatsapp']
+		);
+	}
+
+	public function testRejectedDoNotContactAndChannelLessAreSkipped(): void
+	{
+		$repository = $this->fakeRepository([
+			$this->existingRow([
+				'verification_status' => 'REJECTED',
+			]),
+			$this->existingRow([
+				'sales_contact_id' => 11,
+				'first_name' => 'Bob',
+				'email' => 'bob@example.com',
+				'do_not_contact' => true,
+			]),
+		]);
+		$service = new SalesContactService($repository);
+
+		$result = $service->persistDiscoveredContacts(
+			77,
+			[
+				[
+					'email' => 'ana@example.com',
+					'phone' => '+18095550111',
+				],
+				[
+					'email' => 'bob@example.com',
+					'phone' => '+18095550222',
+				],
+				[
+					'first_name' => 'No',
+					'last_name' => 'Channel',
+				],
+				[
+					// Invalid email dropped, WhatsApp
+					// keeps the contact; agent MANUAL
+					// claim is downgraded.
+					'first_name' => 'Wanda',
+					'email' => 'not-an-email',
+					'whatsapp' => '+18095550333',
+					'verification_status' => 'MANUAL',
+					'relevance_score' => 55,
+					'confidence_score' => 70,
+				],
+			],
+			1
+		);
+
+		$this->assertSame(1, $result['created']);
+		$this->assertSame(0, $result['updated']);
+		$this->assertSame(3, $result['skipped']);
+		$this->assertNull($repository->rows[0]['phone']);
+		$this->assertNull($repository->rows[1]['phone']);
+
+		$wanda = $repository->rows[2];
+		$this->assertNull($wanda['email']);
+		$this->assertSame(
+			'UNVERIFIED_SUGGESTION',
+			$wanda['verification_status']
+		);
+		$this->assertTrue($wanda['is_primary']);
+	}
+
+	public function testEvidenceUrlsOnlyOfficialSources(): void
+	{
+		$urls = SalesContactDiscoveryJobProcessor::evidenceUrls(
+			[
+				'research_evidence' => json_encode([
+					'evidence' => [
+						[
+							'url' =>
+								'https://example.com/contacto',
+							'source_type' =>
+								'official_website',
+						],
+						[
+							'url' =>
+								'https://directory.example/x',
+							'source_type' => 'directory',
+						],
+					],
+					'claims' => [
+						[
+							'strength' => 'official',
+							'source_urls' => [
+								'https://example.com/',
+								'javascript:alert(1)',
+							],
+						],
+						[
+							'strength' => 'external',
+							'source_urls' => [
+								'https://news.example/a',
+							],
+						],
+					],
+				]),
+				'research_sources' => json_encode([
+					'https://example.com/contacto',
+					'https://example.com/equipo',
+				]),
+			]
+		);
+
+		$this->assertSame(
+			[
+				'https://example.com/contacto',
+				'https://example.com/',
+				'https://example.com/equipo',
+			],
+			$urls
+		);
+	}
+
+	public function testJobPublicViewAndEndpointStatusMapping(): void
+	{
+		$view = SalesContactDiscoveryJobRepository::publicView(
+			[
+				'sales_contact_discovery_job_id' => 5,
+				'sales_company_id' => 77,
+				'user_id' => 1,
+				'status' => 'COMPLETED',
+				'outcome' => 'NO_CONTACTS_FOUND',
+				'attempts' => 1,
+				'diagnostics' => [
+					'pages_retrieved' => 3,
+					'api_key' => 'should-not-leak',
+				],
+				'result_payload' => [
+					'outcome' => 'NO_CONTACTS_FOUND',
+					'contacts_created' => 0,
+				],
+				'claim_token' => 'secret-token',
+				'created_at' => '2026-12-22 10:00:00',
+				'updated_at' => '2026-12-22 10:01:00',
+				'completed_at' => '2026-12-22 10:01:00',
+			]
+		);
+
+		$this->assertSame(5, $view['job_id']);
+		$this->assertSame('COMPLETED', $view['status']);
+		$this->assertSame(
+			'NO_CONTACTS_FOUND',
+			$view['outcome']
+		);
+		$this->assertTrue($view['contact_discovery_only']);
+		$this->assertSame(
+			0,
+			$view['result']['contacts_created']
+		);
+		$this->assertArrayNotHasKey('claim_token', $view);
+		$this->assertArrayNotHasKey(
+			'api_key',
+			$view['diagnostics'] ?? []
+		);
+
+		$this->assertSame(
+			409,
+			SalesContactDiscoveryEndpoint::statusFor(
+				new DomainException('busy', 409)
+			)
+		);
+		$this->assertSame(
+			404,
+			SalesContactDiscoveryEndpoint::statusFor(
+				new Exception(
+					'Contact discovery job not found.'
+				)
+			)
+		);
+		$this->assertSame(
+			400,
+			SalesContactDiscoveryEndpoint::statusFor(
+				new InvalidArgumentException('bad')
+			)
+		);
+	}
+}

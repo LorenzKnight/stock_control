@@ -16,9 +16,23 @@ from app.schemas import (
     CompanyContactCandidate,
     CompanyContactSearchRequest,
 )
+from app.official_website import (
+    RetrievalResult,
+)
 from app.search.base import (
     SearchResult,
 )
+
+
+class EmptyRetriever:
+    """No official pages: external-route tests stay
+    deterministic and never touch the network."""
+
+    async def retrieve(self, **kwargs):
+        return RetrievalResult(start_url=None)
+
+    async def retrieve_url(self, url, **kwargs):
+        return RetrievalResult(start_url=url)
 
 
 class CompanyContactServiceTest(
@@ -30,7 +44,7 @@ class CompanyContactServiceTest(
     ) -> None:
 
         service = (
-            CompanyContactService()
+            CompanyContactService(retriever=EmptyRetriever())
         )
 
 
@@ -186,7 +200,7 @@ class CompanyContactServiceTest(
             return_value=ai_provider,
         ):
             service = (
-                CompanyContactService()
+                CompanyContactService(retriever=EmptyRetriever())
             )
 
             response = (
@@ -344,7 +358,7 @@ class CompanyContactServiceTest(
             return_value=ai_provider,
         ):
             service = (
-                CompanyContactService()
+                CompanyContactService(retriever=EmptyRetriever())
             )
 
             response = (
@@ -442,7 +456,7 @@ class CompanyContactServiceTest(
             return_value=ai_provider,
         ):
             service = (
-                CompanyContactService()
+                CompanyContactService(retriever=EmptyRetriever())
             )
 
             response = (
@@ -571,7 +585,7 @@ class CompanyContactServiceTest(
             return_value=ai_provider,
         ):
             service = (
-                CompanyContactService()
+                CompanyContactService(retriever=EmptyRetriever())
             )
 
             response = (
