@@ -687,44 +687,102 @@ def name_alias_match(
     return "alias" if strength == "strong" else "ambiguous"
 
 
+def _extra_name_components_supported(
+    name: str, core: list[str], text: str
+) -> bool:
+    """Every non-core component of a proposed verified name is in evidence.
+
+    Legal suffixes, initials and descriptors are identity claims, not
+    free decorations: brand-only evidence verifies the trading name
+    (``Pro American``, ``Onelux``), never an expanded legal name
+    (``Pro American VD SRL``) whose initials/legal form the evidence
+    never shows.  Alias matching may establish source *relevance*;
+    verification needs each extra component actually present (legal
+    forms also as dotted initials, ``S.R.L.`` == ``SRL``; initials
+    also concatenated onto the brand, ``ProAmericanVD``).
+    """
+    evidence_tokens = tokens(text)
+    evidence_set = set(evidence_tokens)
+    compact_core = "".join(core)
+    # Dotted legal forms in evidence ("S.R.L.") tokenise to single
+    # letters; join consecutive single letters back into one form.
+    joined_forms: set[str] = set()
+    run = ""
+    for token in evidence_tokens + [""]:
+        if len(token) == 1:
+            run += token
+        else:
+            if len(run) >= 2:
+                joined_forms.add(run)
+            run = ""
+    proposed = tokens(name)
+    index = 0
+    while index < len(proposed):
+        token = proposed[index]
+        if len(token) == 1:
+            # Dotted initials/legal form in the proposed name.
+            end = index
+            while end < len(proposed) and len(proposed[end]) == 1:
+                end += 1
+            form = "".join(proposed[index:end])
+            if form not in evidence_set and form not in joined_forms:
+                return False
+            index = end
+            continue
+        index += 1
+        if token in core:
+            continue
+        if token in evidence_set or token in joined_forms:
+            continue
+        if token in _DESCRIPTOR_TOKENS and token_supported(
+            token, evidence_set
+        ):
+            continue
+        # Initials concatenated onto the brand core in one evidence
+        # token (proamericanvd carries VD; rodasisrl carries SRL).
+        if len(token) <= 3 and any(
+            evidence_token == compact_core + token
+            or evidence_token.endswith(token)
+            and evidence_token[: -len(token)] == compact_core
+            for evidence_token in evidence_set
+        ):
+            continue
+        return False
+    return True
+
+
 def name_alias_supported(name: str | None, text: str) -> bool:
     """Post-AI verified-name check, alias-tolerant but not inventive.
 
-    Exact strict support passes.  Otherwise the brand core must occur
-    in the evidence *and* every other proposed token must be a legal
-    form, initials, or a descriptor actually supported (in any
-    language) by the evidence -- so ``Pro American VD SRL`` can be
-    verified from brand-only evidence and ``Onelux Lighting`` from
-    ``Onelux Iluminación``, while ``Rodasi International Holdings``
-    is still rejected when the evidence never says so.
+    The brand core must occur in the evidence (exact, split or
+    concatenated) *and* every additional proposed component --
+    legal suffix, initials, descriptor -- must itself be supported
+    by the evidence.  ``Onelux`` verifies from brand evidence and
+    ``Onelux Lighting`` from ``Onelux Iluminación``, while
+    ``Pro American VD SRL`` and ``Rodasi SRL`` do not verify from
+    brand-only evidence: the shorter trading name is the verified
+    name, the expanded legal name stays unverified.
     """
     if not name or not text:
         return False
+    core = core_name_tokens(name)
+    if not core:
+        return False
+    if not _extra_name_components_supported(name, core, text):
+        return False
     if name_supported(name, text):
         return True
-    core = core_name_tokens(name)
-    if not core or _alias_strength(core) != "strong":
+    if _alias_strength(core) != "strong":
         # Weak/acronym names need exact support; alias loosening on
         # generic tokens would verify the wrong company.
         return False
-    if not (
+    return bool(
         _sequence_supported(
             core, text, ignore_tokens=_LEGAL_SUFFIXES,
             allow_synonyms=False,
         )
         or _compact_alias_in_text("".join(core), text)
-    ):
-        return False
-    evidence_tokens = set(tokens(text))
-    for token in distinctive_name_tokens(name):
-        if token in core or len(token) <= 2:
-            continue  # core token or initials: alias form, see above
-        if token in _DESCRIPTOR_TOKENS and token_supported(
-            token, evidence_tokens
-        ):
-            continue
-        return False
-    return True
+    )
 
 
 def names_alias_related(
@@ -732,22 +790,36 @@ def names_alias_related(
     right: str | None,
     domain_label: str | None = None,
 ) -> bool:
-    """True when two name forms plausibly denote the same company."""
+    """True when two name forms plausibly denote the same company.
+
+    Both identities must support the relationship through their own
+    brand cores.  The domain label is deliberately not used here:
+    one side matching the domain core never relates it to an
+    unrelated name on the other side (``Rodasi`` vs ``Motores del
+    Caribe`` on rodasi.net), however the domain was supplied.
+    """
     if not left or not right:
         return False
-    if name_alias_match(left, right, domain_label) in {"exact", "alias"}:
+    if name_alias_match(left, right) in {"exact", "alias"}:
         return True
-    if name_alias_match(right, left, domain_label) in {"exact", "alias"}:
+    if name_alias_match(right, left) in {"exact", "alias"}:
         return True
-    left_core = _strip_domain_affixes("".join(core_name_tokens(left)))
-    right_core = _strip_domain_affixes("".join(core_name_tokens(right)))
-    if left_core and left_core == right_core and len(left_core) >= 4:
-        return True
-    domain_core = domain_core_token(domain_label)
+    def related_core(name: str) -> str:
+        compact_core = "".join(core_name_tokens(name))
+        stripped = _strip_domain_affixes(compact_core)
+        # Affix stripping must leave a distinctive core: collapsing
+        # proamerican/americanpro to the weak token american would
+        # relate two different weak brands.
+        if stripped in _WEAK_NAME_TOKENS or stripped in _DESCRIPTOR_TOKENS:
+            return compact_core
+        return stripped
+
+    left_core = related_core(left)
+    right_core = related_core(right)
     return bool(
-        domain_core
-        and domain_core in {left_core, right_core}
-        and len(domain_core) >= 4
+        left_core
+        and left_core == right_core
+        and len(left_core) >= 4
     )
 
 

@@ -1697,13 +1697,16 @@ class CompanyResearchService:
 
         # Pair corroboration: two independent external sources that
         # match the name and share geography/activity tokens
-        # corroborate each other even without official evidence or
-        # request hints.  Ambiguous names need a shared hint token
-        # (country/city/industry) or a larger overlap, so two generic
-        # namesakes cannot corroborate each other into identity.
+        # corroborate each other even without official evidence.
+        # Ambiguous names additionally need shared geography/industry
+        # tokens actually present in both sources: copied directory
+        # text or a shared industry alone never corroborates a
+        # generic namesake into identity.
+        # Geography only: shared industry tokens are exactly what
+        # same-industry namesakes have in common.
         hint_tokens = set(content_tokens(request.country)) | set(
             content_tokens(request.city)
-        ) | set(content_tokens(request.industry))
+        )
         for candidate in external_candidates:
             if candidate.corroborated:
                 continue
@@ -1718,7 +1721,7 @@ class CompanyResearchService:
                 )
                 shared = candidate_tokens & other_tokens
                 if candidate.alias_match == "ambiguous":
-                    if len(shared) >= 3 or (len(shared) >= 2 and shared & hint_tokens):
+                    if len(shared) >= 3 and shared & hint_tokens:
                         candidate.corroborated = True
                         break
                 elif len(shared) >= 2:
@@ -1751,13 +1754,16 @@ class CompanyResearchService:
             return True
         if request.industry and phrase_supported(request.industry, text):
             # Industry corroborates a distinctive brand match on its
-            # own; for ambiguous names it still needs geography, the
-            # official domain, or official-evidence overlap.
+            # own.  For ambiguous names it never does: merely having
+            # a country, city or official domain in the request is
+            # not corroboration -- the source itself must carry
+            # matching geography (checked above), reference the
+            # official domain (checked above), or overlap official
+            # evidence (checked below).  This is what keeps
+            # same-industry namesakes (the Pro American
+            # contamination) out.
             if alias in {"exact", "alias"}:
                 return True
-            if request.country or request.city or official_host:
-                return True
-            return bool(official_text)
         if official_text:
             shared = (
                 set(content_tokens(text))
@@ -2157,8 +2163,7 @@ Research this company using only the numbered evidence above.
             return [
                 item.index
                 for item in evidence
-                if name_supported(candidate, f"{item.title}\n{item.text}")
-                or name_alias_supported(
+                if name_alias_supported(
                     candidate, f"{item.title}\n{item.text}"
                 )
             ]
@@ -2256,14 +2261,14 @@ Research this company using only the numbered evidence above.
         name_indexes: list[int] = []
         domain_label = self._domain_label(self._official_host(request))
         if verified_name:
-            # Exact legal form or a supported brand/trading alias
-            # (initials/legal omitted, split/concatenated brand,
-            # translated descriptor); invented descriptors reject.
+            # Supported trading/legal name: brand core in evidence
+            # and every extra component (legal suffix, initials,
+            # descriptor) itself supported -- alias relevance alone
+            # never verifies an expanded legal name.
             name_indexes = [
                 item.index
                 for item in evidence
-                if name_supported(verified_name, f"{item.title}\n{item.text}")
-                or name_alias_supported(
+                if name_alias_supported(
                     verified_name, f"{item.title}\n{item.text}"
                 )
             ]

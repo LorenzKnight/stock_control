@@ -15,6 +15,7 @@ from app.company_research_service import CompanyResearchService
 from app.company_research_validation import (
     name_alias_match,
     name_alias_supported,
+    names_alias_related,
 )
 from app.official_website import RetrievalResult, RetrievedPage
 from app.providers.base import AIStructuredResult
@@ -88,6 +89,37 @@ class AliasMatchingTest(unittest.TestCase):
             name_alias_match("Rodasi SRL", "Motores del Caribe vende carros")
         )
 
+    def testAliasRelatedNeedsBothIdentitiesSupported(self):
+        # Domain core on one side never relates an unrelated name.
+        self.assertFalse(names_alias_related(
+            "Rodasi", "Motores del Caribe", "rodasi"
+        ))
+        self.assertFalse(names_alias_related(
+            "Motores del Caribe", "Rodasi", "rodasi"
+        ))
+        self.assertFalse(names_alias_related(
+            "Onelux", "Luxury Cars Miami", "oneluxcar"
+        ))
+        self.assertFalse(names_alias_related(
+            "JAAG Accessory", "Onelux", "oneluxcar"
+        ))
+        # Similar brands are not the same company.
+        self.assertFalse(names_alias_related("Rodasi", "Rodasimple"))
+        self.assertFalse(names_alias_related("Onelux", "One Luxe"))
+        self.assertFalse(names_alias_related(
+            "Pro American", "American Pro"
+        ))
+        self.assertFalse(names_alias_related(
+            "Pro American", "Pro Americana"
+        ))
+        # Genuine brand/legal/trading/domain forms still relate.
+        self.assertTrue(names_alias_related("Onelux", "Oneluxcar"))
+        self.assertTrue(names_alias_related("Onelux", "One Lux"))
+        self.assertTrue(names_alias_related(
+            "Pro American", "ProAmerican VD"
+        ))
+        self.assertTrue(names_alias_related("Rodasi", "Grupo Rodasi"))
+
     def testVerifiedNameAliasRejectsInventedDescriptors(self):
         self.assertFalse(name_alias_supported(
             "Rodasi International Holdings",
@@ -96,8 +128,40 @@ class AliasMatchingTest(unittest.TestCase):
         self.assertTrue(name_alias_supported(
             "Onelux Lighting", "Onelux Iluminación vende lámparas LED."
         ))
-        self.assertTrue(name_alias_supported(
+        # Brand-only evidence verifies the trading name, never the
+        # expanded legal name: suffix/initials are identity claims.
+        self.assertFalse(name_alias_supported(
             "Rodasi SRL", "Rodasi distribuye repuestos."
+        ))
+        self.assertTrue(name_alias_supported(
+            "Rodasi", "Rodasi distribuye repuestos."
+        ))
+        self.assertTrue(name_alias_supported(
+            "Rodasi SRL", "Rodasi SRL distribuye repuestos."
+        ))
+        self.assertTrue(name_alias_supported(
+            "Rodasi S.R.L.", "Rodasi SRL distribuye repuestos."
+        ))
+        self.assertFalse(name_alias_supported(
+            "Pro American VD SRL",
+            "ProAmerican vende autopartes en Santo Domingo.",
+        ))
+        self.assertTrue(name_alias_supported(
+            "Pro American",
+            "Pro American vende autopartes en Santo Domingo.",
+        ))
+        self.assertTrue(name_alias_supported(
+            "Pro American VD SRL",
+            "Pro American VD SRL vende autopartes.",
+        ))
+        self.assertFalse(name_alias_supported(
+            "Onelux Car SRL", "Onelux vende accesorios."
+        ))
+        self.assertTrue(name_alias_supported(
+            "Onelux", "Onelux vende accesorios."
+        ))
+        self.assertFalse(name_alias_supported(
+            "Grupo Onelux", "Onelux vende accesorios."
         ))
 
 
@@ -221,11 +285,12 @@ class ProductionGateTest(unittest.IsolatedAsyncioTestCase):
         ))
         ai.generate_structured.assert_awaited_once()
         self.assertEqual(response.status, "verified")
-        # Brand or legal form the evidence supports (the social
-        # handle carries the concatenated legal initials).
+        # Trading name only: VD/SRL never appear in the evidence, so
+        # the expanded legal name must not be verified from brand
+        # relevance alone.
         self.assertIn(
             response.verified_name,
-            {"ProAmerican", "Pro American", "Pro American VD SRL"},
+            {"ProAmerican", "Pro American"},
         )
         self.assertEqual(response.verified_country_code, "DO")
         self.assertEqual(response.verified_city, "Santo Domingo")
@@ -467,6 +532,38 @@ class NegativeGateTest(unittest.IsolatedAsyncioTestCase):
         ai.generate_structured.assert_not_awaited()
         self.assertEqual(response.outcome, "INSUFFICIENT_EVIDENCE")
         self.assertEqual(response.diagnostics.ai_status, "skipped")
+
+    async def testAmbiguousIndustryOnlyExternalNotCorroboratedByRequestHints(self):
+        # Pro American contamination shape: ambiguous name + matching
+        # industry, with country/city/domain present only in the
+        # request.  That is not corroboration.
+        retrieval = RetrievalResult(start_url=None)
+        search_results = [
+            SearchResult(
+                title="Pro American Auto Parts",
+                url="https://partspro.example.com/",
+                snippet="Pro American auto parts and vehicle accessories.",
+            ),
+            SearchResult(
+                title="Pro American Parts",
+                url="https://proam.example.net/",
+                snippet="Pro American auto parts store and accessories.",
+            ),
+        ]
+        service, ai = make_service(retrieval, search_results, None)
+        response = await service.research_company(CompanyResearchRequest(
+            name="Pro American VD SRL",
+            website="https://proamericanvdsrl.com",
+            domain="proamericanvdsrl.com",
+            country="Dominican Republic", city="Santo Domingo",
+            industry="Auto parts", execution_profile="async_research",
+        ))
+        ai.generate_structured.assert_not_awaited()
+        self.assertEqual(response.outcome, "INSUFFICIENT_EVIDENCE")
+        self.assertEqual(response.diagnostics.accepted_source_count, 0)
+        self.assertIn(
+            "uncorroborated_external_source", codes(response)
+        )
 
     async def testMisleadingNamesakeRejectedSingleExternalInsufficient(self):
         retrieval = RetrievalResult(start_url=None)
