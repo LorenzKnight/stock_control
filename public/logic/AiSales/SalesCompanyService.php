@@ -275,6 +275,20 @@ class SalesCompanyService
 	}
 
 
+	/**
+	 * Claim the company for one research run; false
+	 * means another run is already in progress for
+	 * this company and nothing was changed.
+	 */
+	public function claimResearchRun(
+		int $salesCompanyId
+	): bool {
+		return $this->repository->claimResearch(
+			$salesCompanyId
+		);
+	}
+
+
 	public function markResearching(
 		int $salesCompanyId
 	): void {

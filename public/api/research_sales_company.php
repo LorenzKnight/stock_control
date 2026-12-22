@@ -94,6 +94,26 @@ try {
 
 	$salesCompanyId = (int)($input["sales_company_id"] ?? 0);
 
+	// Research-only mode re-runs the verified research
+	// for an existing prospect without automatically
+	// starting qualification, contact search, lead
+	// creation or outreach, so existing scores,
+	// contacts, leads, conversations and messages are
+	// preserved untouched. Absent means the legacy
+	// full workflow (new prospect); a present value
+	// must be a real boolean.
+	if (
+		array_key_exists("research_only", $input) &&
+		!is_bool($input["research_only"])
+	) {
+		throw new InvalidArgumentException(
+			"Invalid research_only flag."
+		);
+	}
+
+	$researchOnly =
+		($input["research_only"] ?? false) === true;
+
 	if ($salesCompanyId <= 0) {
 		throw new InvalidArgumentException(
 			"Invalid sales company ID."
@@ -128,12 +148,39 @@ try {
 		);
 	}
 
-	$service->markResearching(
-		$salesCompanyId
-	);
+	// Atomic claim: a second concurrent request for
+	// the same company is rejected here, before any
+	// status change, so it cannot mark the running
+	// research as failed or duplicate downstream
+	// records. Re-running a COMPLETED, FAILED or
+	// INSUFFICIENT_EVIDENCE prospect claims the same
+	// row; no new prospect is created.
+	if (
+		!$service->claimResearchRun(
+			$salesCompanyId
+		)
+	) {
+		throw new RuntimeException(
+			"Company research is already in progress for this company."
+		);
+	}
 
 
 	try {
+		// Re-read after the claim so manual identity
+		// corrections and historical evidence saved
+		// since the first read are the ones preserved
+		// by completeResearch().
+		$company = $repository->findById(
+			$salesCompanyId
+		);
+
+		if ($company === null) {
+			throw new RuntimeException(
+				"Sales company not found."
+			);
+		}
+
 		$client = new AiSalesAgentClient();
 
 		$research = $client->researchCompany(
@@ -174,7 +221,10 @@ try {
 		// Insufficient evidence never starts the
 		// qualification, contact, lead or outreach chain;
 		// prior scores and contacts stay untouched.
+		// Research-only re-runs skip the chain for every
+		// outcome, including COMPLETED.
 		if (
+			!$researchOnly &&
 			$researchOutcome !==
 				"INSUFFICIENT_EVIDENCE"
 		) {
@@ -575,6 +625,7 @@ try {
 		"data" =>
 			[
 				"sales_company_id" => $salesCompanyId,
+				"research_only" => $researchOnly,
 				"research_outcome" => $researchOutcome,
 				"research" => $research,
                 "qualification" => $qualification,

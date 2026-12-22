@@ -61,6 +61,11 @@ try {
 		"attempted_at" => tr("ai_sales_attempted_at", "attempted_at"),
 		"manually_verified" => tr("ai_sales_manually_verified", "manually_verified"),
 		"no_identity_changes" => tr("ai_sales_no_identity_changes", "no_identity_changes"),
+		"rerun_research" => tr("ai_sales_rerun_research", "rerun_research"),
+		"retry_research" => tr("ai_sales_retry_research", "retry_research"),
+		"start_research" => tr("ai_sales_start_research", "start_research"),
+		"researching" => tr("ai_sales_researching", "researching"),
+		"research_failed" => tr("ai_sales_research_failed", "research_failed"),
 		"cancel" => tr("ai_sales_cancel", "cancel")
 		]
 	];

@@ -64,7 +64,11 @@ const context = {
 				strength_external: 'External source',
 				state_verified: 'Verified',
 				state_inferred: 'Inferred',
-				state_unknown: 'Unknown'
+				state_unknown: 'Unknown',
+				rerun_research: 'Re-run research',
+				retry_research: 'Retry research',
+				start_research: 'Start research',
+				researching: 'Researching...'
 			}
 		}),
 		text: async () => '{}'
@@ -355,6 +359,62 @@ vm.runInContext(
 	);
 	assert(mergedHtml.includes('About X'));
 	assert(mergedHtml.includes('Dominican Republic'));
+
+	// Re-run control: a COMPLETED existing prospect
+	// can re-run research (research-only), FAILED and
+	// INSUFFICIENT_EVIDENCE retry research-only,
+	// PENDING starts the full workflow, and a run in
+	// progress renders the control disabled.
+	assert(completedHtml.includes('Re-run research'));
+	assert(
+		completedHtml.includes(
+			'data-research-company-id="77"'
+		)
+	);
+	assert(
+		completedHtml.includes('data-research-only="1"')
+	);
+	assert(!completedHtml.includes('disabled'));
+
+	assert(insufficientHtml.includes('Retry research'));
+	assert(
+		insufficientHtml.includes(
+			'data-research-only="1"'
+		)
+	);
+
+	const failedHtml = render({
+		sales_company_id: 80,
+		company_name: 'Onelux',
+		research_status: 'FAILED',
+		manually_verified_fields: '[]',
+		research_sources: '[]',
+		research_evidence: '{}'
+	});
+	assert(failedHtml.includes('Retry research'));
+	assert(failedHtml.includes('data-research-only="1"'));
+
+	const pendingHtml = render({
+		sales_company_id: 81,
+		company_name: 'New Prospect',
+		research_status: 'PENDING',
+		manually_verified_fields: '[]',
+		research_sources: '[]',
+		research_evidence: '{}'
+	});
+	assert(pendingHtml.includes('Start research'));
+	assert(!pendingHtml.includes('data-research-only'));
+
+	const researchingHtml = render({
+		sales_company_id: 82,
+		company_name: 'Rodasi',
+		research_status: 'RESEARCHING',
+		manually_verified_fields: '[]',
+		research_sources: '[]',
+		research_evidence: '{}'
+	});
+	assert(researchingHtml.includes('Researching...'));
+	assert(researchingHtml.includes('disabled'));
 
 	console.log('AiSalesResearchIdentityTest: OK');
 })().catch(error => {

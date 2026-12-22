@@ -122,6 +122,10 @@ window.loadAiSales = async function () {
 
 	const salesContactsCache = new Map();
 
+	// Companies with a research request in flight in
+	// this view; a second click cannot start another.
+	const researchInFlight = new Set();
+
 	let activeDiscoveryJobId = null;
 	let discoveryPollingPromise = null;
 	let discoverySubmitting = false;
@@ -1388,7 +1392,8 @@ window.loadAiSales = async function () {
 
 
 	async function researchProspect(
-		salesCompanyId
+		salesCompanyId,
+		researchOnly = false
 	) {
 		const response =
 			await fetch(
@@ -1408,7 +1413,10 @@ window.loadAiSales = async function () {
 						JSON.stringify(
 							{
 								sales_company_id:
-									salesCompanyId
+									salesCompanyId,
+
+								research_only:
+									researchOnly === true
 							}
 						)
 				}
@@ -2842,6 +2850,79 @@ window.loadAiSales = async function () {
 	}
 
 
+	// Re-run/retry/start control for the research card.
+	// COMPLETED, FAILED and INSUFFICIENT_EVIDENCE are
+	// existing prospects: their button re-runs research
+	// only, without automatically qualifying, searching
+	// contacts or creating leads/outreach again.
+	// PENDING keeps the full first-research workflow.
+	// While a run is in progress the control is
+	// rendered disabled; the server also rejects a
+	// concurrent run for the same company.
+	function renderResearchRunButton(
+		company,
+		status
+	) {
+		const salesCompanyId =
+			Number(
+				company.sales_company_id
+			);
+
+		if (status === 'RESEARCHING') {
+			return `
+				<button
+					type="button"
+					class="button-style-agree"
+					data-research-company-id="${salesCompanyId}"
+					data-research-only="1"
+					disabled
+				>
+					${escapeHtml(
+						researchTr(
+							'researching',
+							'Researching...'
+						)
+					)}
+				</button>
+			`;
+		}
+
+		const researchOnly =
+			status !== 'PENDING';
+
+		const label =
+			status === 'PENDING'
+				? researchTr(
+					'start_research',
+					'Start research'
+				)
+				: status === 'COMPLETED'
+					? researchTr(
+						'rerun_research',
+						'Re-run research'
+					)
+					: researchTr(
+						'retry_research',
+						'Retry research'
+					);
+
+		return `
+			<button
+				type="button"
+				class="button-style-agree"
+				data-research-company-id="${salesCompanyId}"
+				${
+					researchOnly
+						? 'data-research-only="1"'
+						: ''
+				}
+			>
+				${escapeHtml(label)}
+			</button>
+		`;
+	}
+
+
 	// Test hook, same pattern as __aiSalesGeneratingHtml.
 	window.__aiSalesRenderCompanyResearch =
 		company => renderCompanyResearch(company);
@@ -2891,6 +2972,8 @@ window.loadAiSales = async function () {
 							</p>
 						</div>
 					</div>
+
+					${renderResearchRunButton(company, status)}
 				</section>
 			`;
 		}
@@ -2918,17 +3001,7 @@ window.loadAiSales = async function () {
 
 					${renderManualIdentityCorrection(company)}
 
-					<button
-						type="button"
-						class="button-style-agree"
-						data-research-company-id="${
-							Number(
-								company.sales_company_id
-							)
-						}"
-					>
-						Retry research
-					</button>
+					${renderResearchRunButton(company, status)}
 				</section>
 			`;
 		}
@@ -2987,17 +3060,7 @@ window.loadAiSales = async function () {
 
 					${renderManualIdentityCorrection(company)}
 
-					<button
-						type="button"
-						class="button-style-agree"
-						data-research-company-id="${
-							Number(
-								company.sales_company_id
-							)
-						}"
-					>
-						Retry research
-					</button>
+					${renderResearchRunButton(company, status)}
 				</section>
 			`;
 		}
@@ -3025,17 +3088,7 @@ window.loadAiSales = async function () {
 
 					${renderManualIdentityCorrection(company)}
 
-					<button
-						type="button"
-						class="button-style-agree"
-						data-research-company-id="${
-							Number(
-								company.sales_company_id
-							)
-						}"
-					>
-						Start research
-					</button>
+					${renderResearchRunButton(company, status)}
 				</section>
 			`;
 		}
@@ -3135,6 +3188,8 @@ window.loadAiSales = async function () {
 				${renderResearchSources(company)}
 
 				${renderManualIdentityCorrection(company)}
+
+				${renderResearchRunButton(company, status)}
 
 				${
 					company.researched_at
@@ -3805,16 +3860,33 @@ window.loadAiSales = async function () {
 							.researchCompanyId
 					);
 
-				if (salesCompanyId <= 0) {
+				const researchOnly =
+					researchButton
+						.dataset
+						.researchOnly === '1';
+
+				if (
+					salesCompanyId <= 0 ||
+					researchButton.disabled ||
+					researchInFlight.has(
+						salesCompanyId
+					)
+				) {
 					return;
 				}
 
+				researchInFlight.add(
+					salesCompanyId
+				);
 
 				researchButton.disabled =
 					true;
 
 				researchButton.textContent =
-					'Researching...';
+					researchTr(
+						'researching',
+						'Researching...'
+					);
 
 
 				const researchContainer =
@@ -3850,7 +3922,8 @@ window.loadAiSales = async function () {
 				try {
 					const researchResult =
 						await researchProspect(
-							salesCompanyId
+							salesCompanyId,
+							researchOnly
 						);
 
 					if (
@@ -3882,7 +3955,18 @@ window.loadAiSales = async function () {
 						error
 					);
 
+					alert(
+						researchTr(
+							'research_failed',
+							'Company research could not be completed.'
+						)
+					);
+
 					await refreshCompanyDetails(
+						salesCompanyId
+					);
+				} finally {
+					researchInFlight.delete(
 						salesCompanyId
 					);
 				}

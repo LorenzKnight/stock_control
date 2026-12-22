@@ -790,6 +790,305 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 	}
 
+	public function testResearchRerunClaimIsExclusiveAndPreservesExistingRecords(): void
+	{
+		$evidence = json_encode([
+			'claims' => [],
+			'unknowns' => [],
+			'evidence' => [],
+			'identity_fields' => [
+				[
+					'field' => 'city',
+					'value' => 'Santo Domingo',
+					'state' => 'verified',
+					'strength' => 'manual',
+					'source_indexes' => [],
+					'source_urls' => []
+				]
+			]
+		]);
+
+		$insert = pg_query_params(
+			self::$connection,
+			"INSERT INTO sales_companies (
+				company_name, domain, city,
+				verified_name, ai_researched,
+				research_status, research_summary,
+				research_evidence,
+				manually_verified_fields,
+				qualification_status,
+				qualification_score,
+				qualification_level,
+				contact_search_status
+			) VALUES (
+				'Rodasi', 'rodasi.net',
+				'Santo Domingo', 'Rodasi, S.R.L.',
+				TRUE, 'COMPLETED', 'Old summary.',
+				$1::jsonb, '[\"city\"]'::jsonb,
+				'COMPLETED', 73, 'HIGH', 'COMPLETED'
+			) RETURNING sales_company_id",
+			[$evidence]
+		);
+		$this->assertNotFalse($insert);
+		$companyId =
+			(int)pg_fetch_result($insert, 0, 0);
+
+		$contactId = $this->insertReturningId(
+			'INSERT INTO sales_contacts ' .
+			'(sales_company_id, email) VALUES (' .
+			$companyId .
+			", 'info@rodasi.net') " .
+			'RETURNING sales_contact_id'
+		);
+
+		$leadId = $this->insertReturningId(
+			'INSERT INTO sales_leads ' .
+			'(sales_company_id, primary_contact_id, ' .
+			'score) VALUES (' .
+			$companyId . ', ' . $contactId .
+			', 73) RETURNING sales_lead_id'
+		);
+
+		$conversationId = $this->insertReturningId(
+			'INSERT INTO sales_conversations ' .
+			'(sales_lead_id, sales_contact_id) ' .
+			'VALUES (' . $leadId . ', ' .
+			$contactId .
+			') RETURNING conversation_id'
+		);
+
+		$this->insertReturningId(
+			'INSERT INTO sales_messages ' .
+			'(conversation_id, direction, ' .
+			'sender_type, message, status) VALUES (' .
+			$conversationId .
+			", 'OUTBOUND', 'USER', " .
+			"'Existing message.', 'SENT') " .
+			'RETURNING sales_message_id'
+		);
+
+		$service =
+			new \App\AiSales\SalesCompanyService(
+				new SalesCompanyRepository()
+			);
+
+		// The existing COMPLETED prospect claims for
+		// a re-run on the same row.
+		$this->assertTrue(
+			$service->claimResearchRun($companyId)
+		);
+
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT research_status ' .
+			'FROM sales_companies ' .
+			'WHERE sales_company_id = $1',
+			[$companyId]
+		));
+		$this->assertSame(
+			'RESEARCHING',
+			$row['research_status']
+		);
+
+		// A concurrent run for the same company,
+		// through an independent connection, is
+		// rejected and changes nothing.
+		$second = self::connect();
+
+		try {
+			$GLOBALS['sql'] = $second;
+
+			$this->assertFalse(
+				$service->claimResearchRun(
+					$companyId
+				)
+			);
+		} finally {
+			$GLOBALS['sql'] = self::$connection;
+			pg_close($second);
+		}
+
+		// A different company is not blocked, unless
+		// its downstream qualification stage is
+		// freshly in progress.
+		$otherId = $this->insertReturningId(
+			"INSERT INTO sales_companies " .
+			"(company_name, research_status, " .
+			"qualification_status, updated_at) " .
+			"VALUES ('Other', 'COMPLETED', " .
+			"'QUALIFYING', CURRENT_TIMESTAMP) " .
+			'RETURNING sales_company_id'
+		);
+
+		$this->assertFalse(
+			$service->claimResearchRun($otherId)
+		);
+
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_companies SET ' .
+			'updated_at = CURRENT_TIMESTAMP - ' .
+			"INTERVAL '6 minutes' " .
+			'WHERE sales_company_id = $1',
+			[$otherId]
+		);
+
+		$this->assertTrue(
+			$service->claimResearchRun($otherId)
+		);
+
+		// An abandoned RESEARCHING run (older than
+		// the five-minute recovery window, far above
+		// the 52-second workflow budget) can be
+		// claimed again instead of being stuck.
+		pg_query_params(
+			self::$connection,
+			'UPDATE sales_companies SET ' .
+			'updated_at = CURRENT_TIMESTAMP - ' .
+			"INTERVAL '6 minutes' " .
+			'WHERE sales_company_id = $1',
+			[$companyId]
+		);
+
+		$this->assertTrue(
+			$service->claimResearchRun($companyId)
+		);
+
+		// Research-only completion updates the
+		// research result while the manually
+		// verified city, score and every related
+		// record stay exactly as they were.
+		$company = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT * FROM sales_companies ' .
+			'WHERE sales_company_id = $1',
+			[$companyId]
+		));
+
+		$service->completeResearch(
+			$companyId,
+			$company,
+			[
+				'outcome' => 'COMPLETED',
+				'summary' => 'New verified summary.',
+				'verified_name' => 'Rodasi, S.R.L.',
+				'country' => 'Dominican Republic',
+				'country_code' => 'DO',
+				'city' => 'Panama City',
+				'sources' => [
+					'https://rodasi.net/'
+				],
+				'claims' => [],
+				'unknowns' => [],
+				'evidence' => [],
+				'identity_fields' => [
+					[
+						'field' => 'city',
+						'value' => 'Panama City',
+						'state' => 'inferred',
+						'strength' => 'inferred',
+						'source_indexes' => [],
+						'source_urls' => []
+					]
+				]
+			]
+		);
+
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT research_status, ' .
+			'research_summary, city, ' .
+			'qualification_status, ' .
+			'qualification_score, ' .
+			'qualification_level, ' .
+			'contact_search_status ' .
+			'FROM sales_companies ' .
+			'WHERE sales_company_id = $1',
+			[$companyId]
+		));
+
+		$this->assertSame(
+			'COMPLETED',
+			$row['research_status']
+		);
+		$this->assertSame(
+			'New verified summary.',
+			$row['research_summary']
+		);
+		$this->assertSame(
+			'Santo Domingo',
+			$row['city']
+		);
+		$this->assertSame(
+			'COMPLETED',
+			$row['qualification_status']
+		);
+		$this->assertSame(
+			'73',
+			(string)$row['qualification_score']
+		);
+		$this->assertSame(
+			'HIGH',
+			$row['qualification_level']
+		);
+		$this->assertSame(
+			'COMPLETED',
+			$row['contact_search_status']
+		);
+
+		foreach (
+			[
+				'sales_contacts',
+				'sales_leads',
+				'sales_conversations',
+				'sales_messages'
+			] as $table
+		) {
+			$count = pg_fetch_result(
+				pg_query(
+					self::$connection,
+					'SELECT COUNT(*) FROM ' . $table
+				),
+				0,
+				0
+			);
+
+			$this->assertSame(
+				'1',
+				(string)$count,
+				$table . ' must not be duplicated'
+			);
+		}
+
+		$message = pg_fetch_result(
+			pg_query(
+				self::$connection,
+				'SELECT message FROM sales_messages'
+			),
+			0,
+			0
+		);
+		$this->assertSame(
+			'Existing message.',
+			$message
+		);
+
+		$companies = pg_fetch_result(
+			pg_query(
+				self::$connection,
+				"SELECT COUNT(*) FROM sales_companies " .
+				"WHERE domain = 'rodasi.net'"
+			),
+			0,
+			0
+		);
+		$this->assertSame(
+			'1',
+			(string)$companies
+		);
+	}
+
+
 	public function testMigration001UpgradesPreP1SchemaAndIsIdempotent(): void
 	{
 		$migration = file_get_contents(

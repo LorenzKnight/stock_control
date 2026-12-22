@@ -246,6 +246,77 @@ class SalesCompanyRepository
 	}
 
 
+	/**
+	 * Atomically claim a company for a research run.
+	 *
+	 * One UPDATE moves the company to RESEARCHING only
+	 * when no fresh research run is in progress, so two
+	 * concurrent requests for the same company cannot
+	 * both start research (and the downstream chain in
+	 * the full workflow) and create duplicates. A
+	 * RESEARCHING row whose updated_at is older than
+	 * five minutes is an abandoned run: the whole
+	 * synchronous workflow budget is 52 seconds, so a
+	 * live run can never look that old, and claiming it
+	 * again is the recovery path after a crash. A
+	 * fresh QUALIFYING/SEARCHING downstream stage of
+	 * the full workflow also blocks the claim, so a
+	 * re-run cannot interleave with it. The
+	 * claim stamps updated_at with the database clock,
+	 * the same clock the staleness check compares
+	 * against. Returns false when another run holds
+	 * the company; the caller must not touch its
+	 * status in that case.
+	 */
+	public function claimResearch(
+		int $salesCompanyId
+	): bool {
+		if ($salesCompanyId <= 0) {
+			throw new \InvalidArgumentException(
+				"Invalid sales company ID."
+			);
+		}
+
+		global $sql;
+
+		if (!$sql) {
+			$sql = \get_pg_connection();
+		}
+
+		$result = pg_query_params(
+			$sql,
+			"UPDATE sales_companies
+			SET research_status = 'RESEARCHING',
+				updated_at = CURRENT_TIMESTAMP
+			WHERE sales_company_id = $1
+			AND (
+				(
+					research_status IS DISTINCT FROM
+						'RESEARCHING'
+					AND qualification_status
+						IS DISTINCT FROM 'QUALIFYING'
+					AND contact_search_status
+						IS DISTINCT FROM 'SEARCHING'
+				)
+				OR updated_at IS NULL
+				OR updated_at <
+					CURRENT_TIMESTAMP -
+						INTERVAL '5 minutes'
+			)
+			RETURNING sales_company_id",
+			[$salesCompanyId]
+		);
+
+		if ($result === false) {
+			throw new \RuntimeException(
+				"Could not claim company research."
+			);
+		}
+
+		return pg_num_rows($result) === 1;
+	}
+
+
 	public function updateResearch(
 		int $salesCompanyId,
 		array $data
