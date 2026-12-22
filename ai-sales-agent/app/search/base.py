@@ -20,5 +20,10 @@ class CompanySearchProvider(ABC):
         self,
         query: str,
         limit: int,
+        timeout_seconds: float | None = None,
     ) -> list[SearchResult]:
+        """``timeout_seconds`` is one global budget for the whole call,
+        retries included: attempts and backoff draw on it and never
+        multiply it.  ``None`` keeps the provider's own bounded default.
+        """
         pass

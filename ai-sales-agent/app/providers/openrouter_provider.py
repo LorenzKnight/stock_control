@@ -1,6 +1,8 @@
 import asyncio
 import logging
 import os
+import time
+from typing import Callable
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
 
@@ -20,7 +22,14 @@ logger = logging.getLogger(__name__)
 
 class OpenRouterProvider(AIProvider):
 
-    def __init__(self) -> None:
+    # Global default budget for one call, retries included (the SDK
+    # client timeout below is only a per-request backstop).
+    default_timeout_seconds = 25.0
+
+    def __init__(
+        self, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        self._clock = clock
         self.model = os.getenv(
             "OPENROUTER_MODEL",
             "openrouter/free",
@@ -44,10 +53,35 @@ class OpenRouterProvider(AIProvider):
         )
 
 
-    async def _create_completion(self, *, max_attempts=1, **kwargs):
+    async def _create_completion(
+        self, *, max_attempts=1, timeout_seconds=None, **kwargs
+    ):
+        # One global deadline for every attempt and backoff sleep:
+        # retries draw on the remaining budget, never multiply it.
+        clock = getattr(self, "_clock", time.monotonic)
+        budget = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else self.default_timeout_seconds
+        )
+        if budget <= 0:
+            raise RuntimeError("OpenRouter request timed out.")
+        deadline = clock() + budget
         for attempt in range(max_attempts):
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise RuntimeError("OpenRouter request timed out.")
             try:
-                return await self.client.chat.completions.create(**kwargs)
+                return await asyncio.wait_for(
+                    self.client.chat.completions.create(
+                        timeout=remaining, **kwargs
+                    ),
+                    timeout=remaining,
+                )
+            except (asyncio.TimeoutError, TimeoutError):
+                if deadline - clock() <= 0 or attempt == max_attempts - 1:
+                    raise RuntimeError("OpenRouter request timed out.") from None
+                logger.warning("OpenRouter attempt timed out; retrying")
             except (APIConnectionError, APITimeoutError) as error:
                 if attempt == max_attempts - 1:
                     raise RuntimeError("OpenRouter request failed.") from None
@@ -56,7 +90,10 @@ class OpenRouterProvider(AIProvider):
                 if error.status_code not in (408, 409, 429, 500, 502, 503, 504) or attempt == max_attempts - 1:
                     raise RuntimeError(f"OpenRouter returned HTTP {error.status_code}.") from None
                 logger.warning("OpenRouter HTTP %s; retrying", error.status_code)
-            await asyncio.sleep(0.5 * (attempt + 1))
+            backoff = 0.5 * (attempt + 1)
+            if deadline - clock() <= backoff:
+                raise RuntimeError("OpenRouter request timed out.")
+            await asyncio.sleep(backoff)
 
     async def generate_reply(
         self,
@@ -131,11 +168,13 @@ class OpenRouterProvider(AIProvider):
         instructions: str,
         user_input: str,
         response_model: type[T],
+        timeout_seconds: float | None = None,
     ) -> AIStructuredResult[T]:
 
         response = (
             await self._create_completion(
                 max_attempts=2,
+                timeout_seconds=timeout_seconds,
                 model=self.model,
                 messages=[
                     {

@@ -47,5 +47,10 @@ class AIProvider(ABC):
         instructions: str,
         user_input: str,
         response_model: type[T],
+        timeout_seconds: float | None = None,
     ) -> AIStructuredResult[T]:
+        """``timeout_seconds`` is one global budget for the whole call,
+        retries included: attempts and backoff draw on it and never
+        multiply it.  ``None`` keeps the provider's own bounded default.
+        """
         pass

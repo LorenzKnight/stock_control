@@ -1,6 +1,6 @@
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class SalesAgentRequest(BaseModel):
@@ -132,39 +132,375 @@ class CompanyResearchRequest(BaseModel):
 
     market: str | None = None
     country: str | None = None
+    country_code: str | None = None
     city: str | None = None
     industry: str | None = None
     language: str | None = None
+    verified_name: str | None = None
+    business_activity: str | None = None
+    identity_source: str | None = None
+    manually_verified_fields: list[str] = Field(
+        default_factory=list
+    )
+
+
+ResearchStatus = Literal[
+    "verified",
+    "insufficient_evidence",
+]
+
+ResearchOutcome = Literal[
+    "VERIFIED",
+    "INSUFFICIENT_EVIDENCE",
+]
+
+ClaimStatus = Literal[
+    "verified",
+    "inferred",
+    "unknown",
+]
+
+
+ClaimStrength = Literal[
+    "official",
+    "external",
+    "manual",
+    "none",
+]
+
+
+class CompanyResearchClaim(BaseModel):
+    """One factual claim with its epistemic status and evidence sources.
+
+    ``field`` names what the claim is about (an identity field such as
+    ``verified_name`` or ``general``).  ``source_indexes`` refer to the
+    evidence list supplied to the model (analysis) or returned in
+    ``evidence`` (response); in a response ``source_urls`` carries the
+    same sources resolved to URLs (``source_url`` is the first one, for
+    consumers that keep a single URL) so the claim-to-source mapping
+    survives consumers that drop indexes.  A ``verified`` or
+    ``inferred`` claim must cite at least one source; an ``unknown``
+    claim records something that could not be established and cites
+    none.  ``strength`` is ``official`` when any cited source is the
+    official website, ``external`` when only corroborated external
+    sources support it, ``manual`` for human-verified data and ``none``
+    for unknown claims.
+    """
+
+    field: str = "general"
+
+    text: str = Field(
+        min_length=1
+    )
+
+    status: ClaimStatus = "unknown"
+
+    strength: ClaimStrength = "none"
+
+    source_indexes: list[int] = Field(
+        default_factory=list
+    )
+
+    source_urls: list[str] = Field(
+        default_factory=list
+    )
+
+    source_url: str | None = None
+
+
+class CompanyResearchEvidence(BaseModel):
+    """Metadata for one accepted evidence source (never fabricated).
+
+    ``index`` is the stable position claims cite via ``source_indexes``;
+    ``url``/``source_url`` (same value, both spellings consumers use),
+    ``domain``, ``source_type``, ``page_kind``, ``retrieved``,
+    ``corroborated``, ``title`` and ``strength`` (``official`` for the
+    company's own website/domain, ``external`` otherwise) describe the
+    source without exposing its full text.
+    """
+
+    index: int = Field(
+        ge=0
+    )
+
+    url: str
+
+    source_url: str | None = None
+
+    domain: str | None = None
+
+    # official_website | official_search_result | external_search_result
+    source_type: str
+
+    strength: Literal["official", "external"] = "external"
+
+    title: str | None = None
+
+    # homepage | about | contact | search_result
+    page_kind: str | None = None
+
+    retrieved: bool = False
+
+    corroborated: bool = False
+
+    @model_validator(mode="after")
+    def _fill_aliases(self) -> "CompanyResearchEvidence":
+        if not self.source_url:
+            self.source_url = self.url
+        if not self.domain:
+            host = self.url.split("://", 1)[-1].split("/", 1)[0]
+            host = host.rsplit("@", 1)[-1].split(":", 1)[0].strip("[]").lower()
+            self.domain = host or None
+        if self.source_type.startswith("official"):
+            self.strength = "official"
+        return self
+
+
+class CompanyResearchIdentityField(BaseModel):
+    """State of one identity field in a research response.
+
+    ``status`` distinguishes ``verified`` (directly supported by cited
+    evidence, or human-verified), ``inferred`` (derived from verified
+    data, e.g. a country code derived from a verified country) and
+    ``unknown`` (value is null, nothing is cited).  ``strength``
+    distinguishes ``official`` evidence, corroborated ``external``
+    evidence, ``manual`` human verification and ``none``.
+    """
+
+    field: str
+
+    value: str | None = None
+
+    status: ClaimStatus = "unknown"
+
+    strength: ClaimStrength = "none"
+
+    source_indexes: list[int] = Field(
+        default_factory=list
+    )
+
+    source_urls: list[str] = Field(
+        default_factory=list
+    )
+
+
+def _clean_optional_text(value: Any) -> Any:
+    if isinstance(value, str):
+        cleaned = " ".join(value.split())
+        return cleaned or None
+    return value
+
+
+def _clean_country_code(value: Any) -> Any:
+    if isinstance(value, str):
+        cleaned = value.strip().upper()
+        if len(cleaned) == 2 and cleaned.isalpha():
+            return cleaned
+        return None
+    return value
 
 
 class CompanyResearchAnalysis(BaseModel):
-    summary: str = Field(
-        min_length=1
-    )
+    """Structured LLM output for verified company research.
+
+    Backward compatible with the previous shape: old payloads carrying only
+    ``summary``/``source_indexes`` still validate, and ``summary`` is now
+    nullable so insufficient evidence is explicit instead of fabricated.
+    """
+
+    status: ResearchStatus = "insufficient_evidence"
+
+    outcome: ResearchOutcome = "INSUFFICIENT_EVIDENCE"
+
+    summary: str | None = None
+
+    description: str | None = None
 
     inventory_context: str | None = None
+
+    verified_name: str | None = None
+
+    verified_country: str | None = None
+
+    verified_country_code: str | None = None
+
+    verified_city: str | None = None
+
+    verified_activity: str | None = None
 
     city: str | None = None
     industry: str | None = None
     language: str | None = None
 
-    source_indexes: list[int] = Field(
-        min_length=1
+    claims: list[CompanyResearchClaim] = Field(
+        default_factory=list
     )
+
+    unknowns: list[str] = Field(
+        default_factory=list
+    )
+
+    source_indexes: list[int] = Field(
+        default_factory=list
+    )
+
+    @field_validator(
+        "summary",
+        "description",
+        "inventory_context",
+        "verified_name",
+        "verified_country",
+        "verified_city",
+        "verified_activity",
+        "city",
+        "industry",
+        "language",
+        mode="before",
+    )
+    @classmethod
+    def _strip_text(cls, value: Any) -> Any:
+        return _clean_optional_text(value)
+
+    @field_validator("verified_country_code", mode="before")
+    @classmethod
+    def _normalise_country_code(cls, value: Any) -> Any:
+        return _clean_country_code(value)
+
+    @model_validator(mode="after")
+    def _derive_status_from_summary(self) -> "CompanyResearchAnalysis":
+        # Backward compatibility: pre-existing payloads carry a summary
+        # without status/outcome.  A summary implies a verified proposal
+        # (still subject to deterministic evidence validation); explicit
+        # insufficient evidence must carry summary=null.
+        if self.summary and self.status == "insufficient_evidence":
+            self.status = "verified"
+            self.outcome = "VERIFIED"
+        elif not self.summary:
+            self.status = "insufficient_evidence"
+            self.outcome = "INSUFFICIENT_EVIDENCE"
+        return self
 
 
 class CompanyResearchResponse(BaseModel):
-    summary: str
+    """Verified research result.
+
+    ``summary`` is nullable: when ``status`` is ``insufficient_evidence``
+    (``outcome`` ``INSUFFICIENT_EVIDENCE``) summary/description are null and
+    ``sources`` is empty rather than invented.  Legacy fields (``city``,
+    ``industry``, ``language``, ``sources``, ``model``) are preserved.
+    """
+
+    status: ResearchStatus = "insufficient_evidence"
+
+    outcome: ResearchOutcome = "INSUFFICIENT_EVIDENCE"
+
+    summary: str | None = None
+
+    description: str | None = None
 
     inventory_context: str | None = None
+
+    verified_name: str | None = None
+
+    verified_country: str | None = None
+
+    verified_country_code: str | None = None
+
+    verified_city: str | None = None
+
+    verified_activity: str | None = None
+
+    # Mirror of verified_activity under the name persistence uses.
+    business_activity: str | None = None
+
+    # MANUAL | VERIFIED | INFERRED | None (no identity established).
+    identity_source: str | None = None
+
+    # Per-field verified/inferred/unknown state with official/external/
+    # manual strength and claim-to-source indexes + URLs.  Always
+    # present, including for INSUFFICIENT_EVIDENCE (fields unknown or
+    # manual, never silently absent).
+    identity_fields: list[CompanyResearchIdentityField] = Field(
+        default_factory=list
+    )
+
+    # Convenience mirrors of the verified geo fields for existing consumers.
+    country: str | None = None
+
+    country_code: str | None = None
 
     city: str | None = None
     industry: str | None = None
     language: str | None = None
 
-    sources: list[str]
+    claims: list[CompanyResearchClaim] = Field(
+        default_factory=list
+    )
 
-    model: str
+    unknowns: list[str] = Field(
+        default_factory=list
+    )
+
+    evidence: list[CompanyResearchEvidence] = Field(
+        default_factory=list
+    )
+
+    sources: list[str] = Field(
+        default_factory=list
+    )
+
+    rejected_source_count: int = Field(
+        default=0,
+        ge=0,
+    )
+
+    retrieval_failures: list[str] = Field(
+        default_factory=list
+    )
+
+    model: str = ""
+
+    @field_validator(
+        "summary",
+        "description",
+        "inventory_context",
+        "verified_name",
+        "verified_country",
+        "verified_city",
+        "verified_activity",
+        "business_activity",
+        "country",
+        "city",
+        "industry",
+        "language",
+        mode="before",
+    )
+    @classmethod
+    def _strip_text(cls, value: Any) -> Any:
+        return _clean_optional_text(value)
+
+    @field_validator(
+        "verified_country_code",
+        "country_code",
+        mode="before",
+    )
+    @classmethod
+    def _normalise_country_code(cls, value: Any) -> Any:
+        return _clean_country_code(value)
+
+    @model_validator(mode="after")
+    def _enforce_summary_status_invariant(self) -> "CompanyResearchResponse":
+        # A summary exists only for verified research; insufficient
+        # evidence always carries summary=null.  This also keeps legacy
+        # constructors (summary/sources/model only) coherent.
+        if self.summary:
+            self.status = "verified"
+            self.outcome = "VERIFIED"
+        else:
+            self.status = "insufficient_evidence"
+            self.outcome = "INSUFFICIENT_EVIDENCE"
+            self.description = None
+        return self
 
 
 class CompanyQualificationRequest(BaseModel):

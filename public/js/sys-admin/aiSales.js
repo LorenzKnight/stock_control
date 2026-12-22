@@ -1648,6 +1648,9 @@ window.loadAiSales = async function () {
 			case 'FAILED':
 				return 'bubble bubble-danger';
 
+			case 'INSUFFICIENT_EVIDENCE':
+				return 'bubble bubble-warning';
+
 			case 'PENDING':
 			default:
 				return 'bubble bubble-warning';
@@ -1692,6 +1695,1139 @@ window.loadAiSales = async function () {
 	}
 
 
+	function parseResearchEvidence(
+		company
+	) {
+		const empty = {
+			claims: [],
+			unknowns: [],
+			evidence: [],
+			identity_fields: [],
+			latest_attempt: null
+		};
+
+		let value =
+			company.research_evidence;
+
+		if (
+			typeof value === 'string' &&
+			value.trim() !== ''
+		) {
+			try {
+				value =
+					JSON.parse(
+						value
+					);
+
+			} catch (error) {
+				console.error(
+					'Could not parse research evidence:',
+					error
+				);
+
+				return empty;
+			}
+		}
+
+		if (
+			!value ||
+			typeof value !== 'object' ||
+			Array.isArray(value)
+		) {
+			return empty;
+		}
+
+		return {
+			claims:
+				Array.isArray(value.claims)
+					? value.claims
+					: [],
+
+			unknowns:
+				Array.isArray(value.unknowns)
+					? value.unknowns
+					: [],
+
+			evidence:
+				Array.isArray(value.evidence)
+					? value.evidence
+					: [],
+
+			identity_fields:
+				Array.isArray(value.identity_fields)
+					? value.identity_fields
+					: [],
+
+			latest_attempt:
+				value.latest_attempt &&
+				typeof value.latest_attempt === 'object' &&
+				!Array.isArray(value.latest_attempt)
+					? value.latest_attempt
+					: null
+		};
+	}
+
+
+	function safeResearchSourceUrl(
+		value
+	) {
+		if (typeof value !== 'string') {
+			return null;
+		}
+
+		try {
+			const url =
+				new URL(
+					value.trim()
+				);
+
+			if (
+				url.protocol !== 'http:' &&
+				url.protocol !== 'https:'
+			) {
+				return null;
+			}
+
+			return url.href;
+
+		} catch (error) {
+			return null;
+		}
+	}
+
+
+	function researchSourceDomain(
+		value
+	) {
+		const safeUrl =
+			safeResearchSourceUrl(
+				value
+			);
+
+		if (!safeUrl) {
+			return null;
+		}
+
+		try {
+			return new URL(
+				safeUrl
+			).hostname;
+
+		} catch (error) {
+			return null;
+		}
+	}
+
+
+	function renderResearchSourceLink(
+		value
+	) {
+		const safeUrl =
+			safeResearchSourceUrl(
+				value
+			);
+
+		const domain =
+			researchSourceDomain(
+				value
+			);
+
+		if (!safeUrl || !domain) {
+			return '';
+		}
+
+		return `
+			<a
+				href="${escapeHtml(safeUrl)}"
+				target="_blank"
+				rel="noopener noreferrer"
+			>
+				${escapeHtml(domain)}
+			</a>
+		`;
+	}
+
+
+	function renderResearchClaims(
+		company
+	) {
+		const researchEvidence =
+			parseResearchEvidence(
+				company
+			);
+
+		const groups = [
+			{
+				status: 'verified',
+				label: 'Verified'
+			},
+			{
+				status: 'inferred',
+				label: 'Inferred'
+			},
+			{
+				status: 'unknown',
+				label: 'Unknown'
+			}
+		];
+
+		const sections =
+			groups.map(
+				group => {
+					const claims =
+						researchEvidence.claims.filter(
+							claim =>
+								claim &&
+								typeof claim === 'object' &&
+								String(
+									claim.status || 'inferred'
+								).toLowerCase() ===
+									group.status
+						);
+
+					const items =
+						claims.map(
+							claim => {
+								const field =
+									claim.field
+										? `${escapeHtml(claim.field)}: `
+										: '';
+
+								const text =
+									escapeHtml(
+										claim.text ||
+										claim.value ||
+										''
+									);
+
+							const claimSourceUrls =
+								Array.isArray(claim.source_urls) &&
+								claim.source_urls.length > 0
+									? claim.source_urls
+									: [
+										claim.source_url ||
+										claim.url
+									];
+
+							const sourceLink =
+								[...new Set(claimSourceUrls)]
+									.map(
+										url =>
+											renderResearchSourceLink(
+												url
+											)
+									)
+									.filter(Boolean)
+									.join(' ');
+
+								return `
+									<li>
+										${field}${text}
+										${sourceLink}
+									</li>
+								`;
+							}
+						);
+
+					if (
+						group.status === 'unknown'
+					) {
+						researchEvidence.unknowns.forEach(
+							unknown => {
+								const text =
+									typeof unknown === 'string'
+										? unknown
+										: (
+											unknown &&
+											typeof unknown === 'object'
+												? (
+													unknown.text ||
+													unknown.field ||
+													''
+												)
+												: ''
+										);
+
+								if (text) {
+									items.push(
+										`<li>${escapeHtml(text)}</li>`
+									);
+								}
+							}
+						);
+					}
+
+					if (items.length === 0) {
+						return '';
+					}
+
+					return `
+						<div class="ai-sales-research-claim-group">
+							<strong>
+								${group.label}
+							</strong>
+
+							<ul class="ai-sales-research-claim-list">
+								${items.join('')}
+							</ul>
+						</div>
+					`;
+				}
+			).filter(Boolean);
+
+		if (sections.length === 0) {
+			return '';
+		}
+
+		return `
+			<div class="ai-sales-research-claims">
+				${sections.join('')}
+			</div>
+		`;
+	}
+
+
+	function renderResearchSources(
+		company
+	) {
+		const sources =
+			parseResearchSources(
+				company.research_sources
+			);
+
+		const links =
+			sources
+				.map(
+					source =>
+						renderResearchSourceLink(
+							typeof source === 'string'
+								? source
+								: (
+									source &&
+									typeof source === 'object'
+										? (
+											source.url ||
+											source.source_url
+										)
+										: null
+								)
+						)
+				)
+				.filter(Boolean);
+
+		if (links.length === 0) {
+			return '';
+		}
+
+		return `
+			<div class="ai-sales-research-sources">
+				<strong>
+					Sources
+				</strong>
+
+				<div class="ai-sales-research-source-list">
+					${links.join('')}
+				</div>
+			</div>
+		`;
+	}
+
+
+	function researchTr(
+		key,
+		fallback
+	) {
+		const translations =
+			window.__aiSalesResearchTranslations || {};
+
+		return translations[key] || fallback;
+	}
+
+
+	function rememberResearchTranslations(
+		data
+	) {
+		if (
+			data &&
+			data.translations &&
+			typeof data.translations === 'object'
+		) {
+			window.__aiSalesResearchTranslations =
+				data.translations;
+		}
+	}
+
+
+	const RESEARCH_IDENTITY_FIELDS = [
+		'verified_name',
+		'country',
+		'country_code',
+		'city',
+		'industry',
+		'business_activity',
+		'language',
+		'description'
+	];
+
+
+	function researchIdentityFieldLabel(
+		field
+	) {
+		const fallbacks = {
+			verified_name: 'Verified name',
+			country: 'Country',
+			country_code: 'Country code',
+			city: 'City',
+			industry: 'Industry',
+			business_activity: 'Business activity',
+			language: 'Language',
+			description: 'Description'
+		};
+
+		return researchTr(
+			`field_${field}`,
+			fallbacks[field] || field
+		);
+	}
+
+
+	// Per-field identity state: stored identity_fields when
+	// present, otherwise derived from the company columns
+	// (manual fields verified/manual, verified_name
+	// verified/external, other present values inferred,
+	// absent values unknown) so legacy rows stay
+	// distinguishable per field.
+	function researchIdentityFields(
+		company
+	) {
+		const researchEvidence =
+			parseResearchEvidence(
+				company
+			);
+
+		const stored = {};
+
+		researchEvidence.identity_fields.forEach(
+			entry => {
+				if (
+					entry &&
+					typeof entry === 'object' &&
+					RESEARCH_IDENTITY_FIELDS.includes(
+						entry.field
+					) &&
+					!stored[entry.field]
+				) {
+					stored[entry.field] = entry;
+				}
+			}
+		);
+
+		let manualFields =
+			company.manually_verified_fields;
+
+		if (typeof manualFields === 'string') {
+			try {
+				manualFields =
+					JSON.parse(
+						manualFields
+					);
+
+			} catch (error) {
+				manualFields = [];
+			}
+		}
+
+		if (!Array.isArray(manualFields)) {
+			manualFields = [];
+		}
+
+		return RESEARCH_IDENTITY_FIELDS.map(
+			field => {
+				const columnValue =
+					company[field] || null;
+
+				if (
+					manualFields.includes(field) &&
+					columnValue
+				) {
+					return {
+						field,
+						value: columnValue,
+						state: 'verified',
+						strength: 'manual',
+						source_urls: []
+					};
+				}
+
+				const entry =
+					stored[field];
+
+				if (entry) {
+					return {
+						field,
+						value:
+							columnValue ||
+							entry.value ||
+							null,
+						state:
+							['verified', 'inferred', 'unknown']
+								.includes(entry.state)
+								? entry.state
+								: (
+									columnValue
+										? 'inferred'
+										: 'unknown'
+								),
+						strength:
+							[
+								'manual',
+								'official',
+								'external',
+								'inferred',
+								'unknown'
+							].includes(entry.strength)
+								? entry.strength
+								: 'unknown',
+						source_urls:
+							Array.isArray(entry.source_urls)
+								? entry.source_urls
+								: []
+					};
+				}
+
+				if (!columnValue) {
+					return {
+						field,
+						value: null,
+						state: 'unknown',
+						strength: 'unknown',
+						source_urls: []
+					};
+				}
+
+				return {
+					field,
+					value: columnValue,
+					state:
+						field === 'verified_name'
+							? 'verified'
+							: 'inferred',
+					strength:
+						field === 'verified_name'
+							? 'external'
+							: 'inferred',
+					source_urls: []
+				};
+			}
+		);
+	}
+
+
+	function renderResearchIdentityFields(
+		company
+	) {
+		const items =
+			researchIdentityFields(
+				company
+			).map(
+				entry => {
+					const stateLabel =
+						researchTr(
+							`state_${entry.state}`,
+							entry.state.charAt(0).toUpperCase() +
+								entry.state.slice(1)
+						);
+
+					const strengthLabel =
+						researchTr(
+							`strength_${entry.strength}`,
+							entry.strength.charAt(0).toUpperCase() +
+								entry.strength.slice(1)
+						);
+
+					const sourceLinks =
+						(entry.source_urls || [])
+							.map(
+								url =>
+									renderResearchSourceLink(
+										url
+									)
+							)
+							.filter(Boolean)
+							.join(' ');
+
+					return `
+						<li>
+							<strong>
+								${escapeHtml(
+									researchIdentityFieldLabel(
+										entry.field
+									)
+								)}:
+							</strong>
+							${escapeHtml(entry.value || '—')}
+							<span class="bubble bubble-neutral">
+								${escapeHtml(stateLabel)}
+								·
+								${escapeHtml(strengthLabel)}
+							</span>
+							${sourceLinks}
+						</li>
+					`;
+				}
+			);
+
+		return `
+			<div class="ai-sales-research-section">
+				<strong>
+					${escapeHtml(
+						researchTr(
+							'identity_fields',
+							'Identity fields'
+						)
+					)}
+				</strong>
+
+				<ul class="ai-sales-research-claim-list">
+					${items.join('')}
+				</ul>
+			</div>
+		`;
+	}
+
+
+	function renderResearchEvidenceList(
+		company
+	) {
+		const researchEvidence =
+			parseResearchEvidence(
+				company
+			);
+
+		const items =
+			researchEvidence.evidence
+				.filter(
+					entry =>
+						entry &&
+						typeof entry === 'object' &&
+						(entry.url || entry.source_url)
+				)
+				.map(
+					entry => {
+						const url =
+							entry.url ||
+							entry.source_url;
+
+						const safeUrl =
+							safeResearchSourceUrl(
+								url
+							);
+
+						if (!safeUrl) {
+							return '';
+						}
+
+						const label =
+							entry.title ||
+							researchSourceDomain(url) ||
+							url;
+
+						const meta = [
+							entry.source_type,
+							entry.page_kind,
+							entry.corroborated === true
+								? 'corroborated'
+								: null
+						].filter(Boolean);
+
+						return `
+							<li>
+								<a
+									href="${escapeHtml(safeUrl)}"
+									target="_blank"
+									rel="noopener noreferrer"
+								>
+									${escapeHtml(label)}
+								</a>
+								${
+									meta.length > 0
+										? `
+											<span class="bubble bubble-neutral">
+												${escapeHtml(meta.join(' · '))}
+											</span>
+										`
+										: ''
+								}
+							</li>
+						`;
+					}
+				)
+				.filter(Boolean);
+
+		if (items.length === 0) {
+			return '';
+		}
+
+		return `
+			<div class="ai-sales-research-section">
+				<ul class="ai-sales-research-claim-list">
+					${items.join('')}
+				</ul>
+			</div>
+		`;
+	}
+
+
+	// Latest insufficient attempt, shown next to the
+	// preserved previous evidence instead of replacing it.
+	function renderLatestResearchAttempt(
+		company
+	) {
+		const researchEvidence =
+			parseResearchEvidence(
+				company
+			);
+
+		const attempt =
+			researchEvidence.latest_attempt;
+
+		if (
+			!attempt ||
+			typeof attempt !== 'object'
+		) {
+			return '';
+		}
+
+		const hasPreviousVerified =
+			researchEvidence.identity_fields.some(
+				entry =>
+					entry &&
+					entry.state === 'verified' &&
+					entry.value
+			) ||
+			researchEvidence.claims.some(
+				claim =>
+					claim &&
+					String(
+						claim.status || ''
+					).toLowerCase() === 'verified'
+			);
+
+		// Without previous verified evidence the attempt
+		// already is the top-level evidence rendered by
+		// renderResearchClaims(); do not repeat it.
+		if (!hasPreviousVerified) {
+			return '';
+		}
+
+		const unknowns =
+			Array.isArray(attempt.unknowns)
+				? attempt.unknowns
+				: [];
+
+		const items =
+			unknowns
+				.map(
+					unknown => {
+						const text =
+							typeof unknown === 'string'
+								? unknown
+								: (
+									unknown &&
+									typeof unknown === 'object'
+										? (
+											unknown.text ||
+											unknown.field ||
+											''
+										)
+										: ''
+								);
+
+						return text
+							? `<li>${escapeHtml(text)}</li>`
+							: '';
+					}
+				)
+				.filter(Boolean);
+
+		return `
+			<div class="ai-sales-research-section">
+				<strong>
+					${escapeHtml(
+						researchTr(
+							'latest_attempt',
+							'Latest research attempt'
+						)
+					)}
+					${
+						attempt.attempted_at
+							? `
+								(${escapeHtml(
+									researchTr(
+										'attempted_at',
+										'Attempted'
+									)
+								)}
+								${escapeHtml(attempt.attempted_at)})
+							`
+							: ''
+					}
+				</strong>
+
+				${
+					items.length > 0
+						? `
+							<p>
+								${escapeHtml(
+									researchTr(
+										'latest_unknowns',
+										'Still unknown after the latest attempt'
+									)
+								)}
+							</p>
+
+							<ul class="ai-sales-research-claim-list">
+								${items.join('')}
+							</ul>
+						`
+						: ''
+				}
+			</div>
+		`;
+	}
+
+
+	function renderManualIdentityCorrection(
+		company
+	) {
+		const maxLengths = {
+			verified_name: 255,
+			country: 100,
+			country_code: 3,
+			city: 150,
+			industry: 150,
+			business_activity: 10000,
+			language: 10,
+			description: 10000
+		};
+
+		const inputs =
+			RESEARCH_IDENTITY_FIELDS.map(
+				field => {
+					const value =
+						company[field] || '';
+
+					const label =
+						researchIdentityFieldLabel(
+							field
+						);
+
+					const control =
+						field === 'business_activity' ||
+						field === 'description'
+							? `
+								<textarea
+									data-identity-field="${field}"
+									data-original="${escapeHtml(value)}"
+									maxlength="${maxLengths[field]}"
+									rows="2"
+								>${escapeHtml(value)}</textarea>
+							`
+							: `
+								<input
+									type="text"
+									data-identity-field="${field}"
+									data-original="${escapeHtml(value)}"
+									maxlength="${maxLengths[field]}"
+									value="${escapeHtml(value)}"
+								>
+							`;
+
+					return `
+						<label>
+							${escapeHtml(label)}
+							${control}
+						</label>
+					`;
+				}
+			).join('');
+
+		return `
+			<div class="ai-sales-research-section">
+				<button
+					type="button"
+					class="button-style-agree"
+					data-identity-correction-toggle
+				>
+					${escapeHtml(
+						researchTr(
+							'correct_identity',
+							'Correct identity manually'
+						)
+					)}
+				</button>
+
+				<div
+					data-identity-correction-form
+					hidden
+				>
+					<p class="ai-sales-research-message">
+						${escapeHtml(
+							researchTr(
+								'correct_identity_hint',
+								'Corrected fields become manually verified and research will not overwrite them.'
+							)
+						)}
+					</p>
+
+					${inputs}
+
+					<button
+						type="button"
+						class="button-style-agree"
+						data-identity-correction-save
+					>
+						${escapeHtml(
+							researchTr(
+								'save_correction',
+								'Save correction'
+							)
+						)}
+					</button>
+
+					<button
+						type="button"
+						data-identity-correction-cancel
+					>
+						${escapeHtml(
+							researchTr(
+								'cancel',
+								'Cancel'
+							)
+						)}
+					</button>
+				</div>
+			</div>
+		`;
+	}
+
+
+	function bindManualIdentityCorrection(
+		company
+	) {
+		const salesCompanyId =
+			Number(
+				company.sales_company_id
+			);
+
+		const container =
+			document.getElementById(
+				'ai-sales-company-research'
+			);
+
+		if (
+			!container ||
+			salesCompanyId <= 0
+		) {
+			return;
+		}
+
+		const toggle =
+			container.querySelector(
+				'[data-identity-correction-toggle]'
+			);
+
+		const form =
+			container.querySelector(
+				'[data-identity-correction-form]'
+			);
+
+		const saveButton =
+			container.querySelector(
+				'[data-identity-correction-save]'
+			);
+
+		const cancelButton =
+			container.querySelector(
+				'[data-identity-correction-cancel]'
+			);
+
+		if (
+			!toggle ||
+			!form ||
+			!saveButton ||
+			!cancelButton
+		) {
+			return;
+		}
+
+		const inputs =
+			[
+				...form.querySelectorAll(
+					'[data-identity-field]'
+				)
+			];
+
+		toggle.addEventListener(
+			'click',
+			() => {
+				form.hidden =
+					!form.hidden;
+			}
+		);
+
+		cancelButton.addEventListener(
+			'click',
+			() => {
+				inputs.forEach(
+					input => {
+						input.value =
+							input.dataset.original || '';
+					}
+				);
+
+				form.hidden = true;
+			}
+		);
+
+		saveButton.addEventListener(
+			'click',
+			async () => {
+				const fields = {};
+
+				inputs.forEach(
+					input => {
+						const value =
+							input.value.trim();
+
+						if (
+							value !== '' &&
+							value !==
+								(
+									input.dataset.original ||
+									''
+								).trim()
+						) {
+							fields[
+								input.dataset.identityField
+							] = value;
+						}
+					}
+				);
+
+				if (
+					Object.keys(fields).length === 0
+				) {
+					alert(
+						researchTr(
+							'no_identity_changes',
+							'No identity changes to save.'
+						)
+					);
+
+					return;
+				}
+
+				const originalText =
+					saveButton.textContent;
+
+				saveButton.disabled = true;
+				cancelButton.disabled = true;
+				toggle.disabled = true;
+				saveButton.textContent =
+					researchTr(
+						'saving',
+						'Saving...'
+					);
+
+				try {
+					const response =
+						await fetch(
+							'api/correct_sales_company_identity.php',
+							{
+								method: 'POST',
+
+								headers: {
+									'Accept':
+										'application/json',
+
+									'Content-Type':
+										'application/json'
+								},
+
+								body:
+									JSON.stringify(
+										{
+											sales_company_id:
+												salesCompanyId,
+
+											fields
+										}
+									)
+							}
+						);
+
+					const responseText =
+						await response.text();
+
+					let data;
+
+					try {
+						data =
+							JSON.parse(
+								responseText
+							);
+
+					} catch (error) {
+						throw new Error(
+							`Server returned HTTP ${response.status} instead of JSON.`
+						);
+					}
+
+					if (
+						!response.ok ||
+						!data.success
+					) {
+						throw new Error(
+							data.message ||
+							researchTr(
+								'correction_failed',
+								'Could not save the correction.'
+							)
+						);
+					}
+
+					await refreshCompanyDetails(
+						salesCompanyId
+					);
+
+				} catch (error) {
+					console.error(
+						'Error correcting company identity:',
+						error
+					);
+
+					alert(
+						error.message ||
+						researchTr(
+							'correction_failed',
+							'Could not save the correction.'
+						)
+					);
+
+					// Keep the typed correction visible
+					// so it can be fixed and retried.
+					saveButton.disabled = false;
+					cancelButton.disabled = false;
+					toggle.disabled = false;
+					saveButton.textContent =
+						originalText;
+				}
+			}
+		);
+	}
+
+
 	function stripHtmlTags(
 		value
 	) {
@@ -1704,6 +2840,11 @@ window.loadAiSales = async function () {
 			)
 			.trim();
 	}
+
+
+	// Test hook, same pattern as __aiSalesGeneratingHtml.
+	window.__aiSalesRenderCompanyResearch =
+		company => renderCompanyResearch(company);
 
 
 	function renderCompanyResearch(
@@ -1775,6 +2916,77 @@ window.loadAiSales = async function () {
 						Company research could not be completed.
 					</p>
 
+					${renderManualIdentityCorrection(company)}
+
+					<button
+						type="button"
+						class="button-style-agree"
+						data-research-company-id="${
+							Number(
+								company.sales_company_id
+							)
+						}"
+					>
+						Retry research
+					</button>
+				</section>
+			`;
+		}
+
+
+		if (status === 'INSUFFICIENT_EVIDENCE') {
+			return `
+				<section
+					class="ai-sales-card ai-sales-research-card"
+					id="ai-sales-company-research"
+				>
+					<div class="ai-sales-header">
+						<h3>
+							Company Research
+						</h3>
+
+						<span class="${getResearchStatusBubble(status)}">
+							INSUFFICIENT EVIDENCE
+						</span>
+					</div>
+
+					<p class="ai-sales-research-message">
+						Not enough verified evidence was found
+						to confirm this company's identity.
+						Qualification was not run and any
+						previous research was kept unchanged.
+					</p>
+
+					${
+						company.research_summary
+							? `
+								<div class="ai-sales-research-section">
+									<strong>
+										Previous summary
+									</strong>
+
+									<p>
+										${escapeHtml(
+											company.research_summary
+										)}
+									</p>
+								</div>
+							`
+							: ''
+					}
+
+					${renderResearchIdentityFields(company)}
+
+					${renderResearchClaims(company)}
+
+					${renderResearchEvidenceList(company)}
+
+					${renderResearchSources(company)}
+
+					${renderLatestResearchAttempt(company)}
+
+					${renderManualIdentityCorrection(company)}
+
 					<button
 						type="button"
 						class="button-style-agree"
@@ -1811,6 +3023,8 @@ window.loadAiSales = async function () {
 						Waiting for company research.
 					</p>
 
+					${renderManualIdentityCorrection(company)}
+
 					<button
 						type="button"
 						class="button-style-agree"
@@ -1825,12 +3039,6 @@ window.loadAiSales = async function () {
 				</section>
 			`;
 		}
-
-
-		const sources =
-			parseResearchSources(
-				company.research_sources
-			);
 
 
 		return `
@@ -1849,6 +3057,34 @@ window.loadAiSales = async function () {
 				</div>
 
 				<div class="ai-sales-research-content">
+
+					${
+						company.verified_name ||
+						company.business_activity
+							? `
+								<div class="ai-sales-research-section">
+									<strong>
+										Verified identity
+									</strong>
+
+									<p>
+										${escapeHtml(
+											company.verified_name ||
+											company.company_name ||
+											''
+										)}
+										${
+											company.business_activity
+												? ` — ${escapeHtml(
+													company.business_activity
+												)}`
+												: ''
+										}
+									</p>
+								</div>
+							`
+							: ''
+					}
 
 					<div class="ai-sales-research-section">
 						<strong>
@@ -1890,31 +3126,15 @@ window.loadAiSales = async function () {
 
 				</div>
 
-				${
-					sources.length > 0
-						? `
-							<div class="ai-sales-research-sources">
-								<strong>
-									Sources
-								</strong>
+				${renderResearchIdentityFields(company)}
 
-								<div class="ai-sales-research-source-list">
-									${sources.map(
-										(source, index) => `
-											<a
-												href="${escapeHtml(source)}"
-												target="_blank"
-												rel="noopener noreferrer"
-											>
-												Source ${index + 1}
-											</a>
-										`
-									).join('')}
-								</div>
-							</div>
-						`
-						: ''
-				}
+				${renderResearchClaims(company)}
+
+				${renderResearchEvidenceList(company)}
+
+				${renderResearchSources(company)}
+
+				${renderManualIdentityCorrection(company)}
 
 				${
 					company.researched_at
@@ -2010,7 +3230,12 @@ window.loadAiSales = async function () {
 					</div>
 
 					<p class="ai-sales-qualification-message">
-						Company research must be completed first.
+						${
+							company.research_status ===
+								'INSUFFICIENT_EVIDENCE'
+								? 'Research found insufficient verified evidence, so qualification was not run.'
+								: 'Company research must be completed first.'
+						}
 					</p>
 				</section>
 			`;
@@ -2253,6 +3478,10 @@ window.loadAiSales = async function () {
 
 		const data =
 			await response.json();
+
+		rememberResearchTranslations(
+			data
+		);
 
 
 		if (
@@ -2619,9 +3848,23 @@ window.loadAiSales = async function () {
 
 
 				try {
-					await researchProspect(
-						salesCompanyId
-					);
+					const researchResult =
+						await researchProspect(
+							salesCompanyId
+						);
+
+					if (
+						Array.isArray(
+							researchResult?.deferred_stages
+						) &&
+						researchResult.deferred_stages.length > 0
+					) {
+						alert(
+							'Research completed, but these stages were deferred to stay within the time budget: ' +
+							researchResult.deferred_stages.join(', ') +
+							'. They were not marked failed and can be retried from their cards.'
+						);
+					}
 
 
 					salesContactsCache.delete(
@@ -2646,6 +3889,10 @@ window.loadAiSales = async function () {
 			}
 		);
 
+
+		bindManualIdentityCorrection(
+			company
+		);
 
 		const qualificationButton = document.querySelector('[data-qualify-company-id]');
 
@@ -4610,6 +5857,10 @@ window.loadAiSales = async function () {
 			);
 
 			const data = await response.json();
+
+			rememberResearchTranslations(
+				data
+			);
 
 			companyContainer.innerHTML = '';
 

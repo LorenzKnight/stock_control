@@ -8,6 +8,10 @@ from unittest.mock import (
 from app.company_research_service import (
     CompanyResearchService,
 )
+from app.official_website import (
+    RetrievalFailure,
+    RetrievalResult,
+)
 from app.providers.base import (
     AIStructuredResult,
 )
@@ -16,6 +20,22 @@ from app.schemas import (
     CompanyResearchRequest,
 )
 from app.search.base import SearchResult
+
+
+def empty_retriever():
+    retriever = AsyncMock()
+    retriever.retrieve.return_value = RetrievalResult(
+        start_url="https://www.eps.com.do/",
+        pages=(),
+        failures=(
+            RetrievalFailure(
+                url="https://www.eps.com.do/",
+                code="connection_failed",
+            ),
+        ),
+        robots_status="unavailable",
+    )
+    return retriever
 
 
 class CompanyResearchServiceTest(
@@ -30,19 +50,20 @@ class CompanyResearchServiceTest(
 
         search_provider.search_companies.return_value = [
             SearchResult(
-                title="EPS Dominican Republic",
+                title="EPS República Dominicana",
                 url="https://www.eps.com.do/en/",
                 snippet=(
-                    "Pioneers in courier shipping "
-                    "and <strong>logistics</strong>."
+                    "EPS ofrece servicios de mensajería, "
+                    "envíos y <strong>logística</strong> para "
+                    "clientes en la República Dominicana."
                 ),
             ),
             SearchResult(
-                title="EPS Cargo Services",
+                title="EPS Servicios de Carga",
                 url="https://www.eps.com.do/cargo/",
                 snippet=(
-                    "Cargo and local distribution "
-                    "services for businesses."
+                    "Servicios de carga y distribución local "
+                    "para empresas y clientes comerciales."
                 ),
             ),
         ]
@@ -53,15 +74,20 @@ class CompanyResearchServiceTest(
         ai_provider.generate_structured.return_value = (
             AIStructuredResult(
                 data=CompanyResearchAnalysis(
+                    status="verified",
+                    outcome="VERIFIED",
                     summary=(
                         "EPS provides courier, cargo "
                         "and logistics services."
                     ),
                     inventory_context=(
-                        "The available evidence supports "
-                        "cargo and local distribution "
-                        "operations involving physical goods."
+                        "EPS provides cargo and local "
+                        "distribution services."
                     ),
+                    verified_name="EPS",
+                    verified_country="Dominican Republic",
+                    verified_country_code="DO",
+                    verified_activity="logistics services",
                     city=None,
                     industry="Logistics",
                     language="es",
@@ -99,6 +125,9 @@ class CompanyResearchServiceTest(
                 "create_ai_provider"
             ),
             return_value=ai_provider,
+        ), patch(
+            "app.company_research_service.OfficialWebsiteRetriever",
+            return_value=empty_retriever(),
         ):
             service = CompanyResearchService()
 
@@ -116,6 +145,7 @@ class CompanyResearchServiceTest(
                 "company operations services"
             ),
             limit=8,
+            timeout_seconds=12.0,
         )
 
 
@@ -139,8 +169,16 @@ class CompanyResearchServiceTest(
         )
 
         self.assertIn(
-            "logistics",
+            "logística",
             user_input
+        )
+
+        self.assertEqual(response.status, "verified")
+        self.assertEqual(response.verified_name, "EPS")
+        self.assertEqual(response.verified_country_code, "DO")
+        self.assertEqual(
+            response.evidence[0].source_type,
+            "official_search_result",
         )
 
 
@@ -155,9 +193,8 @@ class CompanyResearchServiceTest(
         self.assertEqual(
             response.inventory_context,
             (
-                "The available evidence supports "
-                "cargo and local distribution "
-                "operations involving physical goods."
+                "EPS provides cargo and local "
+                "distribution services."
             )
         )
 
@@ -185,7 +222,7 @@ class CompanyResearchServiceTest(
         )
 
 
-    async def testRaisesWhenNoResearchSourcesAreFound(
+    async def testReturnsInsufficientEvidenceWhenNoSourcesAreFound(
         self
     ) -> None:
 
@@ -217,21 +254,20 @@ class CompanyResearchServiceTest(
                 "create_ai_provider"
             ),
             return_value=ai_provider,
+        ), patch(
+            "app.company_research_service.OfficialWebsiteRetriever",
+            return_value=empty_retriever(),
         ):
             service = CompanyResearchService()
 
-            with self.assertRaisesRegex(
-                RuntimeError,
-                (
-                    "No company research sources "
-                    "were found."
-                ),
-            ):
-                await service.research_company(
-                    request
-                )
+            response = await service.research_company(
+                request
+            )
 
 
+        self.assertEqual(response.outcome, "INSUFFICIENT_EVIDENCE")
+        self.assertIsNone(response.summary)
+        self.assertEqual(response.sources, [])
         ai_provider.generate_structured.assert_not_awaited()
 
 
@@ -243,14 +279,20 @@ class CompanyResearchServiceTest(
 
         search_provider.search_companies.return_value = [
             SearchResult(
-                title="EPS",
+                title="EPS República Dominicana",
                 url="https://www.eps.com.do/",
-                snippet="Courier and logistics.",
+                snippet=(
+                    "EPS ofrece mensajería, envíos y logística "
+                    "para clientes en la República Dominicana."
+                ),
             ),
             SearchResult(
-                title="EPS Services",
+                title="EPS Servicios",
                 url="https://www.eps.com.do/services/",
-                snippet="Distribution services.",
+                snippet=(
+                    "Servicios de carga y distribución local "
+                    "para empresas y clientes comerciales."
+                ),
             ),
         ]
 
@@ -260,8 +302,14 @@ class CompanyResearchServiceTest(
         ai_provider.generate_structured.return_value = (
             AIStructuredResult(
                 data=CompanyResearchAnalysis(
+                    status="verified",
+                    outcome="VERIFIED",
                     summary="EPS provides logistics services.",
                     inventory_context=None,
+                    verified_name="EPS",
+                    verified_country="Dominican Republic",
+                    verified_country_code="DO",
+                    verified_activity="logistics services",
                     city=None,
                     industry="Logistics",
                     language=None,
@@ -298,6 +346,9 @@ class CompanyResearchServiceTest(
                 "create_ai_provider"
             ),
             return_value=ai_provider,
+        ), patch(
+            "app.company_research_service.OfficialWebsiteRetriever",
+            return_value=empty_retriever(),
         ):
             service = CompanyResearchService()
 
@@ -317,7 +368,7 @@ class CompanyResearchServiceTest(
         )
 
 
-    async def testRaisesWhenAiReturnsNoValidEvidenceSources(
+    async def testRecoversSupportingSourcesWhenAiIndexesAreInvalid(
         self
     ) -> None:
 
@@ -325,9 +376,13 @@ class CompanyResearchServiceTest(
 
         search_provider.search_companies.return_value = [
             SearchResult(
-                title="EPS",
+                title="EPS República Dominicana",
                 url="https://www.eps.com.do/",
-                snippet="Courier and logistics.",
+                snippet=(
+                    "EPS ofrece mensajería, envíos, carga y logística "
+                    "para clientes y empresas en la República Dominicana, "
+                    "con servicios de distribución local."
+                ),
             )
         ]
 
@@ -337,8 +392,14 @@ class CompanyResearchServiceTest(
         ai_provider.generate_structured.return_value = (
             AIStructuredResult(
                 data=CompanyResearchAnalysis(
+                    status="verified",
+                    outcome="VERIFIED",
                     summary="EPS provides logistics services.",
                     inventory_context=None,
+                    verified_name="EPS",
+                    verified_country="Dominican Republic",
+                    verified_country_code="DO",
+                    verified_activity="logistics services",
                     city=None,
                     industry="Logistics",
                     language=None,
@@ -371,19 +432,25 @@ class CompanyResearchServiceTest(
                 "create_ai_provider"
             ),
             return_value=ai_provider,
+        ), patch(
+            "app.company_research_service.OfficialWebsiteRetriever",
+            return_value=empty_retriever(),
         ):
             service = CompanyResearchService()
 
-            with self.assertRaisesRegex(
-                RuntimeError,
-                (
-                    "Company research returned "
-                    "no valid evidence sources."
-                ),
-            ):
-                await service.research_company(
-                    request
-                )
+            response = await service.research_company(
+                request
+            )
+
+
+        # The model's index was invalid, but deterministic validation
+        # recovers the real supporting official source instead of
+        # trusting or inventing one.
+        self.assertEqual(response.status, "verified")
+        self.assertEqual(
+            response.sources,
+            ["https://www.eps.com.do/"],
+        )
 
 
 if __name__ == "__main__":

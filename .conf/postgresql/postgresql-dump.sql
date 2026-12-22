@@ -617,10 +617,16 @@ CREATE TABLE IF NOT EXISTS sales_companies (
 	source VARCHAR(100) NULL, -- AI | MANUAL | WEB | LINKEDIN | OTHER
 	source_url TEXT NULL,
 	ai_researched BOOLEAN DEFAULT FALSE,
-	research_status VARCHAR(20) DEFAULT 'PENDING', -- PENDING | RESEARCHING | COMPLETED | FAILED
+	research_status VARCHAR(30) DEFAULT 'PENDING', -- PENDING | RESEARCHING | COMPLETED | INSUFFICIENT_EVIDENCE | FAILED
 	research_summary TEXT NULL,
 	research_inventory_context TEXT NULL,
 	research_sources TEXT NULL,
+	verified_name VARCHAR(255) NULL,
+	business_activity TEXT NULL,
+	research_evidence JSONB NULL, -- {claims, unknowns, evidence}
+	research_model VARCHAR(255) NULL,
+	identity_source VARCHAR(20) NULL, -- MANUAL | VERIFIED | INFERRED
+	manually_verified_fields JSONB NOT NULL DEFAULT '[]'::jsonb,
 	researched_at TIMESTAMP NULL,
 	qualification_status VARCHAR(20) DEFAULT 'PENDING', -- PENDING | QUALIFYING | COMPLETED | FAILED
 	qualification_score INTEGER NULL, -- 0 - 100
@@ -631,7 +637,20 @@ CREATE TABLE IF NOT EXISTS sales_companies (
 	contact_searched_at TIMESTAMP NULL,
 	created_by INTEGER NULL,
 	created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-	updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+	updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+	CONSTRAINT chk_sales_companies_identity_source
+		CHECK (
+			identity_source IS NULL
+			OR identity_source IN (
+				'MANUAL', 'VERIFIED', 'INFERRED'
+			)
+		),
+	CONSTRAINT chk_sales_companies_manually_verified_fields
+		CHECK (
+			jsonb_typeof(
+				manually_verified_fields
+			) = 'array'
+		)
 );
 
 

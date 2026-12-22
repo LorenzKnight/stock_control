@@ -12,6 +12,7 @@ class SalesCompanyRepository
 		if ($search !== '') {
 			$where["OR"] = [
 				"company_name ILIKE" => "%{$search}%",
+				"verified_name ILIKE" => "%{$search}%",
 				"country ILIKE" => "%{$search}%",
 				"industry ILIKE" => "%{$search}%"
 			];
@@ -38,6 +39,12 @@ class SalesCompanyRepository
 				"research_summary",
 				"research_inventory_context",
 				"research_sources",
+				"verified_name",
+				"business_activity",
+				"research_evidence",
+				"research_model",
+				"identity_source",
+				"manually_verified_fields",
 				"researched_at",
 				"qualification_status",
 				"qualification_score",
@@ -92,6 +99,12 @@ class SalesCompanyRepository
 				"research_summary",
 				"research_inventory_context",
 				"research_sources",
+				"verified_name",
+				"business_activity",
+				"research_evidence",
+				"research_model",
+				"identity_source",
+				"manually_verified_fields",
 				"researched_at",
 				"qualification_status",
 				"qualification_score",
@@ -149,17 +162,23 @@ class SalesCompanyRepository
 				[
 					"sales_company_id",
 					"company_name",
+					"verified_name",
 					"website",
 					"domain",
 					"market",
 					"country",
+					"country_code",
 					"city",
 					"industry",
+					"business_activity",
 					"language",
 					"description",
 					"source",
 					"source_url",
-					"ai_researched"
+					"ai_researched",
+					"research_status",
+					"identity_source",
+					"manually_verified_fields"
 				],
 				[
 					"domain" =>
