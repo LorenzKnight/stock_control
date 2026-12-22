@@ -122,6 +122,10 @@ class SalesCompanyService
 		$company["qualification_stale"] = $staleness["stale"];
 		$company["latest_research_at"] =
 			$staleness["latest_research_at"];
+		// Canonical presentation contract (additive; legacy
+		// keys above keep their shape for existing consumers).
+		$company["research_view_model"] =
+			SalesResearchViewModel::fromCompany($company);
 		return $company;
 	}
 

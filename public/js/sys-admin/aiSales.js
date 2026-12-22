@@ -253,7 +253,7 @@ window.loadAiSales = async function () {
 			<div class="ai-sales-prospecting">
 				<div class="ai-sales-prospecting-header">
 					<div>
-						<h2>Find prospects</h2>
+						<h2>${escapeHtml(researchTr('find_prospects', 'Find prospects'))}</h2>
 
 						<p>
 							Search for companies that could benefit
@@ -1583,571 +1583,96 @@ window.loadAiSales = async function () {
 			.trim();
 	}
 
-	// ---- Identity consistency contract (mirrors PHP
-	// SalesResearchIdentity) ----
-	// Persisted rows may spell fields verified_city/city,
-	// state/status, strength none/unknown, and a verified
-	// claim can exist while identity_fields still says
-	// unknown/inferred.  Indicators therefore derive from
-	// identity_fields + claims + columns, unknowns naming a
-	// verified field are pruned, and claims/unknowns/sources
-	// are de-duplicated on normalized keys.
-	const RESEARCH_FIELD_ALIASES = {
-		verified_name: [
-			'verified_name', 'name', 'company_name', 'legal_name',
-			'trading_name', 'company', 'identity_name'
-		],
-		country: ['country', 'verified_country', 'nation', 'country_name'],
-		country_code: [
-			'country_code', 'verified_country_code',
-			'iso_country_code', 'iso_code'
-		],
-		city: [
-			'city', 'verified_city', 'headquarters_city',
-			'location_city', 'municipality', 'town'
-		],
-		industry: ['industry', 'verified_industry', 'sector', 'vertical'],
-		business_activity: [
-			'business_activity', 'verified_activity',
-			'verified_business_activity', 'activity', 'operations',
-			'business_operations', 'business'
-		],
-		language: ['language', 'verified_language', 'primary_language'],
-		description: ['description', 'verified_description', 'summary']
-	};
-
-	function researchFold(value) {
-		return String(value ?? '')
-			.normalize('NFKD')
-			.replace(/[\u0300-\u036f]/g, '')
-			.toLowerCase();
-	}
-
-	function canonicalResearchField(field) {
-		const candidate = researchFold(field)
-			.replace(/[^a-z0-9]+/g, '_')
-			.replace(/^_+|_+$/g, '');
-		if (!candidate) {
-			return null;
+	// ---- Canonical research view model ----
+	// PHP (SalesResearchViewModel) is the single source of
+	// truth for identity state, claim grouping, source
+	// uniqueness and qualification staleness.  This layer
+	// only renders that contract: it never reclassifies
+	// fields, promotes claims, prunes unknowns or
+	// de-duplicates evidence.  Rows without a view model
+	// (legacy payloads) render their stored identity_fields
+	// and claims verbatim, without reinterpretation.
+	function researchViewModel(company) {
+		const vm = company && company.research_view_model;
+		if (vm && typeof vm === 'object' && !Array.isArray(vm)) {
+			return vm;
 		}
-		for (const [canonical, aliases] of Object.entries(
-			RESEARCH_FIELD_ALIASES
-		)) {
-			if (aliases.includes(candidate)) {
-				return canonical;
-			}
-		}
-		return null;
-	}
-
-	const RESEARCH_UNKNOWN_FIELD_NOUNS = [
-		['verified_name', [
-			'company name', 'verified name', 'legal name',
-			'trading name', 'nombre de la empresa',
-			'nombre verificado', 'nombre legal', 'foretagsnamn'
-		]],
-		['country_code', ['country code', 'codigo de pais', 'landskod']],
-		['country', ['country', 'pais', 'land']],
-		['city', ['city', 'ciudad', 'stad', 'municipality', 'municipio']],
-		['business_activity', [
-			'business activity', 'activity', 'operations',
-			'actividad', 'verksamhet'
-		]],
-		['industry', ['industry', 'industria', 'sector', 'bransch']],
-		['language', ['language', 'idioma', 'sprak']]
-	];
-
-	const RESEARCH_UNKNOWN_NEGATIONS = [
-		'could not', "couldn't", 'cannot', 'can not',
-		'not established', 'not confirmed', 'not verified',
-		'not reconfirmed', 'unknown', 'unconfirmed', 'unverified',
-		'no se pudo', 'no pudo', 'sin confirmar', 'no confirmado',
-		'no confirmada', 'desconocid', 'okand', 'inte faststalld'
-	];
-
-	// Field an unknown statement explicitly names, if any.
-	// "Legal identity not reconfirmed" stays general.
-	function researchUnknownField(text) {
-		const folded = researchFold(text);
-		if (!RESEARCH_UNKNOWN_NEGATIONS.some(
-			marker => folded.includes(marker)
-		)) {
-			return null;
-		}
-		for (const [field, nouns] of RESEARCH_UNKNOWN_FIELD_NOUNS) {
-			if (nouns.some(noun => new RegExp(
-				`\\b${noun.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`
-			).test(folded))) {
-				return field;
-			}
-		}
-		return null;
-	}
-
-	function canonicalResearchClaimField(field, text = '') {
-		const canonical = canonicalResearchField(field);
-		if (canonical) {
-			return canonical;
-		}
-		const unknownField = researchUnknownField(text);
-		if (unknownField) {
-			return unknownField;
-		}
-		const labelled = researchFold(text).match(
-			/^(?:verified\s+)?(name|country(?:\s+code)?|city|activity|industry|language)\s*[:-]/
-		);
-		if (labelled) {
-			const labelledField = canonicalResearchField(
-				labelled[1].replace(/\s+/g, '_')
-			);
-			if (labelledField) {
-				return labelledField;
-			}
-		}
-		const candidate = researchFold(field)
-			.replace(/[^a-z0-9]+/g, '_')
-			.replace(/^_+|_+$/g, '');
-		return candidate ? candidate.slice(0, 100) : 'general';
-	}
-
-	function researchClaimLabelValue(text) {
-		const match = String(text || '').trim().match(/^[^:]{1,60}:\s*(.+)$/);
-		if (!match) {
-			return null;
-		}
-		const value = match[1].trim().replace(/\.+$/, '');
-		return value || null;
-	}
-
-	function researchSourceUrlKey(value) {
-		const safeUrl = safeResearchSourceUrl(value);
-		if (!safeUrl) {
-			return researchDedupeKey(value);
-		}
-		try {
-			const url = new URL(safeUrl);
-			const host = url.hostname.toLowerCase().replace(/^www\./, '');
-			const path = url.pathname.replace(/\/+$/, '');
-			return host + path + (url.search || '');
-		} catch (error) {
-			return researchDedupeKey(value);
-		}
-	}
-
-	function dedupeResearchUrls(urls) {
-		const seen = new Set();
-		const deduped = [];
-		(urls || []).forEach(url => {
-			const safeUrl = safeResearchSourceUrl(url);
-			if (!safeUrl) {
-				return;
-			}
-			const key = researchSourceUrlKey(safeUrl);
-			if (seen.has(key)) {
-				return;
-			}
-			seen.add(key);
-			deduped.push(safeUrl);
-		});
-		return deduped;
-	}
-
-	function normalizeResearchState(value, hasValue) {
-		let state = String(value || '').trim().toLowerCase();
-		if (state === 'confirmed') {
-			state = 'verified';
-		}
-		if (['uncertain', 'unverified'].includes(state)) {
-			state = 'unknown';
-		}
-		if (!['verified', 'inferred', 'unknown'].includes(state)) {
-			state = hasValue ? 'inferred' : 'unknown';
-		}
-		return state;
-	}
-
-	function normalizeResearchStrength(value, state) {
-		let strength = String(value || '').trim().toLowerCase();
-		if (![
-			'manual', 'official', 'external', 'inferred', 'unknown'
-		].includes(strength)) {
-			strength = state === 'verified' ? 'external' : state;
-		}
-		if (state === 'unknown') {
-			strength = 'unknown';
-		}
-		if (state === 'verified'
-			&& ['unknown', 'inferred'].includes(strength)) {
-			strength = 'external';
-		}
-		if (state === 'inferred' && strength === 'unknown') {
-			strength = 'inferred';
-		}
-		return strength;
-	}
-
-	function researchProvenanceState(state, strength, indexes, urls) {
-		// Verified requires field-specific provenance.  A stored
-		// value, legacy VERIFIED source or unsupported verified
-		// assertion is inferred; explicit manual strength in a
-		// stored entry is provenance, external claims never mint
-		// it here because PHP already reconciles on read/write.
-		if (state === 'verified'
-			&& strength !== 'manual'
-			&& !(Array.isArray(indexes) && indexes.length > 0)
-			&& !(Array.isArray(urls) && urls.length > 0)) {
-			return { state: 'inferred', strength: 'inferred' };
-		}
-		return { state, strength };
-	}
-
-	function researchClaimSupportsValue(text, value) {
-		if (!value) {
-			return false;
-		}
-		const label = researchClaimLabelValue(text);
-		if (label) {
-			return researchDedupeKey(label)
-				=== researchDedupeKey(value);
-		}
-		const claimTokens = researchDedupeKey(text)
-			.split(' ').filter(Boolean);
-		const valueTokens = researchDedupeKey(value)
-			.split(' ').filter(Boolean);
-		if (!valueTokens.length
-			|| valueTokens.length > claimTokens.length) {
-			return false;
-		}
-		const negations = new Set([
-			'not', 'no', 'never', 'formerly', 'previously',
-			'outside', 'nunca', 'antes', 'fuera', 'inte',
-			'aldrig', 'tidigare'
-		]);
-		for (let start = 0;
-			start <= claimTokens.length - valueTokens.length;
-			start++) {
-			if (!valueTokens.every(
-				(token, offset) => claimTokens[start + offset] === token
-			)) {
-				continue;
-			}
-			const before = claimTokens.slice(
-				Math.max(0, start - 4),
-				start
-			);
-			if (!before.some(token => negations.has(token))) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	function researchRank(entry) {
-		const states = { unknown: 0, inferred: 1, verified: 2 };
-		const strengths = {
-			unknown: 0, none: 0, inferred: 1, external: 2,
-			official: 3, manual: 4
-		};
-		return (states[entry.state] || 0) * 10
-			+ (strengths[entry.strength] || 0);
-	}
-
-	function normalizeResearchClaims(claims) {
-		const normalized = [];
-		(Array.isArray(claims) ? claims : []).forEach(claim => {
-			const entry = typeof claim === 'string'
-				? { text: claim }
-				: claim;
-			if (!entry || typeof entry !== 'object') {
-				return;
-			}
-			const text = String(
-				entry.text || entry.claim || entry.value
-				|| entry.statement || ''
-			).trim();
-			if (!text) {
-				return;
-			}
-			let status = normalizeResearchState(
-				entry.status || entry.state || entry.confidence
-				|| entry.level || entry.verification,
-				true
-			);
-			let strength = normalizeResearchStrength(
-				entry.strength,
-				status
-			);
-			const sourceIndexes = Array.isArray(entry.source_indexes)
-				? entry.source_indexes
-				: [];
-			const sourceUrls = status === 'unknown'
-				? []
-				: dedupeResearchUrls(
-					Array.isArray(entry.source_urls)
-						&& entry.source_urls.length > 0
-						? entry.source_urls
-						: [entry.source_url || entry.url]
-				);
-			({ state: status, strength } = researchProvenanceState(
+		const evidence = parseResearchEvidence(company || {});
+		const grouped = { verified: [], inferred: [], unknown: [] };
+		evidence.claims.forEach(claim => {
+			if (!claim || typeof claim !== 'object') return;
+			const status = grouped[claim.status] ? claim.status : 'unknown';
+			grouped[status].push({
+				field: claim.field || 'general',
+				text: String(claim.text || ''),
 				status,
-				strength,
-				sourceIndexes,
-				sourceUrls
-			));
-			normalized.push({
-				field: canonicalResearchClaimField(
-					entry.field || entry.name || entry.attribute,
-					text
-				),
-				text,
-				status,
-				strength,
-				source_indexes: sourceIndexes,
-				source_urls: sourceUrls
+				strength: claim.strength || status,
+				source_ids: [],
+				source_urls: Array.isArray(claim.source_urls)
+					? claim.source_urls : [],
+				attempt: 'last_successful'
 			});
 		});
-		return normalized;
-	}
-
-	// Reconcile identity_fields + claims + unknowns + columns
-	// into one consistent set (see contract above).
-	function reconcileResearchIdentity(company) {
-		const researchEvidence = parseResearchEvidence(company);
-		const claims = normalizeResearchClaims(researchEvidence.claims);
-
-		const entries = {};
-		researchEvidence.identity_fields.forEach(entry => {
-			if (!entry || typeof entry !== 'object') {
-				return;
-			}
-			const field = canonicalResearchField(
-				entry.field || entry.name || entry.attribute
-			);
-			if (!field) {
-				return;
-			}
-			const value = String(entry.value || entry.text || '').trim()
-				|| null;
-			let state = normalizeResearchState(
-				entry.state || entry.status,
-				Boolean(value)
-			);
-			if (!value) {
-				state = 'unknown';
-			}
-			const sourceIndexes = Array.isArray(entry.source_indexes)
-				? entry.source_indexes
-				: [];
-			const sourceUrls = dedupeResearchUrls(
-				entry.source_urls || []
-			);
-			let strength = normalizeResearchStrength(
-				entry.strength,
-				state
-			);
-			({ state, strength } = researchProvenanceState(
-				state,
-				strength,
-				sourceIndexes,
-				sourceUrls
-			));
-			const candidate = {
-				field,
-				value,
-				state,
-				strength,
-				source_indexes: sourceIndexes,
-				source_urls: sourceUrls
-			};
-			if (!entries[field]
-				|| researchRank(candidate) > researchRank(entries[field])) {
-				entries[field] = candidate;
-			}
-		});
-		// A legacy VERIFIED identity source is not field-specific
-		// provenance and never promotes flat fields here.
-
-		let manualFields = company.manually_verified_fields;
-		if (typeof manualFields === 'string') {
-			try {
-				manualFields = JSON.parse(manualFields);
-			} catch (error) {
-				manualFields = [];
-			}
-		}
-		manualFields = (Array.isArray(manualFields) ? manualFields : [])
-			.map(field => canonicalResearchField(field))
-			.filter(Boolean);
-		claims.forEach(claim => {
-			if (manualFields.includes(claim.field)
-				&& researchClaimSupportsValue(
-					claim.text,
-					company[claim.field] || null
-				)) {
-				claim.status = 'verified';
-				claim.strength = 'manual';
-			}
-		});
-
-		const fields = RESEARCH_IDENTITY_FIELDS.map(field => {
-			const columnValue = company[field] || null;
-			const entry = entries[field] || null;
-			const fieldClaims = claims.filter(
-				claim => claim.field === field
-					&& claim.status !== 'unknown'
-			);
-			let value = columnValue || entry?.value || null;
-			if (!value) {
-				for (const claim of fieldClaims) {
-					value = researchClaimLabelValue(claim.text);
-					if (!value
-						&& [
-							'verified_name', 'country', 'country_code',
-							'city', 'industry', 'language'
-						].includes(field)
-						&& claim.text.length <= 60) {
-						value = claim.text;
-					}
-					if (value) {
-						break;
-					}
-				}
-			}
-			if (manualFields.includes(field) && value) {
-				return {
-					field,
-					value,
-					state: 'verified',
-					strength: 'manual',
-					source_urls: []
-				};
-			}
-			let best = null;
-			const consider = candidate => {
-				if (!best || researchRank(candidate) > researchRank(best)) {
-					best = candidate;
-				}
-			};
-			if (entry?.value) {
-				const compatible = !columnValue
-					|| researchDedupeKey(entry.value)
-						=== researchDedupeKey(value);
-				consider({
-					state: compatible ? entry.state : 'inferred',
-					strength: compatible ? entry.strength : 'inferred',
-					source_urls: entry.source_urls
-				});
-			}
-			fieldClaims.forEach(claim => {
-				const compatible = !value
-					|| researchClaimSupportsValue(claim.text, value);
-				if (compatible) {
-					consider({
-						state: claim.status,
-						strength: claim.strength,
-						source_urls: claim.source_urls
-					});
-				}
-			});
-			if (columnValue) {
-				// A stored flat value is not evidence for itself.
-				consider({
-					state: 'inferred',
-					strength: 'inferred',
-					source_urls: []
-				});
-			}
-			if (!value || !best) {
-				return {
-					field,
-					value: null,
-					state: 'unknown',
-					strength: 'unknown',
-					source_urls: []
-				};
-			}
-			if (best.state === 'unknown') {
-				best = { ...best, state: 'inferred', strength: 'inferred' };
-			}
-			const sourceUrls = dedupeResearchUrls([
-				...(entry?.source_urls || []),
-				...fieldClaims.flatMap(claim => claim.source_urls)
-			]);
-			return {
-				field,
-				value,
-				state: best.state,
-				strength: normalizeResearchStrength(
-					best.strength,
-					best.state
-				),
-				source_urls: sourceUrls
-			};
-		});
-
-		const established = new Set();
-		fields.forEach(entry => {
-			if (entry.state === 'verified' && entry.value) {
-				established.add(entry.field);
-			}
-		});
-
-		const keptClaims = [];
-		const seenClaims = new Set();
-		claims.forEach(claim => {
-			if (claim.status === 'unknown') {
-				const unknownField = researchUnknownField(claim.text)
-					|| (RESEARCH_IDENTITY_FIELDS.includes(claim.field)
-						? claim.field
-						: null);
-				if (unknownField && established.has(unknownField)) {
-					return;
-				}
-			}
-			const key = claim.status + '|' + researchDedupeKey(claim.text);
-			if (seenClaims.has(key)) {
-				return;
-			}
-			seenClaims.add(key);
-			keptClaims.push(claim);
-		});
-
-		const unknowns = [];
-		const seenUnknowns = new Set();
-		researchEvidence.unknowns.forEach(unknown => {
-			const text = researchUnknownText(unknown);
-			const field = researchUnknownField(text);
-			if (!text || (field && established.has(field))) {
-				return;
-			}
-			const key = researchDedupeKey(text);
-			if (seenUnknowns.has(key)) {
-				return;
-			}
-			seenUnknowns.add(key);
-			unknowns.push(text);
-		});
-		unknowns.forEach(text => {
-			const key = 'unknown|' + researchDedupeKey(text);
-			if (!seenClaims.has(key)) {
-				seenClaims.add(key);
-				keptClaims.push({
-					field: canonicalResearchClaimField(null, text),
-					text,
-					status: 'unknown',
-					strength: 'unknown',
-					source_indexes: [],
-					source_urls: []
-				});
-			}
-		});
-
 		return {
-			fields,
-			claims: keptClaims,
-			unknowns,
-			established
+			profile: {},
+			fields: evidence.identity_fields.map(entry => ({
+				field: entry.field,
+				value: entry.value ?? null,
+				state: entry.state || entry.status || 'unknown',
+				strength: entry.strength || 'unknown',
+				source_ids: [],
+				source_urls: Array.isArray(entry.source_urls)
+					? entry.source_urls : [],
+				attempt: 'last_successful'
+			})),
+			claims: grouped,
+			sources: evidence.evidence
+				.filter(entry => entry && (entry.url || entry.source_url))
+				.map((entry, index) => ({
+					id: 'src-' + (index + 1),
+					url: entry.url || entry.source_url,
+					title: entry.title || null,
+					source_type: entry.source_type || null,
+					page_kind: entry.page_kind || null,
+					corroborated: entry.corroborated ?? null
+				})),
+			latest_attempt: evidence.latest_attempt ? {
+				status: evidence.latest_attempt.outcome
+					|| evidence.latest_attempt.status
+					|| 'INSUFFICIENT_EVIDENCE',
+				succeeded: false,
+				attempted_at: evidence.latest_attempt.attempted_at || null,
+				fields: [],
+				claims: { verified: [], inferred: [], unknown: [] },
+				unknowns: Array.isArray(evidence.latest_attempt.unknowns)
+					? evidence.latest_attempt.unknowns : []
+			} : null,
+			qualification: {
+				score: company?.qualification_score ?? null,
+				stale: company?.qualification_stale === true,
+				latest_research_at: company?.latest_research_at || null
+			},
+			diagnostics: []
 		};
+	}
+
+	function researchSourceById(company) {
+		const byId = new Map();
+		(researchViewModel(company).sources || []).forEach(source => {
+			if (source && source.id) byId.set(source.id, source);
+		});
+		return byId;
+	}
+
+	// Source URLs for a claim/field, resolved through the
+	// canonical registry (source_ids) with a verbatim
+	// fallback for legacy rows.
+	function researchEntrySourceUrls(company, entry) {
+		const byId = researchSourceById(company);
+		const urls = (entry.source_ids || [])
+			.map(id => byId.get(id)?.url)
+			.filter(Boolean);
+		return urls.length > 0 ? urls : (entry.source_urls || []);
 	}
 
 	// Stale qualification: research insufficient/failed/
@@ -2155,55 +1680,17 @@ window.loadAiSales = async function () {
 	// qualification.  Server flag wins when present; score
 	// and qualified_at are always preserved.
 	function qualificationStaleness(company) {
-		const researchEvidence = parseResearchEvidence(company);
-		const attemptedAt =
-			researchEvidence.latest_attempt?.attempted_at || null;
-		const candidates = [
-			company.latest_research_at,
-			company.researched_at,
-			attemptedAt
-		].filter(Boolean);
-		let latest = null;
-		let latestTime = null;
-		candidates.forEach(candidate => {
-			const time = Date.parse(
-				String(candidate).replace(' ', 'T')
-			);
-			if (Number.isFinite(time)
-				&& (latestTime === null || time > latestTime)) {
-				latestTime = time;
-				latest = candidate;
-			}
-		});
-		const hasScore = company.qualification_score !== null
-			&& company.qualification_score !== undefined
-			&& company.qualification_score !== ''
-			&& Number.isFinite(Number(company.qualification_score));
-		if (!hasScore) {
-			return { stale: false, latest };
-		}
-		if (typeof company.qualification_stale === 'boolean') {
-			return { stale: company.qualification_stale, latest };
-		}
-		const researchStatus = String(
-			company.research_status || ''
-		).toUpperCase();
-		if ([
-			'INSUFFICIENT_EVIDENCE', 'FAILED', 'PENDING', 'RESEARCHING'
-		].includes(researchStatus)) {
-			return { stale: true, latest };
-		}
-		const qualifiedTime = company.qualified_at
-			? Date.parse(String(company.qualified_at).replace(' ', 'T'))
-			: NaN;
+		const qualification =
+			researchViewModel(company).qualification || {};
 		return {
-			stale: Number.isFinite(qualifiedTime)
-				&& latestTime !== null
-				&& qualifiedTime < latestTime,
-			latest
+			stale: qualification.stale === true
+				&& company.qualification_score !== null
+				&& company.qualification_score !== undefined,
+			latest: qualification.latest_research_at
+				|| company.latest_research_at
+				|| null
 		};
 	}
-
 
 	function formatResearchDuration(key, value) {
 		const number = Number(value);
@@ -3855,16 +3342,14 @@ window.loadAiSales = async function () {
 		return key ? researchTr(key, text) : text;
 	}
 
-	// One claim row; each source chip is shown once across
-	// all claims (shownSourceKeys), never repeated per claim.
-	function renderResearchClaimItem(claim, shownSourceKeys) {
-		const sourceLinks = dedupeResearchUrls(claim.source_urls || [])
+	// One claim row.  Source chips resolve through the
+	// canonical registry and each source is shown once
+	// across all claims (shownSourceIds).
+	function renderResearchClaimItem(company, claim, shownSourceIds) {
+		const sourceLinks = researchEntrySourceUrls(company, claim)
 			.filter(url => {
-				const key = researchSourceUrlKey(url);
-				if (shownSourceKeys.has(key)) {
-					return false;
-				}
-				shownSourceKeys.add(key);
+				if (shownSourceIds.has(url)) return false;
+				shownSourceIds.add(url);
 				return true;
 			})
 			.map(url => renderResearchSourceLink(url))
@@ -3872,67 +3357,35 @@ window.loadAiSales = async function () {
 			.join('');
 		const fieldLabel = RESEARCH_IDENTITY_FIELDS.includes(claim.field)
 			? researchIdentityFieldLabel(claim.field)
-			: claim.field && claim.field !== 'general'
-				? String(claim.field)
-				: '';
+			: '';
+		const text = claim.status === 'unknown'
+			? researchUnknownText(claim.text) : claim.text;
 		return `
 			<li class="ai-sales-research-claim is-${claim.status}">
 				<span class="ai-sales-research-claim-icon">${researchIcon(claim.status === 'verified' ? 'check' : claim.status === 'inferred' ? 'inferred' : 'unknown')}</span>
 				<span class="ai-sales-research-claim-body">
-					<span class="ai-sales-research-claim-text">${fieldLabel ? `<span class="ai-sales-research-claim-field">${escapeHtml(fieldLabel)}</span> ` : ''}${escapeHtml(claim.text)}</span>
+					<span class="ai-sales-research-claim-text">${fieldLabel ? `<span class="ai-sales-research-claim-field">${escapeHtml(fieldLabel)}</span> ` : ''}${escapeHtml(text)}</span>
 					${sourceLinks ? `<span class="ai-sales-research-claim-sources">${sourceLinks}</span>` : ''}
 				</span>
 			</li>`;
 	}
 
-	function renderResearchClaims(
-		company,
-		excludeUnknownKeys = new Set()
-	) {
-		// Reconciled claims: canonical fields, unknowns that
-		// contradict verified fields pruned, duplicates gone.
-		const reconciled = reconcileResearchIdentity(company);
-		const groups = [
-			{
-				status: 'verified',
-				label: researchTr('state_verified', 'Verified')
-			},
-			{
-				status: 'inferred',
-				label: researchTr('state_inferred', 'Inferred')
-			},
-			{
-				status: 'unknown',
-				label: researchTr('state_unknown', 'Unknown')
-			}
-		];
-		const shownSourceKeys = new Set();
+	function renderResearchClaims(company) {
+		const vm = researchViewModel(company);
+		const groups = ['verified', 'inferred', 'unknown'].map(status => ({
+			status,
+			label: researchTr('state_' + status, status),
+			items: (vm.claims && vm.claims[status]) || []
+		}));
+		const shownSourceIds = new Set();
 		const sections = groups
-			.map(group => {
-				const items = reconciled.claims
-					.filter(claim => claim.status === group.status)
-					.filter(claim =>
-						group.status !== 'unknown'
-						|| !excludeUnknownKeys.has(
-							researchDedupeKey(claim.text)
-						)
-					)
-					.map(claim =>
-						renderResearchClaimItem(claim, shownSourceKeys)
-					);
-				if (items.length === 0) {
-					return '';
-				}
-				return `
+			.filter(group => group.items.length > 0)
+			.map(group => `
 					<div class="ai-sales-research-claim-group is-${group.status}">
-						<h4>${escapeHtml(group.label)}<span class="ai-sales-research-count">${items.length}</span></h4>
-						<ul class="ai-sales-research-claim-list">${items.join('')}</ul>
-					</div>`;
-			})
-			.filter(Boolean);
-		if (sections.length === 0) {
-			return '';
-		}
+						<h4>${escapeHtml(group.label)}<span class="ai-sales-research-count">${group.items.length}</span></h4>
+						<ul class="ai-sales-research-claim-list">${group.items.map(claim => renderResearchClaimItem(company, claim, shownSourceIds)).join('')}</ul>
+					</div>`);
+		if (sections.length === 0) return '';
 		return `
 			<div class="ai-sales-research-block">
 				<h4 class="ai-sales-research-block-title">${escapeHtml(researchTr('research_findings', 'Findings'))}</h4>
@@ -3940,88 +3393,42 @@ window.loadAiSales = async function () {
 			</div>`;
 	}
 
-	// Evidence entries and plain research sources are one
-	// de-duplicated list: the same URL never appears twice
-	// under two headings.
+	// Unique sources come from the canonical registry;
+	// the same URL can never appear twice.
 	function renderResearchSources(company) {
-		const researchEvidence =
-			parseResearchEvidence(company);
-		const byUrl = new Map();
-		researchEvidence.evidence.forEach(entry => {
-			if (!entry || typeof entry !== 'object') {
-				return;
-			}
-			const url = entry.url || entry.source_url;
-			const safeUrl = safeResearchSourceUrl(url);
-			if (!safeUrl || byUrl.has(researchSourceUrlKey(safeUrl))) {
-				return;
-			}
-			byUrl.set(researchSourceUrlKey(safeUrl), {
-				url: safeUrl,
-				title:
-					entry.title ||
-					researchSourceDomain(url) ||
-					safeUrl,
-				meta: [
-					entry.source_type ? researchTr(
-						'source_' + String(entry.source_type).toLowerCase(),
-						String(entry.source_type).replaceAll('_', ' ')
-					) : null,
-					entry.page_kind ? researchTr(
-						'page_' + String(entry.page_kind).toLowerCase(),
-						String(entry.page_kind).replaceAll('_', ' ')
-					) : null,
-					entry.corroborated === true
-						? researchTr('corroborated', 'corroborated')
-						: null
-				].filter(Boolean)
-			});
-		});
-		parseResearchSources(company.research_sources).forEach(
-			source => {
-				const url =
-					typeof source === 'string'
-						? source
-						: source && typeof source === 'object'
-							? source.url || source.source_url
-							: null;
-				const safeUrl = safeResearchSourceUrl(url);
-				if (!safeUrl || byUrl.has(researchSourceUrlKey(safeUrl))) {
-					return;
-				}
-				byUrl.set(researchSourceUrlKey(safeUrl), {
-					url: safeUrl,
-					title:
-						(source &&
-							typeof source === 'object' &&
-							source.title) ||
-						researchSourceDomain(url) ||
-						safeUrl,
-					meta: []
-				});
-			}
-		);
-		if (byUrl.size === 0) {
-			return '';
-		}
-		const items = [...byUrl.values()]
-			.map(
-				item => `
+		const sources = (researchViewModel(company).sources || [])
+			.filter(source => safeResearchSourceUrl(source.url));
+		if (sources.length === 0) return '';
+		const items = sources.map(source => {
+			const meta = [
+				source.source_type ? researchTr(
+					'source_' + String(source.source_type).toLowerCase(),
+					String(source.source_type).replaceAll('_', ' ')
+				) : null,
+				source.page_kind ? researchTr(
+					'page_' + String(source.page_kind).toLowerCase(),
+					String(source.page_kind).replaceAll('_', ' ')
+				) : null,
+				source.corroborated === true
+					? researchTr('corroborated', 'corroborated') : null
+			].filter(Boolean);
+			const title = source.title
+				|| researchSourceDomain(source.url) || source.url;
+			return `
 					<li>
-						<a class="ai-sales-research-evidence-link" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(item.url)}">
+						<a class="ai-sales-research-evidence-link" href="${escapeHtml(safeResearchSourceUrl(source.url))}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(source.url)}">
 							${researchIcon('link')}
 							<span class="ai-sales-research-evidence-text">
-								<span class="ai-sales-research-evidence-title">${escapeHtml(item.title)}</span>
-								${item.meta.length > 0 ? `<small>${escapeHtml(item.meta.join(' · '))}</small>` : ''}
+								<span class="ai-sales-research-evidence-title">${escapeHtml(title)}</span>
+								${meta.length > 0 ? `<small>${escapeHtml(meta.join(' · '))}</small>` : ''}
 							</span>
 							${researchIcon('external')}
 						</a>
-					</li>`
-			)
-			.join('');
+					</li>`;
+		}).join('');
 		return `
 			<div class="ai-sales-research-block ai-sales-research-sources">
-				<h4 class="ai-sales-research-block-title">${escapeHtml(researchTr('sources_evidence', 'Sources & evidence'))}<span class="ai-sales-research-count">${byUrl.size}</span></h4>
+				<h4 class="ai-sales-research-block-title">${escapeHtml(researchTr('sources_evidence', 'Sources & evidence'))}<span class="ai-sales-research-count">${sources.length}</span></h4>
 				<ul class="ai-sales-research-source-list">${items}</ul>
 			</div>`;
 	}
@@ -4077,9 +3484,7 @@ window.loadAiSales = async function () {
 	// legacy values inferred, absent values unknown) so rows stay
 	// distinguishable per field.
 	function researchIdentityFields(company) {
-		// Derived from identity_fields + claims + columns so
-		// the grid never contradicts a verified claim.
-		return reconcileResearchIdentity(company).fields;
+		return researchViewModel(company).fields || [];
 	}
 
 	function renderResearchIdentityFields(company) {
@@ -4093,9 +3498,7 @@ window.loadAiSales = async function () {
 					entry.field !== 'description'
 			)
 			.map(entry => {
-				const sourceLinks = dedupeResearchUrls(
-					entry.source_urls || []
-				)
+				const sourceLinks = researchEntrySourceUrls(company, entry)
 					.map(url => renderResearchSourceLink(url, true))
 					.filter(Boolean)
 					.join('');
@@ -4121,137 +3524,36 @@ window.loadAiSales = async function () {
 	}
 
 	function hasPreviousVerifiedResearch(company) {
-		const reconciled = reconcileResearchIdentity(company);
-		return reconciled.fields.some(
+		const vm = researchViewModel(company);
+		return (vm.fields || []).some(
 			entry => entry.state === 'verified' && entry.value
-		) || reconciled.claims.some(
-			claim => claim.status === 'verified'
-		);
+		) || ((vm.claims && vm.claims.verified) || []).length > 0;
 	}
 
-	// Latest-attempt unknowns that survive pruning against
-	// the previous verified identity, de-duplicated.
-	function latestAttemptUnknowns(company) {
-		const attempt =
-			parseResearchEvidence(company).latest_attempt;
-		if (!attempt || typeof attempt !== 'object') {
-			return [];
-		}
-		const established =
-			reconcileResearchIdentity(company).established;
-		const seen = new Set();
-		return (Array.isArray(attempt.unknowns)
-			? attempt.unknowns
-			: []
-		)
-			.map(unknown => researchUnknownText(unknown))
-			.filter(text => {
-				const field = researchUnknownField(text);
-				const key = researchDedupeKey(text);
-				if (!text || seen.has(key)
-					|| (field && established.has(field))) {
-					return false;
-				}
-				seen.add(key);
-				return true;
-			});
-	}
-
-	function latestAttemptUnknownKeys(company) {
-		return new Set(
-			latestAttemptUnknowns(company)
-				.map(text => researchDedupeKey(text))
-				.filter(Boolean)
-		);
-	}
-
-	// Latest insufficient attempt, kept visually separate
-	// from the preserved previous research above it.  Its
-	// unknowns never contradict the previous verified
-	// identity, and any partial verified findings of the
-	// attempt are shown here, de-duplicated against the
-	// previous claims and their sources.
-	function renderLatestResearchAttempt(
-		company,
-		diagnosticsHtml = ''
-	) {
-		const researchEvidence =
-			parseResearchEvidence(company);
-		const attempt = researchEvidence.latest_attempt;
-		if (!attempt || typeof attempt !== 'object') {
+	// Latest attempt, rendered from its own canonical
+	// section and kept visually separate from the preserved
+	// previous research above it.
+	function renderLatestResearchAttempt(company, diagnosticsHtml = '') {
+		const attempt = researchViewModel(company).latest_attempt;
+		if (!attempt || !hasPreviousVerifiedResearch(company)) {
 			return '';
 		}
-		// Without previous verified evidence the attempt
-		// already is the top-level evidence; the caller
-		// labels that section as the latest attempt instead
-		// of repeating it here.
-		if (!hasPreviousVerifiedResearch(company)) {
-			return '';
-		}
-		const previous = reconcileResearchIdentity(company);
-		const previousClaimKeys = new Set(
-			previous.claims.map(claim =>
-				claim.status + '|' + researchDedupeKey(claim.text)
-			)
-		);
-		const shownSourceKeys = new Set(
-			previous.claims.flatMap(claim =>
-				(claim.source_urls || []).map(
-					url => researchSourceUrlKey(url)
-				)
-			)
-		);
-		const attemptClaims = normalizeResearchClaims(attempt.claims)
-			.filter(claim => claim.status !== 'unknown')
-			.filter(claim => !previousClaimKeys.has(
-				claim.status + '|' + researchDedupeKey(claim.text)
-			));
-		// Verified identity entries of the attempt without a
-		// claim still surface as findings.
-		const claimedFields = new Set(
-			attemptClaims.map(claim => claim.field)
-		);
-		(Array.isArray(attempt.identity_fields)
-			? attempt.identity_fields
-			: []
-		).forEach(entry => {
-			if (!entry || typeof entry !== 'object') {
-				return;
-			}
-			const field = canonicalResearchField(entry.field);
-			const value = String(entry.value || '').trim();
-			const state = normalizeResearchState(
-				entry.state || entry.status,
-				Boolean(value)
-			);
-			if (!field || !value || state !== 'verified'
-				|| claimedFields.has(field)
-				|| previous.established.has(field)) {
-				return;
-			}
-			claimedFields.add(field);
-			attemptClaims.push({
-				field,
-				text: `${researchIdentityFieldLabel(field)}: ${value}`,
-				status: 'verified',
-				strength: normalizeResearchStrength(
-					entry.strength,
-					'verified'
-				),
-				source_urls: dedupeResearchUrls(entry.source_urls || [])
-			});
-		});
-		const findingItems = attemptClaims
-			.map(claim =>
-				renderResearchClaimItem(claim, shownSourceKeys)
-			)
+		const shownSourceIds = new Set();
+		const findings = [
+			...((attempt.claims && attempt.claims.verified) || []),
+			...((attempt.claims && attempt.claims.inferred) || [])
+		];
+		const findingItems = findings
+			.map(claim => renderResearchClaimItem(company, claim, shownSourceIds))
 			.join('');
-		const unknownItems = latestAttemptUnknowns(company)
+		const unknownItems = (attempt.unknowns || [])
+			.map(unknown => researchUnknownText(unknown))
+			.filter(Boolean)
 			.map(text => `
-					<li class="ai-sales-research-claim is-unknown">
-						<span class="ai-sales-research-claim-icon">${researchIcon('unknown')}</span>
-						<span class="ai-sales-research-claim-body"><span class="ai-sales-research-claim-text">${escapeHtml(text)}</span></span>
-					</li>`)
+				<li class="ai-sales-research-claim is-unknown">
+					<span class="ai-sales-research-claim-icon">${researchIcon('unknown')}</span>
+					<span class="ai-sales-research-claim-body"><span class="ai-sales-research-claim-text">${escapeHtml(text)}</span></span>
+				</li>`)
 			.join('');
 		return `
 			<div class="ai-sales-research-latest">
@@ -4666,9 +3968,6 @@ window.loadAiSales = async function () {
 				hasPreviousVerifiedResearch(company);
 			// Unknowns repeated by the latest attempt are
 			// shown there once, not again as previous ones.
-			const excludeUnknowns = latestHtml
-				? latestAttemptUnknownKeys(company)
-				: new Set();
 			return shell(`
 				<div class="ai-sales-research-alert ai-sales-research-alert--warning" role="status">
 					${researchIcon('warning')}
@@ -4678,7 +3977,7 @@ window.loadAiSales = async function () {
 					<h4 class="ai-sales-research-section-title">${escapeHtml(hasPrevious ? researchTr('previous_evidence', 'Previous verified evidence') : researchTr('latest_attempt', 'Latest research attempt'))}</h4>
 					${renderResearchLead(company)}
 					${renderResearchIdentityFields(company)}
-					${renderResearchClaims(company, excludeUnknowns)}
+					${renderResearchClaims(company)}
 					${renderResearchSources(company)}
 				</div>
 				${latestHtml || diagnosticsHtml}
@@ -5131,7 +4430,7 @@ window.loadAiSales = async function () {
 									<path d="M13 15h2"></path>
 									<path d="M10 21v-3h4v3"></path>
 								</svg>
-								Company information
+								${escapeHtml(researchTr('company_information', 'Company information'))}
 							</span>
 						</h3>
 
@@ -5565,7 +4864,7 @@ window.loadAiSales = async function () {
 								<path d="M10.5 13.5L18 6"></path>
 								<path d="M17.5 3.5v3h3"></path>
 							</svg>
-							Sales Opportunity
+													${escapeHtml(researchTr('sales_opportunity', 'Sales Opportunity'))}
 						</span>
 					</h3>
 
@@ -5594,7 +4893,7 @@ window.loadAiSales = async function () {
 							<path d="M10.5 13.5L18 6"></path>
 							<path d="M17.5 3.5v3h3"></path>
 						</svg>
-						Sales Opportunity
+												${escapeHtml(researchTr('sales_opportunity', 'Sales Opportunity'))}
 					</span>
 				</h3>
 
@@ -5731,7 +5030,7 @@ window.loadAiSales = async function () {
 							<path d="M10.5 13.5L18 6"></path>
 							<path d="M17.5 3.5v3h3"></path>
 						</svg>
-						Sales Opportunity
+												${escapeHtml(researchTr('sales_opportunity', 'Sales Opportunity'))}
 					</span>
 				</h3>
 
@@ -6796,7 +6095,7 @@ window.loadAiSales = async function () {
 						></path>
 					</svg>
 
-					Contacts
+					${escapeHtml(researchTr('contacts', 'Contacts'))}
 				</span>
 			</h3>
 
@@ -6845,7 +6144,7 @@ window.loadAiSales = async function () {
 								></path>
 							</svg>
 
-							Contacts
+							${escapeHtml(researchTr('contacts', 'Contacts'))}
 						</span>
 
 
@@ -7027,7 +6326,7 @@ window.loadAiSales = async function () {
 				contactsContainer.innerHTML = `
 					<div class="ai-sales-card-title ai-sales-contacts-header">
 						<span>
-							Contacts
+							${escapeHtml(researchTr('contacts', 'Contacts'))}
 						</span>
 
 						<span class="bubble bubble-neutral">
@@ -7051,7 +6350,7 @@ window.loadAiSales = async function () {
 				contactsContainer.innerHTML = `
 					<div class="ai-sales-card-title ai-sales-contacts-header">
 						<span>
-							Contacts
+							${escapeHtml(researchTr('contacts', 'Contacts'))}
 						</span>
 
 						<span
@@ -7095,7 +6394,7 @@ window.loadAiSales = async function () {
 				contactsContainer.innerHTML = `
 					<div class="ai-sales-card-title ai-sales-contacts-header">
 						<span>
-							Contacts
+							${escapeHtml(researchTr('contacts', 'Contacts'))}
 						</span>
 
 						<span
@@ -7194,7 +6493,7 @@ window.loadAiSales = async function () {
 								<path d="M6 20h12"></path>
 							</svg>
 							
-							Contacts
+							${escapeHtml(researchTr('contacts', 'Contacts'))}
 						</span>
 
 						<span
@@ -7251,7 +6550,7 @@ window.loadAiSales = async function () {
 								<path d="M6 20h12"></path>
 							</svg>
 
-							Contacts
+							${escapeHtml(researchTr('contacts', 'Contacts'))}
 						</span>
 
 						<span
@@ -7292,7 +6591,7 @@ window.loadAiSales = async function () {
 							<path d="M6 20h12"></path>
 						</svg>
 
-						Contacts
+						${escapeHtml(researchTr('contacts', 'Contacts'))}
 					</span>
 
 					<span
@@ -7319,7 +6618,7 @@ window.loadAiSales = async function () {
 
 			contactsContainer.innerHTML = `
 				<h3>
-					Contacts
+					${escapeHtml(researchTr('contacts', 'Contacts'))}
 				</h3>
 
 				<p style="color:red;">

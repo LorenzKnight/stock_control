@@ -125,6 +125,7 @@ const baseCompany = {
 	language: 'es',
 	description: 'Auto parts wholesaler.',
 	manually_verified_fields: '["city"]',
+	research_view_model:{fields:[{field:'verified_name',value:'Onelux, S.R.L.',state:'verified',strength:'official',source_ids:['src-1']},{field:'country',value:'Dominican Republic',state:'verified',strength:'external',source_ids:[]},{field:'city',value:'Santo Domingo',state:'verified',strength:'manual',source_ids:[]},{field:'industry',value:'Auto parts',state:'inferred',strength:'inferred',source_ids:[]},{field:'language',value:null,state:'unknown',strength:'unknown',source_ids:[]}],claims:{verified:[{field:'verified_name',text:'Onelux, S.R.L.',status:'verified',strength:'official',source_ids:['src-1'],attempt:'last_successful'}],inferred:[{field:'industry',text:'Sells to workshops',status:'inferred',strength:'inferred',source_ids:[],attempt:'last_successful'}],unknown:[{field:'general',text:'Exact branch count',status:'unknown',strength:'unknown',source_ids:[],attempt:'last_successful'}]},sources:[{id:'src-1',url:'https://onelux.example.com/about',title:'About Onelux',source_type:'official_website',page_kind:'about',corroborated:true},{id:'src-2',url:'https://registry.example.com/onelux',title:null,source_type:null,page_kind:null,corroborated:null}],latest_attempt:null,qualification:{score:null,stale:false,latest_research_at:null},diagnostics:[]},
 	research_summary:
 		'Onelux distributes auto parts to workshops ' +
 		'across the Dominican Republic.',
@@ -388,6 +389,12 @@ const baseCompany = {
 		qualification_score: 88,
 		qualification_level: 'HIGH',
 		qualified_at: '2026-12-20 09:00:00',
+		research_view_model: {
+			...baseCompany.research_view_model,
+			claims: {...baseCompany.research_view_model.claims, unknown: []},
+			latest_attempt: {status:'INSUFFICIENT_EVIDENCE',succeeded:false,attempted_at:'2026-12-22 07:30:00',fields:[],claims:{verified:[],inferred:[],unknown:[]},unknowns:['Exact branch count','Legal identity not reconfirmed']},
+			qualification: {score:88,stale:true,latest_research_at:'2026-12-22 07:30:00'}
+		},
 		research_evidence: JSON.stringify({
 			...JSON.parse(baseCompany.research_evidence),
 			diagnostics: undefined,
@@ -642,6 +649,11 @@ const baseCompany = {
 	const spanish = render({
 		...baseCompany,
 		research_status: 'INSUFFICIENT_EVIDENCE',
+		research_view_model: {
+			...baseCompany.research_view_model,
+			claims: {verified:[],inferred:[],unknown:[{field:'country',text:'Verified country could not be established from the evidence.',status:'unknown',strength:'unknown',source_ids:[],attempt:'last_successful'}]},
+			latest_attempt: null
+		},
 		research_evidence: JSON.stringify({
 			unknowns: [
 				'Verified country could not be established ' +

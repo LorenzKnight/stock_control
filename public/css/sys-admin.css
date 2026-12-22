@@ -2314,3 +2314,27 @@
 		align-items: flex-start;
 	}
 }
+
+/* Canonical view-model presentation fixes (scoped):
+   long meta values wrap instead of overlapping siblings,
+   the progress spinner keeps its own space, and muted
+   research text keeps readable contrast. */
+.ai-sales-company-meta span,
+.ai-sales-company-list td p,
+.ai-sales-prospect-card-header h3 {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+.ai-sales-company-meta {
+	row-gap: 4px;
+}
+.ai-sales-research-progress-text {
+	flex: 1 1 0;
+}
+.ai-sales-research-progress .ai-sales-research-spinner {
+	flex: 0 0 20px;
+}
+.ai-sales-research-card .ai-sales-research-progress-text small,
+.ai-sales-research-card .ai-sales-research-identity-item dt {
+	color: var(--text-secondary, #475569);
+}

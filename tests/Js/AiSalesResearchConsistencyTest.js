@@ -127,6 +127,7 @@ const occurrences = (haystack, needle) =>
 		business_activity: 'Wholesale auto parts',
 		identity_source: 'VERIFIED',
 		manually_verified_fields: '[]',
+		research_view_model:{fields:[{field:'verified_name',value:'Rodasi, S.R.L.',state:'verified',strength:'official',source_ids:['src-1']},{field:'city',value:'Santo Domingo',state:'verified',strength:'official',source_ids:['src-1']}],claims:{verified:[{field:'city',text:'Verified city: Santo Domingo',status:'verified',strength:'official',source_ids:['src-1'],attempt:'last_successful'},{field:'verified_name',text:'Rodasi, S.R.L.',status:'verified',strength:'official',source_ids:['src-1'],attempt:'last_successful'}],inferred:[],unknown:[{field:'general',text:'Employee count could not be established.',status:'unknown',strength:'unknown',source_ids:[],attempt:'last_successful'}]},sources:[{id:'src-1',url:'https://rodasi.example.com/contacto',title:'Contacto',source_type:'official_website',page_kind:'contact',corroborated:true}],latest_attempt:null,qualification:{score:null,stale:false,latest_research_at:null},diagnostics:[]},
 		research_sources: JSON.stringify([
 			'https://www.rodasi.example.com/contacto/',
 			'https://rodasi.example.com/contacto'
@@ -244,6 +245,7 @@ const occurrences = (haystack, needle) =>
 		city: 'Santo Domingo',
 		identity_source: 'VERIFIED',
 		manually_verified_fields: '[]',
+		research_view_model:{fields:[{field:'country',value:'Dominican Republic',state:'verified',strength:'official',source_ids:['src-1']},{field:'city',value:'Santo Domingo',state:'verified',strength:'official',source_ids:['src-1']}],claims:{verified:[{field:'country',text:'Verified country: Dominican Republic',status:'verified',strength:'official',source_ids:['src-1'],attempt:'last_successful'},{field:'city',text:'Verified city: Santo Domingo',status:'verified',strength:'official',source_ids:['src-1'],attempt:'last_successful'}],inferred:[],unknown:[]},sources:[{id:'src-1',url:'https://proamerican.example.com/',title:null,source_type:'official_website',page_kind:'homepage',corroborated:true}],latest_attempt:{status:'INSUFFICIENT_EVIDENCE',succeeded:false,attempted_at:'2026-12-22 07:30:00',fields:[],claims:{verified:[{field:'industry',text:'Verified industry: Auto parts',status:'verified',strength:'external',source_ids:[],attempt:'latest_attempt'}],inferred:[],unknown:[]},unknowns:['Legal identity not reconfirmed']},qualification:{score:null,stale:false,latest_research_at:null},diagnostics:[]},
 		research_sources: '[]',
 		research_evidence: JSON.stringify({
 			claims: [
@@ -336,6 +338,7 @@ const occurrences = (haystack, needle) =>
 		city: 'Santo Domingo',
 		identity_source: 'VERIFIED',
 		manually_verified_fields: '[]',
+		research_view_model:{fields:[{field:'verified_name',value:'Legacy Name SRL',state:'inferred',strength:'inferred',source_ids:[]},{field:'country',value:'Dominican Republic',state:'inferred',strength:'inferred',source_ids:[]},{field:'country_code',value:'DO',state:'inferred',strength:'inferred',source_ids:[]}],claims:{verified:[],inferred:[],unknown:[{field:'country',text:'Verified country could not be established from the evidence.',status:'unknown',strength:'unknown',source_ids:[],attempt:'last_successful'},{field:'country_code',text:'Country code could not be established.',status:'unknown',strength:'unknown',source_ids:[],attempt:'last_successful'}]},sources:[],latest_attempt:null,qualification:{score:null,stale:false,latest_research_at:null},diagnostics:[]},
 		research_sources: '[]',
 		research_evidence: JSON.stringify({
 			claims: [{
@@ -374,6 +377,7 @@ const occurrences = (haystack, needle) =>
 		qualification_score: 88,
 		qualification_level: 'HIGH',
 		qualified_at: '2026-12-20 09:00:00',
+		research_view_model:{fields:[],claims:{verified:[],inferred:[],unknown:[]},sources:[],latest_attempt:null,qualification:{score:88,stale:true,latest_research_at:'2026-12-22 09:00:00'},diagnostics:[]},
 		research_evidence: '{}'
 	});
 	assert(staleNewer.includes('STALE'));
@@ -390,6 +394,7 @@ const occurrences = (haystack, needle) =>
 		qualification_score: 73,
 		qualification_level: 'MEDIUM',
 		qualified_at: '2026-12-20 09:00:00',
+		research_view_model:{fields:[],claims:{verified:[],inferred:[],unknown:[]},sources:[],latest_attempt:null,qualification:{score:73,stale:true,latest_research_at:null},diagnostics:[]},
 		research_evidence: '{}'
 	});
 	assert(staleFailed.includes('STALE'));
@@ -421,6 +426,7 @@ const occurrences = (haystack, needle) =>
 		qualified_at: '2026-12-20 09:00:00',
 		qualification_stale: true,
 		latest_research_at: '2026-12-22 07:30:00',
+		research_view_model:{fields:[],claims:{verified:[],inferred:[],unknown:[]},sources:[],latest_attempt:null,qualification:{score:82,stale:true,latest_research_at:'2026-12-22 07:30:00'},diagnostics:[]},
 		research_evidence: '{}'
 	});
 	assert(serverStale.includes('STALE'));
