@@ -5,7 +5,9 @@ fakes, so >60s of simulated evidence+AI time runs instantly and the
 budgets handed to each phase are asserted exactly.
 """
 
+import asyncio
 import json
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -17,14 +19,18 @@ from app.company_research_service import (
     ASYNC_RESEARCH_TOTAL_TIMEOUT_SECONDS,
     EVIDENCE_PHASE_TIMEOUT_SECONDS,
     RESEARCH_TOTAL_TIMEOUT_SECONDS,
+    CompanyResearchFailure,
     CompanyResearchService,
     _Evidence,
+    _FailureDecision,
+    _classify_failure_codes,
 )
 from app.company_research_validation import name_supported, phrase_supported
 from app.official_website import (
     OfficialWebsiteRetriever,
     RawResponse,
     RetrievalError,
+    RetrievalFailure,
     RetrievalLimits,
     RetrievalResult,
     RetrievedPage,
@@ -271,19 +277,32 @@ class ExecutionProfileBudgetTest(unittest.IsolatedAsyncioTestCase):
             ai_provider=TimingOutAi(),
             clock=clock,
         )
-        response = await service.research_company(
-            CompanyResearchRequest(
-                name="Rodasi SRL", website="https://rodasi.com.do",
-                domain="rodasi.com.do", execution_profile="async_research",
+        # Async AI timeout is transient, not genuine insufficient
+        # evidence: it raises retryable (503) so the PHP job retry
+        # activates, with evidence + diagnostics preserved.
+        with self.assertRaises(CompanyResearchFailure) as raised:
+            await service.research_company(
+                CompanyResearchRequest(
+                    name="Rodasi SRL", website="https://rodasi.com.do",
+                    domain="rodasi.com.do", execution_profile="async_research",
+                )
             )
-        )
-        self.assertEqual(response.outcome, "INSUFFICIENT_EVIDENCE")
-        self.assertIn("research_timeout", response.retrieval_failures)
-        self.assertTrue(response.evidence)
-        stages = {stage.stage: stage for stage in response.diagnostics.stages}
+        error = raised.exception
+        self.assertTrue(error.retryable)
+        self.assertEqual(error.failure_class, "transient")
+        self.assertEqual(error.failure_code, "research_timeout")
+        self.assertEqual(error.status_code, 503)
+        self.assertIn("research_timeout", error.retrieval_failures)
+        self.assertTrue(error.evidence)
+        diagnostics = error.diagnostics
+        self.assertTrue(diagnostics.retryable)
+        self.assertEqual(diagnostics.failure_class, "transient")
+        self.assertEqual(diagnostics.failure_code, "research_timeout")
+        self.assertEqual(diagnostics.code, "research_timeout")
+        stages = {stage.stage: stage for stage in diagnostics.stages}
         self.assertEqual(stages["ai"].status, "timeout")
         self.assertEqual(stages["budget"].status, "partial")
-        self.assertAlmostEqual(response.diagnostics.elapsed_ms, 90000.0)
+        self.assertAlmostEqual(diagnostics.elapsed_ms, 90000.0)
 
 
 class FakeResolver:
@@ -910,6 +929,564 @@ class ProviderFailureDiagnosticsTest(unittest.IsolatedAsyncioTestCase):
             body["diagnostics"]["execution_profile"], "async_research"
         )
         self.assertEqual(body["diagnostics"]["total_budget_seconds"], 90.0)
+
+
+class RetryableVsGenuineTest(unittest.IsolatedAsyncioTestCase):
+    """Genuine/permanent insufficient completes; transient async raises.
+
+    The PHP worker completes a job on 200 INSUFFICIENT_EVIDENCE and
+    retries only non-2xx 408/429/5xx (definitive on other 4xx), so
+    these assertions pin the exact contract that activates retry.
+    """
+
+    def _request(self, profile="async_research"):
+        return CompanyResearchRequest(
+            name="Rodasi SRL", website="https://rodasi.com.do",
+            domain="rodasi.com.do", execution_profile=profile,
+        )
+
+    def _service(self, clock, retrieval, search=None, ai=None):
+        return CompanyResearchService(
+            retriever=RecordingRetriever(clock, retrieval),
+            search_provider=search or RecordingSearch(),
+            ai_provider=ai or RecordingAi(clock, rodasi_analysis()),
+            clock=clock,
+        )
+
+    @staticmethod
+    def _empty_retrieval(*codes):
+        return RetrievalResult(
+            start_url="https://rodasi.com.do/",
+            failures=tuple(
+                RetrievalFailure(url="https://rodasi.com.do/", code=code)
+                for code in codes
+            ),
+        )
+
+    def testClassificationTable(self):
+        cases = {
+            "total_timeout": "transient",
+            "evidence_budget_exhausted": "transient",
+            "dns_resolution_failed": "transient",
+            "connection_failed": "transient",
+            "http_408": "transient",
+            "http_429": "transient",
+            "http_503": "transient",
+            "robots_http_503": "transient",
+            "robots_total_timeout": "transient",
+            "non_public_address": "permanent",
+            "robots_non_public_address": "permanent",
+            "robots_disallowed": "permanent",
+            "tls_failed": "permanent",
+            "http_403": "permanent",
+            "http_404": "permanent",
+            "insufficient_page_text": "genuine_insufficient_evidence",
+            "name_mismatch": "genuine_insufficient_evidence",
+            "some_unknown_code": "genuine_insufficient_evidence",
+        }
+        for code, expected in cases.items():
+            with self.subTest(code=code):
+                decision = _classify_failure_codes([code])
+                self.assertEqual(decision.failure_class, expected)
+                self.assertEqual(decision.retryable, expected == "transient")
+                self.assertEqual(
+                    decision.raise_async, expected == "transient"
+                )
+        # A transient source wins over a permanent one: a later
+        # attempt through that source may still succeed, and the
+        # permanent check is re-run, never bypassed.
+        mixed = _classify_failure_codes(["non_public_address", "http_503"])
+        self.assertTrue(mixed.retryable)
+        self.assertEqual(mixed.failure_code, "http_503")
+
+    async def testAsyncGenuineInsufficientCompletes(self):
+        clock = FakeClock()
+        ai = RecordingAi(clock, rodasi_analysis())
+        service = self._service(
+            clock, self._empty_retrieval("insufficient_page_text"), ai=ai
+        )
+        response = await service.research_company(self._request())
+        self.assertEqual(response.outcome, "INSUFFICIENT_EVIDENCE")
+        self.assertFalse(response.retryable)
+        self.assertEqual(
+            response.failure_class, "genuine_insufficient_evidence"
+        )
+        self.assertEqual(response.failure_code, "insufficient_evidence")
+        self.assertFalse(response.diagnostics.retryable)
+        self.assertEqual(
+            response.diagnostics.failure_class,
+            "genuine_insufficient_evidence",
+        )
+        self.assertEqual(ai.calls, [])
+
+    async def testAsyncPermanentSecurityAndRobotsComplete(self):
+        for code in ("non_public_address", "robots_disallowed", "http_404"):
+            with self.subTest(code=code):
+                clock = FakeClock()
+                service = self._service(
+                    clock, self._empty_retrieval(code)
+                )
+                response = await service.research_company(self._request())
+                self.assertEqual(response.outcome, "INSUFFICIENT_EVIDENCE")
+                self.assertFalse(response.retryable)
+                self.assertEqual(response.failure_class, "permanent")
+                self.assertEqual(response.failure_code, code)
+                self.assertFalse(response.diagnostics.retryable)
+                self.assertEqual(response.diagnostics.code, code)
+
+    async def testAsyncTransientRetrievalRaisesSyncKeepsOutcome(self):
+        class TimingOutRetriever:
+            async def retrieve(self, website=None, domain=None,
+                               timeout_seconds=None,
+                               execution_profile="sync"):
+                raise TimeoutError()
+
+        for profile in ("async_research", "sync"):
+            with self.subTest(profile=profile):
+                clock = FakeClock()
+                service = CompanyResearchService(
+                    retriever=TimingOutRetriever(),
+                    search_provider=RecordingSearch(),
+                    ai_provider=RecordingAi(clock, rodasi_analysis()),
+                    clock=clock,
+                )
+                if profile == "async_research":
+                    with self.assertRaises(
+                        CompanyResearchFailure
+                    ) as raised:
+                        await service.research_company(
+                            self._request(profile)
+                        )
+                    error = raised.exception
+                    self.assertTrue(error.retryable)
+                    self.assertEqual(error.failure_class, "transient")
+                    self.assertEqual(
+                        error.failure_code, "official_retrieval_timeout"
+                    )
+                    self.assertEqual(error.status_code, 503)
+                    codes = {
+                        event.code for event in error.diagnostics.events
+                    }
+                    self.assertIn("evidence_budget_exhausted", codes)
+                    self.assertTrue(error.diagnostics.retryable)
+                else:
+                    # Sync compatibility: same structured outcome,
+                    # now explicitly marked transient/retryable.
+                    response = await service.research_company(
+                        self._request(profile)
+                    )
+                    self.assertEqual(
+                        response.outcome, "INSUFFICIENT_EVIDENCE"
+                    )
+                    self.assertTrue(response.retryable)
+                    self.assertEqual(response.failure_class, "transient")
+                    self.assertEqual(
+                        response.failure_code, "official_retrieval_timeout"
+                    )
+                    self.assertTrue(response.diagnostics.retryable)
+
+    async def testAsyncTransientHttp503Raises(self):
+        clock = FakeClock()
+        service = self._service(clock, self._empty_retrieval("http_503"))
+        with self.assertRaises(CompanyResearchFailure) as raised:
+            await service.research_company(self._request())
+        self.assertTrue(raised.exception.retryable)
+        self.assertEqual(raised.exception.failure_code, "http_503")
+        self.assertEqual(raised.exception.status_code, 503)
+
+    async def testAsyncSearchTransientVsPermanentProvider(self):
+        class FailingSearch:
+            def __init__(self, message):
+                self.message = message
+
+            async def search_companies(self, query, limit,
+                                       timeout_seconds=None):
+                raise RuntimeError(self.message)
+
+        clock = FakeClock()
+        service = self._service(
+            clock,
+            self._empty_retrieval("insufficient_page_text"),
+            search=FailingSearch(
+                "Brave Search API returned HTTP 503."
+            ),
+        )
+        with self.assertRaises(CompanyResearchFailure) as raised:
+            await service.research_company(self._request())
+        self.assertTrue(raised.exception.retryable)
+        self.assertEqual(
+            raised.exception.failure_code, "external_search_failed"
+        )
+        self.assertEqual(raised.exception.status_code, 503)
+
+        clock = FakeClock()
+        service = self._service(
+            clock,
+            self._empty_retrieval("insufficient_page_text"),
+            search=FailingSearch(
+                "Brave Search API returned HTTP 401."
+            ),
+        )
+        with self.assertRaises(CompanyResearchFailure) as raised:
+            await service.research_company(self._request())
+        self.assertFalse(raised.exception.retryable)
+        self.assertEqual(raised.exception.failure_class, "permanent")
+        self.assertEqual(
+            raised.exception.failure_code, "external_search_failed"
+        )
+        self.assertEqual(raised.exception.status_code, 422)
+
+    async def testAsyncAiProviderTransientVsPermanent(self):
+        class FailingAi:
+            def __init__(self, message):
+                self.message = message
+
+            async def generate_structured(self, **kwargs):
+                raise RuntimeError(self.message)
+
+        for message, retryable, status, code in (
+            ("OpenRouter returned HTTP 429.", True, 503,
+             "ai_provider_failed"),
+            ("OpenRouter returned HTTP 503.", True, 503,
+             "ai_provider_failed"),
+            ("OpenRouter returned HTTP 401.", False, 422,
+             "provider_error"),
+        ):
+            with self.subTest(message=message):
+                clock = FakeClock()
+                service = self._service(
+                    clock, rodasi_retrieval(), ai=FailingAi(message)
+                )
+                with self.assertRaises(
+                    CompanyResearchFailure
+                ) as raised:
+                    await service.research_company(self._request())
+                error = raised.exception
+                self.assertEqual(error.retryable, retryable)
+                self.assertEqual(error.status_code, status)
+                self.assertEqual(error.failure_code, code)
+                self.assertEqual(len(error.evidence), 3)
+                self.assertEqual(
+                    error.diagnostics.accepted_evidence_count, 3
+                )
+
+    async def testAsyncAiSdkStatusErrorClassified(self):
+        # SDK status errors are not RuntimeErrors; they still carry
+        # diagnostics and the permanent/transient classification.
+        class SdkError(Exception):
+            status_code = 401
+
+        class FailingAi:
+            async def generate_structured(self, **kwargs):
+                raise SdkError("unauthorized")
+
+        clock = FakeClock()
+        service = self._service(
+            clock, rodasi_retrieval(), ai=FailingAi()
+        )
+        with self.assertRaises(CompanyResearchFailure) as raised:
+            await service.research_company(self._request())
+        self.assertFalse(raised.exception.retryable)
+        self.assertEqual(raised.exception.failure_code, "provider_error")
+        self.assertEqual(raised.exception.status_code, 422)
+        self.assertEqual(len(raised.exception.evidence), 3)
+
+    async def testSyncAiTimeoutKeepsInsufficientOutcome(self):
+        clock = FakeClock()
+
+        class TimingOutAi:
+            async def generate_structured(self, **kwargs):
+                raise RuntimeError("OpenRouter request timed out.")
+
+        service = self._service(
+            clock, rodasi_retrieval(), ai=TimingOutAi()
+        )
+        response = await service.research_company(self._request("sync"))
+        self.assertEqual(response.outcome, "INSUFFICIENT_EVIDENCE")
+        self.assertTrue(response.retryable)
+        self.assertEqual(response.failure_class, "transient")
+        self.assertEqual(response.failure_code, "research_timeout")
+        self.assertIn("research_timeout", response.retrieval_failures)
+        self.assertTrue(response.evidence)
+
+    async def testAsyncSufficientDespiteTransientSubpageVerifies(self):
+        clock = FakeClock()
+        retrieval = rodasi_retrieval()
+        retrieval = RetrievalResult(
+            start_url=retrieval.start_url,
+            pages=retrieval.pages,
+            failures=(
+                RetrievalFailure(
+                    url="https://rodasi.com.do/contacto", code="http_503"
+                ),
+            ),
+            robots_status=retrieval.robots_status,
+        )
+        service = self._service(clock, retrieval)
+        response = await service.research_company(self._request())
+        self.assertEqual(response.status, "verified")
+        self.assertFalse(response.retryable)
+        self.assertIsNone(response.failure_class)
+        self.assertIsNone(response.diagnostics.failure_class)
+
+    async def testAsyncAnalysisRejectedIsGenuine(self):
+        clock = FakeClock()
+        analysis = CompanyResearchAnalysis(
+            status="insufficient_evidence",
+            outcome="INSUFFICIENT_EVIDENCE",
+            summary=None,
+            unknowns=["Verified activity could not be established."],
+        )
+        service = self._service(
+            clock, rodasi_retrieval(),
+            ai=RecordingAi(clock, analysis),
+        )
+        response = await service.research_company(self._request())
+        self.assertEqual(response.outcome, "INSUFFICIENT_EVIDENCE")
+        self.assertFalse(response.retryable)
+        self.assertEqual(
+            response.failure_class, "genuine_insufficient_evidence"
+        )
+
+    def testEndpointRetryableAndPermanentErrorBodies(self):
+        import os
+        from unittest.mock import patch
+
+        from fastapi.testclient import TestClient
+
+        from app.main import app
+        from app.schemas import (
+            CompanyResearchDiagnostics,
+            CompanyResearchEvidence,
+        )
+
+        for retryable, status, failure_class, code in (
+            (True, 503, "transient", "research_timeout"),
+            (False, 422, "permanent", "provider_error"),
+        ):
+            with self.subTest(status=status):
+                error = CompanyResearchFailure(
+                    "controlled failure",
+                    decision=_FailureDecision(
+                        retryable=retryable,
+                        failure_class=failure_class,
+                        failure_code=code,
+                        raise_async=True,
+                    ),
+                    diagnostics=CompanyResearchDiagnostics(
+                        retryable=retryable,
+                        failure_class=failure_class,
+                        failure_code=code,
+                        execution_profile="async_research",
+                        evidence_budget_seconds=45.0,
+                        total_budget_seconds=90.0,
+                        retrieved_count=1,
+                        accepted_evidence_count=1,
+                    ),
+                    status_code=status,
+                    evidence=[
+                        CompanyResearchEvidence(
+                            index=0,
+                            url="https://rodasi.com.do/",
+                            source_type="official_website",
+                            page_kind="homepage",
+                            retrieved=True,
+                            corroborated=True,
+                        )
+                    ],
+                    retrieval_failures=[code],
+                )
+                service = AsyncMock()
+                service.research_company.side_effect = error
+                client = TestClient(app, raise_server_exceptions=False)
+                with patch.dict(
+                    os.environ, {"AI_SALES_AGENT_TOKEN": "test-token"}
+                ), patch("app.main.CompanyResearchService") as cls:
+                    cls.return_value = service
+                    response = client.post(
+                        "/research-company",
+                        headers={"Authorization": "Bearer test-token"},
+                        json={
+                            "name": "Rodasi SRL",
+                            "execution_profile": "async_research",
+                        },
+                    )
+                self.assertEqual(response.status_code, status)
+                body = response.json()
+                self.assertEqual(body["retryable"], retryable)
+                self.assertEqual(body["failure_class"], failure_class)
+                self.assertEqual(body["failure_code"], code)
+                self.assertEqual(body["code"], code)
+                self.assertEqual(
+                    body["diagnostics"]["failure_code"], code
+                )
+                self.assertEqual(
+                    body["diagnostics"]["retryable"], retryable
+                )
+                self.assertEqual(len(body["evidence"]), 1)
+                self.assertEqual(body["retrieval_failures"], [code])
+
+
+class PartialEvidenceBudgetTest(unittest.IsolatedAsyncioTestCase):
+    """Partial pages + diagnostics survive evidence-budget exhaustion."""
+
+    async def testRetrieverReturnsPartialOnInternalBudgetExhaustion(self):
+        clock = FakeClock()
+        routes = {
+            "https://rodasi.com.do/robots.txt": RawResponse(404, {}, b""),
+            "https://rodasi.com.do/": html(
+                (FIXTURES / "rodasi_home.html").read_bytes()
+            ),
+            "https://rodasi.com.do/nosotros": html(
+                (FIXTURES / "rodasi_about.html").read_bytes()
+            ),
+        }
+        # Homepage takes 4s of a 5s budget; the about page then runs
+        # out of budget.  The homepage must still be returned.
+        transport = SlowTransport(clock, routes, latency=4.0)
+        retriever = OfficialWebsiteRetriever(
+            resolver=FakeResolver(), transport=transport, clock=clock
+        )
+        result = await retriever.retrieve(
+            website="https://rodasi.com.do",
+            execution_profile="async_research",
+            timeout_seconds=5.0,
+        )
+        self.assertEqual([page.page_kind for page in result.pages],
+                         ["homepage"])
+        self.assertIn("total_timeout", result.failure_codes)
+        codes = {event.code for event in result.diagnostics}
+        self.assertIn("text_extracted", codes)
+        self.assertIn("total_timeout", codes)
+        self.assertLessEqual(clock.now - 1000.0, 5.0)
+
+    def _hanging_transport(self, homepage_body):
+        class HangingTransport:
+            def __init__(self):
+                self.calls = []
+
+            async def fetch(self, url, pinned_ip, timeout, max_bytes):
+                self.calls.append(url)
+                if url.endswith("/robots.txt"):
+                    return RawResponse(404, {}, b"")
+                if url == "https://rodasi.com.do/":
+                    return html(homepage_body)
+                # A page that never answers inside the budget; the
+                # outer evidence deadline cancels retrieval here.
+                await asyncio.sleep(10)
+                raise AssertionError("unreachable")
+
+        return HangingTransport()
+
+    async def testPartialHomepageVerifiesAfterOuterDeadlineCancels(self):
+        transport = self._hanging_transport(
+            (FIXTURES / "rodasi_home.html").read_bytes()
+        )
+        retriever = OfficialWebsiteRetriever(
+            resolver=FakeResolver(), transport=transport
+        )
+        clock = FakeClock()
+        service = CompanyResearchService(
+            retriever=retriever,
+            search_provider=RecordingSearch(),
+            ai_provider=RecordingAi(clock, rodasi_analysis()),
+            # Small real budgets: evidence deadline cancels the
+            # hanging about page; total budget is not extended.
+            evidence_timeout_seconds=0.3,
+            total_timeout_seconds=2.0,
+        )
+        started = time.monotonic()
+        response = await service.research_company(
+            CompanyResearchRequest(
+                name="Rodasi SRL", website="https://rodasi.com.do",
+                domain="rodasi.com.do", execution_profile="async_research",
+            )
+        )
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(response.status, "verified")
+        self.assertEqual(len(response.evidence), 1)
+        self.assertEqual(response.evidence[0].page_kind, "homepage")
+        self.assertIn(
+            "official_retrieval_timeout", response.retrieval_failures
+        )
+        self.assertEqual(response.diagnostics.retrieved_count, 1)
+        codes = {event.code for event in response.diagnostics.events}
+        self.assertIn("text_extracted", codes)
+        self.assertIn("evidence_budget_exhausted", codes)
+
+    async def testPartialInsufficientPagePreservedOnRetryableRaise(self):
+        body = (
+            b"<html><head><title>Welcome</title></head><body>"
+            b"<p>Welcome to our website. Please browse our pages "
+            b"and services.</p></body></html>"
+        )
+        transport = self._hanging_transport(body)
+        retriever = OfficialWebsiteRetriever(
+            resolver=FakeResolver(), transport=transport
+        )
+        clock = FakeClock()
+        service = CompanyResearchService(
+            retriever=retriever,
+            search_provider=RecordingSearch(),
+            ai_provider=RecordingAi(clock, rodasi_analysis()),
+            evidence_timeout_seconds=0.3,
+            total_timeout_seconds=2.0,
+        )
+        started = time.monotonic()
+        with self.assertRaises(CompanyResearchFailure) as raised:
+            await service.research_company(
+                CompanyResearchRequest(
+                    name="Rodasi SRL", website="https://rodasi.com.do",
+                    domain="rodasi.com.do",
+                    execution_profile="async_research",
+                )
+            )
+        self.assertLess(time.monotonic() - started, 1.5)
+        error = raised.exception
+        self.assertTrue(error.retryable)
+        self.assertEqual(error.status_code, 503)
+        # The already-retrieved homepage survives in the failure,
+        # with its diagnostics, instead of being discarded with the
+        # cancelled retrieval coroutine.
+        self.assertEqual(len(error.evidence), 1)
+        self.assertEqual(error.evidence[0].page_kind, "homepage")
+        self.assertEqual(error.diagnostics.retrieved_count, 1)
+        self.assertEqual(error.diagnostics.accepted_evidence_count, 1)
+        codes = {event.code for event in error.diagnostics.events}
+        self.assertIn("text_extracted", codes)
+        self.assertIn("evidence_budget_exhausted", codes)
+        self.assertIn("official_retrieval_timeout",
+                      error.retrieval_failures)
+
+    async def testPartialSnapshotCallbackSurvivesCancellation(self):
+        transport = self._hanging_transport(
+            (FIXTURES / "rodasi_home.html").read_bytes()
+        )
+        retriever = OfficialWebsiteRetriever(
+            resolver=FakeResolver(), transport=transport
+        )
+        snapshots = []
+        task = asyncio.create_task(
+            retriever.retrieve(
+                website="https://rodasi.com.do",
+                execution_profile="async_research",
+                timeout_seconds=45.0,
+                partial_result_callback=snapshots.append,
+            )
+        )
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(snapshots)
+        last = snapshots[-1]
+        self.assertEqual([page.page_kind for page in last.pages],
+                         ["homepage"])
+        self.assertIn(
+            "text_extracted",
+            {event.code for event in last.diagnostics},
+        )
+
 
 
 if __name__ == "__main__":

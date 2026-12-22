@@ -1462,11 +1462,17 @@ window.loadAiSales = async function () {
 	// Re-runs are queued server-side (HTTP 202) and polled;
 	// disconnecting or refreshing does not cancel them.
 	// Browser state is kept per company in sessionStorage
-	// together with the owning user id returned by the
-	// server, and every status read is scoped to the
-	// authenticated owner server-side: a saved job from
-	// another account answers 404 and is cleared without
-	// showing any of its status or diagnostics.
+	// bound to the authenticated user id BEFORE the enqueue
+	// POST (verified fresh from the server, never taken
+	// from page state), and every status read is scoped to
+	// the authenticated owner server-side. A lost 202 is
+	// therefore only ever resubmitted by the same account:
+	// after a logout/login as someone else the saved state
+	// is cleared without resubmitting it, polling it or
+	// showing any of its status/diagnostics. Unbound legacy
+	// state (saved before this binding existed) is likewise
+	// never resubmitted; recovery falls back to the
+	// owner-scoped latest-job lookup.
 	const researchPolling = new Map();
 
 	function researchJobStorage() {
@@ -1591,7 +1597,14 @@ window.loadAiSales = async function () {
 		Object.entries(diagnostics).forEach(
 			([key, value]) => {
 				if (
-					['reasons', 'code', 'message']
+					[
+						'reasons',
+						'code',
+						'message',
+						'retryable',
+						'failure_class',
+						'failure_code'
+					]
 						.includes(key)
 				) {
 					return;
@@ -1967,23 +1980,129 @@ window.loadAiSales = async function () {
 		}
 	}
 
-	async function submitResearchRerun(salesCompanyId) {
+	// Fresh authenticated identity from the server. The
+	// saved research state is bound to this user id before
+	// any enqueue POST; page globals are never trusted for
+	// it because they can lag a logout/login.
+	async function currentResearchUser() {
+		try {
+			const { response, data } =
+				await fetchDiscoveryJson(
+					'api/get_sales_research_status.php' +
+						'?current_user=1',
+					{
+						headers: {
+							'Accept': 'application/json'
+						}
+					},
+					window.__AI_SALES_FETCH_TIMEOUT_MS ||
+						10000
+				);
+			const userId = Number(data?.data?.user_id);
+			if (
+				response.ok &&
+				data?.success &&
+				Number.isInteger(userId) &&
+				userId > 0
+			) {
+				return { userId, status: response.status };
+			}
+			return { userId: null, status: response.status };
+		} catch (networkError) {
+			return { userId: null, status: 0 };
+		}
+	}
+
+	function showResearchAuthFailure(
+		salesCompanyId,
+		status
+	) {
+		showResearchJobStatus(
+			salesCompanyId,
+			status === 401 || status === 403
+				? researchTr(
+						'research_session_expired',
+						'Your session has expired. Sign in again to resume checking the research.'
+					)
+				: researchTr(
+						'research_queue_failed',
+						'Could not queue company research. Submit again to safely resume the same request.'
+					),
+			null,
+			true
+		);
+		setResearchButtonBusy(
+			salesCompanyId,
+			false,
+			researchTr('retry_research', 'Retry research')
+		);
+	}
+
+	async function submitResearchRerun(
+		salesCompanyId,
+		options = {}
+	) {
+		// Bind first, enqueue second: without a verified
+		// authenticated user nothing is saved or posted, so
+		// a lost 202 can never be replayed by whoever signs
+		// in next on this browser.
+		const auth = options.currentUserId
+			? {
+					userId: Number(options.currentUserId),
+					status: 200
+				}
+			: await currentResearchUser();
+		if (!auth.userId) {
+			showResearchAuthFailure(
+				salesCompanyId,
+				auth.status
+			);
+			return;
+		}
+
 		const saved = readResearchJobState(salesCompanyId);
-		// A saved state without a job id means the 202 was
-		// lost: resubmitting reuses the exact idempotency
-		// key, so the server returns the same job. A failed
-		// job is never reused; retrying starts a new one.
+		const sameAccount =
+			Boolean(saved) &&
+			Number(saved.userId) === auth.userId;
+
+		if (sameAccount && saved.jobId && !saved.failed) {
+			await pollResearchJob(
+				salesCompanyId,
+				Number(saved.jobId)
+			);
+			return;
+		}
+
+		if (options.recovery && !sameAccount) {
+			// Automatic recovery must never submit another
+			// account's (or an unbound legacy) request.
+			if (saved) {
+				saveResearchJobState(salesCompanyId, null);
+			}
+			return;
+		}
+
+		// A same-account saved state without a job id means
+		// the 202 was lost: resubmitting reuses the exact
+		// idempotency key, so the server returns the same
+		// job. Another account's state, a failed job and
+		// unbound legacy state are discarded and a manual
+		// submit starts a fresh request for this user.
 		const state =
-			saved &&
+			sameAccount &&
 			!saved.jobId &&
 			!saved.failed &&
 			saved.requestKey
-				? saved
+				? {
+						...saved,
+						companyId: salesCompanyId,
+						userId: auth.userId
+					}
 				: {
 						companyId: salesCompanyId,
 						requestKey: newResearchRequestKey(),
 						jobId: null,
-						userId: null
+						userId: auth.userId
 					};
 		saveResearchJobState(salesCompanyId, state);
 		setResearchButtonBusy(
@@ -2004,7 +2123,14 @@ window.loadAiSales = async function () {
 					},
 					body: JSON.stringify({
 						sales_company_id: salesCompanyId,
-						idempotency_key: state.requestKey
+						idempotency_key: state.requestKey,
+						// Compared server-side with the
+						// session user (never trusted as
+						// identity): an account switch
+						// between binding and enqueue
+						// cannot enqueue this request
+						// under the other account.
+						expected_user_id: auth.userId
 					})
 				},
 				window.__AI_SALES_FETCH_TIMEOUT_MS || 15000
@@ -2039,19 +2165,29 @@ window.loadAiSales = async function () {
 			) {
 				saveResearchJobState(salesCompanyId, null);
 			}
+			// 401/403 (including an expected-user mismatch
+			// after an account switch) keep the bound state
+			// so the owning account can still recover the
+			// same request after signing in again.
 			showResearchJobStatus(
 				salesCompanyId,
-				data?.success === false &&
-					response.status < 500
-					? data.message ||
-						researchTr(
-							'research_queue_failed',
-							'Could not queue company research.'
+				response.status === 401 ||
+					response.status === 403
+					? researchTr(
+							'research_session_expired',
+							'Your session has expired. Sign in again to resume checking the research.'
 						)
-					: researchTr(
-							'research_queue_failed',
-							'Could not queue company research. Submit again to safely resume the same request.'
-						),
+					: data?.success === false &&
+							response.status < 500
+						? data.message ||
+							researchTr(
+								'research_queue_failed',
+								'Could not queue company research.'
+							)
+						: researchTr(
+								'research_queue_failed',
+								'Could not queue company research. Submit again to safely resume the same request.'
+							),
 				null,
 				true
 			);
@@ -2063,12 +2199,21 @@ window.loadAiSales = async function () {
 			return;
 		}
 
+		if (
+			data.data.user_id &&
+			Number(data.data.user_id) !== auth.userId
+		) {
+			// Queued under a different account than the one
+			// this state is bound to: do not poll or adopt
+			// it here.
+			showResearchAuthFailure(salesCompanyId, 403);
+			return;
+		}
+
 		saveResearchJobState(salesCompanyId, {
 			...state,
 			jobId: Number(data.data.job_id),
-			userId: data.data.user_id
-				? Number(data.data.user_id)
-				: state.userId,
+			userId: auth.userId,
 			failed: false
 		});
 		await pollResearchJob(
@@ -2079,7 +2224,8 @@ window.loadAiSales = async function () {
 
 	// Refresh recovery: resume polling a saved job, resubmit
 	// a lost 202, or discover this user's latest job for the
-	// company when browser state was cleared.
+	// company when browser state was cleared. Saved state is
+	// only ever acted on for the account it is bound to.
 	async function recoverResearchJob(company) {
 		const salesCompanyId = Number(
 			company?.sales_company_id
@@ -2090,27 +2236,72 @@ window.loadAiSales = async function () {
 		const status = String(
 			company.research_status || ''
 		).toUpperCase();
-		const saved = readResearchJobState(salesCompanyId);
+		let saved = readResearchJobState(salesCompanyId);
 
 		try {
-			if (saved?.jobId && !saved.failed) {
-				setResearchButtonBusy(
-					salesCompanyId,
-					true,
-					researchTr(
-						'researching',
-						'Researching...'
-					)
-				);
-				await pollResearchJob(
-					salesCompanyId,
-					Number(saved.jobId)
-				);
-				return;
-			}
-			if (saved?.requestKey && !saved.jobId) {
-				await submitResearchRerun(salesCompanyId);
-				return;
+			if (saved) {
+				const auth = await currentResearchUser();
+				if (!auth.userId) {
+					// Cannot prove this state belongs to
+					// the current session: keep it for
+					// its owner, act on nothing.
+					if (
+						auth.status === 401 ||
+						auth.status === 403
+					) {
+						showResearchAuthFailure(
+							salesCompanyId,
+							auth.status
+						);
+					}
+					return;
+				}
+				if (Number(saved.userId) !== auth.userId) {
+					// Another account's (or unbound
+					// legacy) state: clear it without
+					// resubmitting, polling or showing
+					// it, then fall through to the
+					// owner-scoped latest-job lookup
+					// for the current account.
+					saveResearchJobState(
+						salesCompanyId,
+						null
+					);
+					showResearchJobStatus(
+						salesCompanyId,
+						''
+					);
+					saved = null;
+				} else if (saved.jobId && !saved.failed) {
+					setResearchButtonBusy(
+						salesCompanyId,
+						true,
+						researchTr(
+							'researching',
+							'Researching...'
+						)
+					);
+					await pollResearchJob(
+						salesCompanyId,
+						Number(saved.jobId)
+					);
+					return;
+				} else if (
+					saved.requestKey &&
+					!saved.jobId &&
+					!saved.failed
+				) {
+					await submitResearchRerun(
+						salesCompanyId,
+						{
+							recovery: true,
+							currentUserId: auth.userId
+						}
+					);
+					return;
+				}
+				// Same-account failed state falls through to
+				// the lookup so the failure panel refreshes.
 			}
 			if (status === 'PENDING' && !saved) {
 				return;
@@ -2154,7 +2345,7 @@ window.loadAiSales = async function () {
 					jobId: Number(job.job_id),
 					userId: job.user_id
 						? Number(job.user_id)
-						: null
+						: saved?.userId || null
 				});
 				await pollResearchJob(
 					salesCompanyId,
@@ -2186,7 +2377,7 @@ window.loadAiSales = async function () {
 					jobId: Number(job.job_id),
 					userId: job.user_id
 						? Number(job.user_id)
-						: null,
+						: saved?.userId || null,
 					failed: true
 				});
 				showResearchJobStatus(
@@ -2209,7 +2400,6 @@ window.loadAiSales = async function () {
 			);
 		}
 	}
-
 
 	function renderResearchProcessing() {
 		if (!companyDetails) {

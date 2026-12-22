@@ -19,6 +19,13 @@ header('Content-Type: application/json');
  * (research_sales_company.php) is unchanged: a prospect
  * whose first research has not run yet (PENDING) still
  * starts there.
+ *
+ * The browser binds its saved idempotency state to the
+ * authenticated user before queueing and sends that id as
+ * `expected_user_id`. It is never trusted as identity; it
+ * is only compared with the session user, so a request
+ * saved by one account can never be enqueued by another
+ * after a logout/login in the same browser.
  */
 try {
 	if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
@@ -35,6 +42,15 @@ try {
 	if (!is_array($input)) {
 		throw new InvalidArgumentException(
 			'Invalid JSON input.'
+		);
+	}
+	if (
+		array_key_exists('expected_user_id', $input) &&
+		(int)$input['expected_user_id'] !== $userId
+	) {
+		throw new DomainException(
+			'Permission denied.',
+			403
 		);
 	}
 	$salesCompanyId =

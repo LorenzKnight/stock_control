@@ -171,9 +171,22 @@ class _DiagnosticsCollector:
         self.ai_budget_seconds = 0.0
         self.evidence_elapsed_ms = 0.0
         self.ai_elapsed_ms = 0.0
+        # Retry decision, set once the outcome is known (see
+        # _classify_failure_codes); verified runs leave it unset.
+        self.retryable = False
+        self.failure_class: str | None = None
+        self.failure_code: str | None = None
         self._clock = clock
         self._started = started
         self.events: list[CompanyResearchDiagnosticEvent] = []
+
+    def set_failure(
+        self, *, retryable: bool, failure_class: str | None,
+        failure_code: str | None,
+    ) -> None:
+        self.retryable = retryable
+        self.failure_class = failure_class
+        self.failure_code = failure_code
 
     def record(
         self,
@@ -283,6 +296,10 @@ class _DiagnosticsCollector:
                         kept.append(event)
             events = kept[:50]
         return CompanyResearchDiagnostics(
+            retryable=self.retryable,
+            failure_class=self.failure_class,
+            failure_code=self.failure_code,
+            code=self.failure_code,
             execution_profile=self.execution_profile,
             evidence_budget_seconds=self.evidence_budget_seconds,
             total_budget_seconds=self.total_budget_seconds,
@@ -298,6 +315,251 @@ class _DiagnosticsCollector:
             stages=summaries,
             events=events,
         )
+
+
+# ----------------------------------------------------------------------
+# Failure classification: genuine insufficient vs permanent vs transient
+# ----------------------------------------------------------------------
+#
+# A 200 INSUFFICIENT_EVIDENCE completes an async research job and is
+# never retried by the PHP worker, so under ``async_research`` it must
+# mean the evidence genuinely does not establish the company (or a
+# deterministic permanent blocker -- SSRF/security rejection, robots
+# disallow, TLS failure -- makes it unobtainable).  A transient cause
+# (evidence/AI budget exhaustion, retrieval/search/AI provider
+# timeout or 408/429/5xx, DNS/connection failure, truncated response)
+# must not be disguised as insufficient evidence: it is raised as
+# CompanyResearchFailure and the HTTP layer answers 503 with the
+# diagnostics (``retryable=True``, ``failure_class="transient"``,
+# ``failure_code``/``code``) in the error body -- the exact shape the
+# PHP worker already retries with backoff (408/429/5xx) while
+# preserving diagnostics.  A permanent provider/infra failure (a
+# non-retryable provider 4xx, missing provider configuration) is
+# raised with 422 under async_research, which the worker treats as
+# definitive.  The synchronous profile keeps its previous behaviour
+# (structured insufficient outcome / provider exception), with the
+# same classification fields attached so sync callers can tell a
+# transient cause from a genuine one.
+
+_TRANSIENT_CODES = {
+    "total_timeout",
+    "evidence_budget_exhausted",
+    "total_budget_exhausted",
+    "research_timeout",
+    "official_retrieval_timeout",
+    "official_retrieval_failed",
+    "external_search_timeout",
+    "external_search_failed",
+    "dns_timeout",
+    "dns_resolution_failed",
+    "connection_failed",
+    "request_timeout",
+    "truncated_response",
+    "ai_provider_failed",
+    "transient_failure",
+}
+
+_PERMANENT_CODES = {
+    # SSRF / security validation: re-running must never bypass these,
+    # and the same request deterministically fails them again.
+    "non_public_address",
+    "blocked_host",
+    "host_not_allowed",
+    "unsupported_scheme",
+    "url_credentials_not_allowed",
+    "non_standard_port_not_allowed",
+    "invalid_host",
+    "invalid_url",
+    "insecure_redirect",
+    # Robots / TLS / deterministic site or cap behaviour.
+    "robots_disallowed",
+    "robots_crawl_delay_exceeds_budget",
+    "tls_failed",
+    "ssl_failed",
+    "certificate_failed",
+    "redirect_loop",
+    "too_many_redirects",
+    "redirect_without_location",
+    "invalid_http_response",
+    "response_headers_too_large",
+    "response_too_large",
+    "unsupported_content_encoding",
+    "unsupported_content_type",
+    "total_byte_budget_exceeded",
+    "total_text_budget_exceeded",
+}
+
+_GENUINE_CODES = {
+    "insufficient_evidence",
+    "no_official_website",
+    "official_retrieval_no_pages",
+    "insufficient_page_text",
+    "insufficient_source_text",
+    "invalid_source_url",
+    "official_snippet_no_identity",
+    "name_mismatch",
+    "other_country",
+    "uncorroborated_external_source",
+    "no_accepted_evidence",
+    "analysis_rejected",
+}
+
+
+@dataclass(frozen=True)
+class _FailureDecision:
+    retryable: bool
+    failure_class: str  # genuine_insufficient_evidence|permanent|transient
+    failure_code: str
+    # True when async_research must raise instead of completing with
+    # INSUFFICIENT_EVIDENCE: every transient failure, plus permanent
+    # provider/infra failures (definitive job failure, not evidence).
+    raise_async: bool = False
+
+
+def _http_status_from_code(code: str) -> int | None:
+    match = re.fullmatch(r"(?:robots_)?http_(\d{3})", code)
+    return int(match.group(1)) if match else None
+
+
+def _classify_one_code(code: str) -> str:
+    """genuine_insufficient_evidence | permanent | transient for one code."""
+    status = _http_status_from_code(code)
+    if status is not None:
+        # 408/429/5xx may succeed on a later attempt; other statuses
+        # (403 bot block, 404, 410, ...) are deterministic for us.
+        return (
+            "transient"
+            if status in {408, 429} or status >= 500
+            else "permanent"
+        )
+    if code.startswith("robots_") and code not in _PERMANENT_CODES:
+        # robots_<underlying>: classify by the underlying failure
+        # (robots_total_timeout transient, robots_non_public_address
+        # permanent, robots_http_503 handled above).
+        return _classify_one_code(code[len("robots_"):])
+    if code in _TRANSIENT_CODES or code.endswith("_timeout"):
+        return "transient"
+    if code in _PERMANENT_CODES:
+        return "permanent"
+    # Genuine codes and anything unknown: an unrecognised retrieval
+    # code is not evidence a retry would help, so it never turns a
+    # completed insufficient outcome into a retry loop.
+    return "genuine_insufficient_evidence"
+
+
+def _classify_failure_codes(
+    codes: list[str],
+    *,
+    permanent_provider_code: str | None = None,
+) -> _FailureDecision:
+    """Decide retryability from every failure code of a run.
+
+    Any transient cause wins: even when another source is permanently
+    blocked, a later attempt through the transiently-failed source
+    (official site, external search, AI) may still establish the
+    company, and re-running never bypasses the permanent check.
+    Without a transient cause, a permanent provider failure is a
+    definitive infra failure; a permanent retrieval blocker or plain
+    lack of corroborated evidence completes as insufficient evidence.
+    """
+    classified = [(code, _classify_one_code(code)) for code in codes]
+    for code, failure_class in classified:
+        if failure_class == "transient":
+            return _FailureDecision(
+                retryable=True,
+                failure_class="transient",
+                failure_code=code,
+                raise_async=True,
+            )
+    if permanent_provider_code is not None:
+        return _FailureDecision(
+            retryable=False,
+            failure_class="permanent",
+            failure_code=permanent_provider_code,
+            raise_async=True,
+        )
+    for code, failure_class in classified:
+        if failure_class == "permanent":
+            return _FailureDecision(
+                retryable=False,
+                failure_class="permanent",
+                failure_code=code,
+            )
+    return _FailureDecision(
+        retryable=False,
+        failure_class="genuine_insufficient_evidence",
+        failure_code="insufficient_evidence",
+    )
+
+
+def _classify_provider_error(
+    error: BaseException,
+    *,
+    transient_code: str = "ai_provider_failed",
+    timeout_code: str = "research_timeout",
+) -> tuple[str, str]:
+    """(failure_class, failure_code) for an AI/search provider error.
+
+    Only the controlled provider messages are inspected (an embedded
+    ``HTTP <status>``, timeout wording, configuration wording); the
+    message itself is never copied into diagnostics or responses.
+    Unknown provider failures keep the previous retryable treatment.
+    """
+    status_attr = getattr(error, "status_code", None)
+    if isinstance(status_attr, int) and 100 <= status_attr <= 599:
+        if status_attr in {408, 409, 429} or status_attr >= 500:
+            return "transient", transient_code
+        return "permanent", "provider_error"
+    message = str(error).lower()
+    match = re.search(r"\bhttp (\d{3})\b", message)
+    if match:
+        status = int(match.group(1))
+        if status in {408, 409, 429} or status >= 500:
+            return "transient", transient_code
+        return "permanent", "provider_error"
+    if "timed out" in message or "timeout" in message:
+        return "transient", timeout_code
+    if (
+        "not configured" in message
+        or "unsupported" in message and "provider" in message
+    ):
+        return "permanent", "provider_error"
+    return "transient", transient_code
+
+
+class CompanyResearchFailure(RuntimeError):
+    """A research run that must not complete as INSUFFICIENT_EVIDENCE.
+
+    Carries the secret-free diagnostics, the partial evidence metadata
+    gathered before the failure and the retrieval failure codes, plus
+    the explicit retry decision (``retryable``, ``failure_class``,
+    ``failure_code``) and the HTTP status the endpoint should answer
+    (503 transient / 422 permanent under async_research; the
+    synchronous profile keeps 500 for provider failures, exactly as
+    before).  Subclasses RuntimeError so existing provider-failure
+    callers keep catching it.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        decision: _FailureDecision,
+        diagnostics: CompanyResearchDiagnostics,
+        status_code: int,
+        evidence: list[CompanyResearchEvidence] | None = None,
+        retrieval_failures: list[str] | None = None,
+    ):
+        super().__init__(message)
+        self.decision = decision
+        self.retryable = decision.retryable
+        self.failure_class = decision.failure_class
+        self.failure_code = decision.failure_code
+        self.code = decision.failure_code
+        self.diagnostics = diagnostics
+        self.status_code = status_code
+        self.evidence = evidence or []
+        self.retrieval_failures = retrieval_failures or []
 
 
 # ----------------------------------------------------------------------
@@ -560,6 +822,95 @@ class CompanyResearchService:
                 kwargs[name] = value
         return await asyncio.wait_for(func(**kwargs), timeout=timeout_seconds)
 
+    @staticmethod
+    def _failure_exception(
+        *,
+        profile: str,
+        decision: _FailureDecision,
+        diagnostics: _DiagnosticsCollector,
+        evidence: list[_Evidence],
+        rejected_count: int,
+        retrieval_failures: list[str],
+        retrieved_count: int,
+        message: str | None = None,
+    ) -> CompanyResearchFailure:
+        """Build the raised failure with diagnostics + partial evidence.
+
+        Async transient -> 503 (PHP worker retries with backoff);
+        async permanent provider/infra -> 422 (definitive); sync
+        provider failures keep the previous 500.
+        """
+        diagnostics.set_failure(
+            retryable=decision.retryable,
+            failure_class=decision.failure_class,
+            failure_code=decision.failure_code,
+        )
+        if profile == "async_research":
+            status_code = 503 if decision.retryable else 422
+        else:
+            status_code = 500
+        return CompanyResearchFailure(
+            message
+            or (
+                "Company research "
+                f"{decision.failure_class} failure: "
+                f"{decision.failure_code}"
+            ),
+            decision=decision,
+            diagnostics=diagnostics.build(
+                retrieved_count=retrieved_count,
+                accepted_evidence_count=len(evidence),
+                rejected_count=rejected_count,
+            ),
+            status_code=status_code,
+            evidence=[item.metadata() for item in evidence],
+            retrieval_failures=list(dict.fromkeys(retrieval_failures)),
+        )
+
+    def _finish_insufficient(
+        self,
+        *,
+        profile: str,
+        decision: _FailureDecision,
+        request: CompanyResearchRequest,
+        evidence: list[_Evidence],
+        rejected_count: int,
+        retrieval_failures: list[str],
+        unknowns: list[str],
+        diagnostics: _DiagnosticsCollector,
+        retrieved_count: int,
+    ) -> CompanyResearchResponse:
+        """Insufficient outcome, or raise when async must retry/fail.
+
+        Genuine and permanent-retrieval insufficient evidence complete
+        as a 200 outcome in both profiles.  Transient (and permanent
+        provider) causes raise under async_research so the PHP job
+        retry/definitive-failure path activates instead of completing
+        the job as INSUFFICIENT_EVIDENCE; sync keeps returning the
+        structured outcome with the classification attached.
+        """
+        if profile == "async_research" and decision.raise_async:
+            raise self._failure_exception(
+                profile=profile,
+                decision=decision,
+                diagnostics=diagnostics,
+                evidence=evidence,
+                rejected_count=rejected_count,
+                retrieval_failures=retrieval_failures,
+                retrieved_count=retrieved_count,
+            )
+        return self._insufficient_response(
+            request=request,
+            evidence=evidence,
+            rejected_count=rejected_count,
+            retrieval_failures=retrieval_failures,
+            model="",
+            unknowns=unknowns,
+            diagnostics=diagnostics,
+            retrieved_count=retrieved_count,
+            decision=decision,
+        )
+
     async def research_company(
         self, request: CompanyResearchRequest
     ) -> CompanyResearchResponse:
@@ -592,8 +943,65 @@ class CompanyResearchService:
             "budget", "ok", f"execution_profile_{profile}",
             count=int(total_budget * 1000),
         )
-        search_provider = self._search_provider or create_company_search_provider()
-        ai_provider = self._ai_provider or create_ai_provider()
+        # Provider construction is infra too: a missing/unsupported
+        # provider configuration is permanent (definitive under
+        # async_research), never genuine insufficient evidence, and
+        # its diagnostics are preserved like any other failure.
+        try:
+            search_provider = (
+                self._search_provider or create_company_search_provider()
+            )
+        except Exception as error:
+            failure_class, failure_code = _classify_provider_error(
+                error,
+                transient_code="external_search_failed",
+                timeout_code="external_search_timeout",
+            )
+            diagnostics.record(
+                "evidence_validation", "failed", "external_search_failed",
+                rejected_count=1, page_kind="search_result",
+            )
+            raise self._failure_exception(
+                profile=profile,
+                decision=_FailureDecision(
+                    retryable=failure_class == "transient",
+                    failure_class=failure_class,
+                    failure_code=(
+                        failure_code
+                        if failure_class == "transient"
+                        else "external_search_failed"
+                    ),
+                    raise_async=True,
+                ),
+                diagnostics=diagnostics,
+                evidence=[],
+                rejected_count=1,
+                retrieval_failures=["external_search_failed"],
+                retrieved_count=0,
+                message=str(error),
+            ) from None
+        try:
+            ai_provider = self._ai_provider or create_ai_provider()
+        except Exception as error:
+            failure_class, failure_code = _classify_provider_error(error)
+            diagnostics.record(
+                "ai", "failed", "ai_provider_failed", rejected_count=1
+            )
+            raise self._failure_exception(
+                profile=profile,
+                decision=_FailureDecision(
+                    retryable=failure_class == "transient",
+                    failure_class=failure_class,
+                    failure_code=failure_code,
+                    raise_async=True,
+                ),
+                diagnostics=diagnostics,
+                evidence=[],
+                rejected_count=1,
+                retrieval_failures=[],
+                retrieved_count=0,
+                message=str(error),
+            ) from None
         retriever = self._retriever or OfficialWebsiteRetriever()
 
         query = self._build_query(request)
@@ -609,13 +1017,29 @@ class CompanyResearchService:
         retrieval_started = self._clock()
         search_started = self._clock()
 
+        # Partial official-retrieval snapshot, refreshed by the
+        # retriever after every diagnostic event/page.  The outer
+        # wait_for below enforces the same strict evidence budget
+        # (45s async / 12s sync) the retriever enforces internally,
+        # so it can cancel retrieval at the deadline before the
+        # retriever returns its partial result; the snapshot is what
+        # preserves those already-retrieved pages + diagnostics
+        # without extending either budget.
+        partial_retrieval: list[RetrievalResult] = []
+
+        def keep_partial(snapshot: RetrievalResult) -> None:
+            partial_retrieval[:] = [snapshot]
+
         async def run_retrieval() -> RetrievalResult:
             if official_host is None and not (request.website or request.domain):
                 return RetrievalResult(start_url=None)
             return await self._call_with_budget(
                 retriever.retrieve,
                 evidence_budget,
-                _optional_kwargs={"execution_profile": profile},
+                _optional_kwargs={
+                    "execution_profile": profile,
+                    "partial_result_callback": keep_partial,
+                },
                 website=request.website,
                 domain=request.domain,
             )
@@ -635,29 +1059,10 @@ class CompanyResearchService:
             0.0, (self._clock() - evidence_started) * 1000.0
         )
         retrieval_failures: list[str] = []
-        if isinstance(retrieval, BaseException):
-            code = (
-                "official_retrieval_timeout"
-                if isinstance(retrieval, (asyncio.TimeoutError, TimeoutError))
-                else "official_retrieval_failed"
-            )
-            retrieval_failures.append(code)
-            diagnostics.record(
-                "http",
-                "timeout" if code.endswith("timeout") else "failed",
-                code,
-                started=retrieval_started,
-                rejected_count=1,
-            )
-            if code.endswith("timeout"):
-                diagnostics.record(
-                    "budget", "timeout", "evidence_budget_exhausted",
-                    started=evidence_started, rejected_count=1,
-                )
-            retrieval = RetrievalResult(start_url=None)
-        else:
-            retrieval_failures.extend(retrieval.failure_codes)
-            for event in getattr(retrieval, "diagnostics", ()) or ():
+        permanent_provider_code: str | None = None
+
+        def merge_retrieval_diagnostics(result: RetrievalResult) -> None:
+            for event in getattr(result, "diagnostics", ()) or ():
                 diagnostics.record(
                     event.stage,
                     event.status,
@@ -669,27 +1074,83 @@ class CompanyResearchService:
                     http_status=event.http_status,
                     page_kind=event.page_kind,
                 )
-            if not getattr(retrieval, "diagnostics", None):
+            if not getattr(result, "diagnostics", None):
                 # Injected/legacy retriever without stage diagnostics:
                 # still report retrieval outcome and counts.
                 diagnostics.record(
                     "http",
-                    "ok" if retrieval.pages else "failed",
+                    "ok" if result.pages else "failed",
                     "official_retrieval_completed"
-                    if retrieval.pages
+                    if result.pages
                     else "official_retrieval_no_pages",
                     started=retrieval_started,
+                    count=len(result.pages),
+                    retrieved_count=len(result.pages),
+                    rejected_count=len(result.failures),
+                )
+
+        if isinstance(retrieval, asyncio.CancelledError):
+            raise retrieval
+        if isinstance(retrieval, BaseException):
+            code = (
+                "official_retrieval_timeout"
+                if isinstance(retrieval, (asyncio.TimeoutError, TimeoutError))
+                else "official_retrieval_failed"
+            )
+            # Evidence budget exhaustion (or any retrieval failure)
+            # must not discard pages/diagnostics already gathered
+            # inside the budget: fall back to the partial snapshot.
+            # Partial pages then go through the same evidence
+            # building/sufficiency checks as a completed retrieval,
+            # so a sufficient homepage still verifies within the
+            # remaining total budget.
+            retrieval = (
+                partial_retrieval[0]
+                if partial_retrieval
+                else RetrievalResult(start_url=None)
+            )
+            retrieval_failures.extend(retrieval.failure_codes)
+            merge_retrieval_diagnostics(retrieval)
+            if code not in retrieval_failures:
+                retrieval_failures.append(code)
+            diagnostics.record(
+                "http",
+                "timeout" if code.endswith("timeout") else "failed",
+                code,
+                started=retrieval_started,
+                count=len(retrieval.pages),
+                retrieved_count=len(retrieval.pages),
+                rejected_count=1,
+            )
+            if code.endswith("timeout"):
+                diagnostics.record(
+                    "budget", "timeout", "evidence_budget_exhausted",
+                    started=evidence_started,
                     count=len(retrieval.pages),
                     retrieved_count=len(retrieval.pages),
-                    rejected_count=len(retrieval.failures),
+                    rejected_count=1,
                 )
+        else:
+            retrieval_failures.extend(retrieval.failure_codes)
+            merge_retrieval_diagnostics(retrieval)
+        if isinstance(search_results, asyncio.CancelledError):
+            raise search_results
         if isinstance(search_results, BaseException):
+            search_class, search_code = _classify_provider_error(
+                search_results,
+                transient_code="external_search_failed",
+                timeout_code="external_search_timeout",
+            )
             code = (
                 "external_search_timeout"
                 if isinstance(search_results, (asyncio.TimeoutError, TimeoutError))
-                or "timed out" in str(search_results).lower()
+                or search_code == "external_search_timeout"
                 else "external_search_failed"
             )
+            if search_class == "permanent":
+                # e.g. Brave HTTP 401: definitive provider failure,
+                # not genuine insufficient evidence and not retryable.
+                permanent_provider_code = "external_search_failed"
             retrieval_failures.append(code)
             diagnostics.record(
                 "evidence_validation",
@@ -738,12 +1199,32 @@ class CompanyResearchService:
                 rejected_count=rejected_count,
             )
             diagnostics.record("ai", "skipped", "insufficient_evidence")
-            return self._insufficient_response(
+            # Distinguish genuine/permanent insufficient evidence
+            # (completes, never retried) from a transient retrieval/
+            # search/infra cause (async: raised retryable so the PHP
+            # job retry activates) and from a permanent provider
+            # failure (async: definitive).  A permanent search code
+            # is excluded from the transient scan: its
+            # external_search_failed spelling would otherwise read
+            # as transient.
+            decision = _classify_failure_codes(
+                [
+                    code
+                    for code in retrieval_failures
+                    if not (
+                        permanent_provider_code is not None
+                        and code == permanent_provider_code
+                    )
+                ],
+                permanent_provider_code=permanent_provider_code,
+            )
+            return self._finish_insufficient(
+                profile=profile,
+                decision=decision,
                 request=request,
                 evidence=evidence,
                 rejected_count=rejected_count,
                 retrieval_failures=retrieval_failures,
-                model="",
                 unknowns=[
                     "Verified company name could not be established from official or corroborated evidence.",
                     "Verified activity could not be established from official or corroborated evidence.",
@@ -767,12 +1248,20 @@ class CompanyResearchService:
                 "budget", "timeout", "total_budget_exhausted",
                 rejected_count=1,
             )
-            return self._insufficient_response(
+            # Sufficient evidence but no total budget left for the
+            # AI: transient, not genuine insufficient evidence.
+            return self._finish_insufficient(
+                profile=profile,
+                decision=_FailureDecision(
+                    retryable=True,
+                    failure_class="transient",
+                    failure_code="research_timeout",
+                    raise_async=True,
+                ),
                 request=request,
                 evidence=evidence,
                 rejected_count=rejected_count,
                 retrieval_failures=[*retrieval_failures, "research_timeout"],
-                model="",
                 unknowns=[
                     "Research timed out before the analysis could be completed.",
                 ],
@@ -794,7 +1283,9 @@ class CompanyResearchService:
                 user_input=user_input,
                 response_model=CompanyResearchAnalysis,
             )
-        except (asyncio.TimeoutError, TimeoutError, RuntimeError) as error:
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
             diagnostics.ai_elapsed_ms = max(
                 0.0, (self._clock() - ai_started) * 1000.0
             )
@@ -805,16 +1296,29 @@ class CompanyResearchService:
                     "ai", "failed", "ai_provider_failed",
                     started=ai_started, rejected_count=1,
                 )
-                # Preserve structured diagnostics on the exception so
-                # the HTTP layer can return them (top-level) while the
-                # caller still sees a provider failure worth retrying,
-                # not a definitive insufficient-evidence outcome.
-                error.diagnostics = diagnostics.build(  # type: ignore[attr-defined]
-                    retrieved_count=len(retrieval.pages),
-                    accepted_evidence_count=len(evidence),
+                # Provider failure, never genuine insufficient
+                # evidence: transient (408/409/429/5xx, connection,
+                # truncated/invalid structured output, unknown) is
+                # retryable; a non-retryable provider 4xx or missing
+                # configuration is permanent.  Diagnostics and the
+                # partial evidence are preserved on the exception so
+                # the HTTP layer returns them in the error body.
+                failure_class, failure_code = _classify_provider_error(error)
+                raise self._failure_exception(
+                    profile=profile,
+                    decision=_FailureDecision(
+                        retryable=failure_class == "transient",
+                        failure_class=failure_class,
+                        failure_code=failure_code,
+                        raise_async=True,
+                    ),
+                    diagnostics=diagnostics,
+                    evidence=evidence,
                     rejected_count=rejected_count,
-                )
-                raise
+                    retrieval_failures=retrieval_failures,
+                    retrieved_count=len(retrieval.pages),
+                    message=str(error),
+                ) from None
             diagnostics.record(
                 "ai", "timeout", "research_timeout",
                 started=ai_started, rejected_count=1,
@@ -823,14 +1327,23 @@ class CompanyResearchService:
                 "budget", "timeout", "total_budget_exhausted",
                 started=ai_started, rejected_count=1,
             )
-            # Structured insufficient outcome with the evidence kept,
-            # rather than an exception after the client gave up.
-            return self._insufficient_response(
+            # AI timeout with sufficient evidence is transient, not
+            # genuine insufficient evidence: async raises retryable
+            # (evidence + diagnostics preserved on the exception);
+            # sync keeps the structured insufficient outcome with
+            # the evidence kept and the classification attached.
+            return self._finish_insufficient(
+                profile=profile,
+                decision=_FailureDecision(
+                    retryable=True,
+                    failure_class="transient",
+                    failure_code="research_timeout",
+                    raise_async=True,
+                ),
                 request=request,
                 evidence=evidence,
                 rejected_count=rejected_count,
                 retrieval_failures=[*retrieval_failures, "research_timeout"],
-                model="",
                 unknowns=[
                     "Research timed out before the analysis could be completed.",
                 ],
@@ -1740,6 +2253,17 @@ Research this company using only the numbered evidence above.
             evidence,
         )
 
+        if diagnostics is not None:
+            if core_supported:
+                diagnostics.set_failure(
+                    retryable=False, failure_class=None, failure_code=None
+                )
+            else:
+                diagnostics.set_failure(
+                    retryable=False,
+                    failure_class="genuine_insufficient_evidence",
+                    failure_code="insufficient_evidence",
+                )
         built_diagnostics = (
             diagnostics.build(
                 retrieved_count=retrieved_count
@@ -1748,12 +2272,23 @@ Research this company using only the numbered evidence above.
                 rejected_count=rejected_count,
             )
             if diagnostics is not None
-            else CompanyResearchDiagnostics()
+            else CompanyResearchDiagnostics(
+                failure_class=(
+                    None if core_supported
+                    else "genuine_insufficient_evidence"
+                ),
+                failure_code=(
+                    None if core_supported else "insufficient_evidence"
+                ),
+            )
         )
         if not core_supported:
             return CompanyResearchResponse(
                 status="insufficient_evidence",
                 outcome="INSUFFICIENT_EVIDENCE",
+                retryable=False,
+                failure_class="genuine_insufficient_evidence",
+                failure_code="insufficient_evidence",
                 summary=None,
                 description=None,
                 inventory_context=None,
@@ -1832,12 +2367,29 @@ Research this company using only the numbered evidence above.
         request: CompanyResearchRequest | None = None,
         diagnostics: _DiagnosticsCollector | None = None,
         retrieved_count: int = 0,
+        decision: _FailureDecision | None = None,
     ) -> CompanyResearchResponse:
         """Structured insufficient outcome: nothing fabricated, but the
         identity-field states, unknown claims (with their field) and
         whatever evidence was accepted are still reported.  Fields a
         human already verified stay verified/manual; every other
-        identity field is explicitly unknown with no sources."""
+        identity field is explicitly unknown with no sources.
+
+        ``decision`` carries the retry classification; without one
+        the outcome is the genuine insufficient-evidence one.
+        """
+        if decision is None:
+            decision = _FailureDecision(
+                retryable=False,
+                failure_class="genuine_insufficient_evidence",
+                failure_code="insufficient_evidence",
+            )
+        if diagnostics is not None:
+            diagnostics.set_failure(
+                retryable=decision.retryable,
+                failure_class=decision.failure_class,
+                failure_code=decision.failure_code,
+            )
         by_index = {item.index: item for item in evidence}
         identity_fields = (
             _identity_fields(request, {}, evidence)
@@ -1871,6 +2423,9 @@ Research this company using only the numbered evidence above.
         return CompanyResearchResponse(
             status="insufficient_evidence",
             outcome="INSUFFICIENT_EVIDENCE",
+            retryable=decision.retryable,
+            failure_class=decision.failure_class,
+            failure_code=decision.failure_code,
             summary=None,
             description=None,
             inventory_context=None,
@@ -1902,6 +2457,10 @@ Research this company using only the numbered evidence above.
                 )
                 if diagnostics is not None
                 else CompanyResearchDiagnostics(
+                    retryable=decision.retryable,
+                    failure_class=decision.failure_class,
+                    failure_code=decision.failure_code,
+                    code=decision.failure_code,
                     execution_profile=(
                         request.execution_profile if request else "sync"
                     )

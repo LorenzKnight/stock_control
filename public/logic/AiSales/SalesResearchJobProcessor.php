@@ -22,8 +22,18 @@ namespace App\AiSales;
  * workers), then results are persisted and the job
  * completed in one short transaction.
  *
- * INSUFFICIENT_EVIDENCE completes the job with that outcome;
- * it is not retried as a failure. Provider/timeout failures
+ * A genuine INSUFFICIENT_EVIDENCE completes the job with
+ * that outcome and is not retried. An insufficient outcome
+ * whose diagnostics classify it as transient
+ * (SalesResearchDiagnostics::isRetryable: the agent's
+ * explicit boolean `diagnostics.retryable`, with a narrow
+ * timeout fallback for older agents) is instead recorded
+ * as a retryable attempt failure: the company is NOT
+ * finalized as insufficient, its pre-run status/evidence
+ * are restored/preserved, and the diagnostics are kept on
+ * the job for the next attempt / terminal failure. The
+ * synchronous workflow is unchanged and still completes
+ * insufficient outcomes immediately. Provider/timeout failures
  * retry with backoff up to the repository attempt cap,
  * restoring the company's pre-run research_status between
  * attempts so previous evidence stays visible. A busy
@@ -294,6 +304,63 @@ class SalesResearchJobProcessor
 				// Persist the same diagnostics on the
 				// company evidence and on the job.
 				$research['diagnostics'] = $diagnostics;
+
+				if (
+					$outcome ===
+						'INSUFFICIENT_EVIDENCE' &&
+					SalesResearchDiagnostics::isRetryable(
+						$diagnostics
+					)
+				) {
+					// Transient cause, not a genuine
+					// verdict: do not finalize the
+					// company as insufficient and do
+					// not touch its preserved evidence.
+					// recordFailure restores the pre-run
+					// status, keeps these diagnostics on
+					// the job and schedules the next
+					// attempt (or fails terminally at
+					// the attempt cap).
+					$reasonCode =
+						((int)($job['attempts'] ?? 0) + 1 >=
+						SalesResearchJobRepository::MAX_ATTEMPTS)
+							? 'transient_research_failed'
+							: 'transient_research_failure';
+					$message =
+						SalesResearchDiagnostics::reasonMessage(
+							$reasonCode
+						);
+					$retryDiagnostics =
+						SalesResearchDiagnostics::merge(
+							$diagnostics,
+							SalesResearchDiagnostics::forReason(
+								$reasonCode,
+								$message,
+								['retryable' => true]
+							)
+						);
+					$updated = $this->jobs->recordFailure(
+						$jobId,
+						$token,
+						$message,
+						$retryDiagnostics,
+						false
+					);
+					if ($updated !== null) {
+						$key = $updated['status'] ===
+							'FAILED'
+							? 'failed'
+							: 'retried';
+						$stats[$key]++;
+					} else {
+						$stats['fenced']++;
+					}
+					$stats['errors'][] = [
+						'job_id' => $jobId,
+						'error' => $message,
+					];
+					continue;
+				}
 
 				$finalized = $this->jobs->finalize(
 					$jobId,

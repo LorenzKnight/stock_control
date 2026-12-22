@@ -969,6 +969,13 @@ class _Budget:
     failures: list[RetrievalFailure] = field(default_factory=list)
     diagnostics: list[RetrievalDiagnostic] = field(default_factory=list)
     limits: RetrievalLimits = field(default_factory=RetrievalLimits)
+    # Invoked after every diagnostic event so a caller enforcing the
+    # same deadline from outside can keep a partial-result snapshot:
+    # if that outer deadline cancels retrieval at exactly the budget
+    # limit, the pages/diagnostics gathered so far are already in the
+    # caller's hands instead of being discarded with the cancelled
+    # coroutine.  It never extends the deadline.
+    on_record: Callable[[], None] | None = None
 
     def remaining(self) -> float:
         """Seconds left in the one global retrieval budget (may be <= 0)."""
@@ -1005,6 +1012,8 @@ class _Budget:
                 page_kind=page_kind,
             )
         )
+        if self.on_record is not None:
+            self.on_record()
 
 
 @dataclass(frozen=True)
@@ -1082,6 +1091,7 @@ class OfficialWebsiteRetriever:
         domain: str | None = None,
         timeout_seconds: float | None = None,
         execution_profile: str = "sync",
+        partial_result_callback: Callable[[RetrievalResult], None] | None = None,
     ) -> RetrievalResult:
         start = normalise_start_url(website, domain)
         if start is None:
@@ -1100,6 +1110,7 @@ class OfficialWebsiteRetriever:
             start,
             timeout_seconds=timeout_seconds,
             execution_profile=execution_profile,
+            partial_result_callback=partial_result_callback,
         )
 
     async def retrieve_url(
@@ -1107,7 +1118,16 @@ class OfficialWebsiteRetriever:
         start_url: str,
         timeout_seconds: float | None = None,
         execution_profile: str = "sync",
+        partial_result_callback: Callable[[RetrievalResult], None] | None = None,
     ) -> RetrievalResult:
+        # ``partial_result_callback`` (optional) receives an immutable
+        # snapshot after every diagnostic event and every retrieved
+        # page, so a caller enforcing the same evidence deadline from
+        # outside preserves partial pages + diagnostics when that
+        # deadline cancels retrieval, instead of losing everything
+        # gathered before the budget ran out.  The snapshot is
+        # evidence already retrieved inside the budget; emitting it
+        # never extends the 12s/45s deadline.
         if execution_profile not in {"sync", "async_research"}:
             raise ValueError("unknown execution_profile")
         # One global deadline for robots + every page/redirect/retry.
@@ -1136,6 +1156,29 @@ class OfficialWebsiteRetriever:
         budget = _Budget(
             deadline=self.clock() + total, clock=self.clock, limits=limits
         )
+        pages: list[RetrievedPage] = []
+        robots_status = "not_fetched"
+        snapshot_start_url: str | None = start_url
+
+        def emit_partial() -> None:
+            if partial_result_callback is None:
+                return
+            try:
+                partial_result_callback(
+                    RetrievalResult(
+                        start_url=snapshot_start_url,
+                        pages=tuple(pages),
+                        failures=tuple(budget.failures),
+                        robots_status=robots_status,
+                        total_bytes=budget.total_bytes,
+                        diagnostics=tuple(budget.diagnostics),
+                    )
+                )
+            except Exception:
+                # A snapshot consumer must never break retrieval.
+                pass
+
+        budget.on_record = emit_partial
         budget.record(
             "budget",
             "ok" if total > 0 else "timeout",
@@ -1157,6 +1200,7 @@ class OfficialWebsiteRetriever:
                 failures=(RetrievalFailure(url="", code=error.code),),
                 diagnostics=tuple(budget.diagnostics),
             )
+        snapshot_start_url = parsed_start.url
         budget.record("ssrf_validation", "ok", "start_url_validated", count=1)
         allowed_hosts = official_host_variants(parsed_start.host)
         # IP-literal official sites have no www counterpart.
@@ -1193,7 +1237,6 @@ class OfficialWebsiteRetriever:
                 diagnostics=tuple(budget.diagnostics),
             )
 
-        pages: list[RetrievedPage] = []
         attempted: set[str] = set()
         succeeded_kinds: set[str] = set()
         total_text_chars = 0
@@ -1281,6 +1324,11 @@ class OfficialWebsiteRetriever:
                 )
             except RetrievalError as error:
                 budget.failures.append(RetrievalFailure(url=url, code=error.code))
+                # The diagnostic for this failure was recorded inside
+                # the fetch, before the failure entry existed; refresh
+                # the partial snapshot so both survive a deadline
+                # cancellation on the next page.
+                emit_partial()
                 if kind == "homepage" and error.code in {
                     "non_public_address", "blocked_host", "host_not_allowed",
                     "unsupported_scheme", "url_credentials_not_allowed",
@@ -1357,6 +1405,11 @@ class OfficialWebsiteRetriever:
                 page_kind=kind,
             )
             pages.append(page)
+            # Snapshot immediately: the extraction diagnostic was
+            # recorded before this page existed in the list, and a
+            # budget-exhaustion cancellation on a later page must not
+            # lose a page already retrieved inside the budget.
+            emit_partial()
             if kind in {"about", "contact"}:
                 succeeded_kinds.add(kind)
 
@@ -1391,6 +1444,7 @@ class OfficialWebsiteRetriever:
             if succeeded_kinds >= {"about", "contact"}:
                 break
 
+        emit_partial()
         return RetrievalResult(
             start_url=parsed_start.url,
             pages=tuple(pages),

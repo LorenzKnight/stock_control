@@ -1,7 +1,10 @@
 // Behavioral async research re-run tests: queue + polling,
 // lost 202 recovery with the same idempotency key, refresh
 // recovery, failure diagnostics, duplicate polling, and
-// cross-account saved-state clearing.
+// account binding: saved state is bound to the
+// authenticated user before enqueue, a lost 202 is only
+// resubmitted by that same account, and another account
+// (or unbound legacy state) never resubmits it.
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -12,6 +15,8 @@ let fetchCalls = [];
 const elements = {};
 const storage = new Map();
 let uuidCounter = 0;
+let authenticatedUserId = 7;
+let identityProbeFails = false;
 
 function el(id) {
 	if (!elements[id]) {
@@ -138,6 +143,18 @@ function baseFetch(url) {
 	if (target.includes('get_sales_leads.php')) {
 		return resp(200, { success: true, data: [] });
 	}
+	if (target.includes('current_user=1')) {
+		if (identityProbeFails) {
+			return resp(401, {
+				success: false,
+				message: 'Unauthorized access.'
+			});
+		}
+		return resp(200, {
+			success: true,
+			data: { user_id: authenticatedUserId }
+		});
+	}
 	if (
 		target.includes('get_sales_research_status.php') &&
 		target.includes('sales_company_id=')
@@ -175,6 +192,15 @@ function baseFetch(url) {
 				body.idempotency_key,
 				/^research-/
 			);
+			assert.strictEqual(body.expected_user_id, 7);
+			// State was saved bound to the authenticated
+			// user BEFORE this enqueue POST.
+			assert.strictEqual(savedState(78)?.userId, 7);
+			assert.strictEqual(
+				savedState(78)?.requestKey,
+				body.idempotency_key
+			);
+			assert.strictEqual(savedState(78)?.jobId, null);
 			return resp(202, {
 				success: true,
 				data: {
@@ -444,8 +470,9 @@ function baseFetch(url) {
 	assert.strictEqual(recoverStatusCalls, 2);
 	assert.strictEqual(savedState(78), null);
 
-	// Cross-account saved state: status answers 404,
-	// state is cleared and no diagnostics are shown.
+	// Cross-account saved job: identity probe shows a
+	// different account, so the saved job is cleared
+	// without polling it or showing its diagnostics.
 	storage.set(
 		'aiSalesResearchJobs',
 		JSON.stringify({
@@ -459,9 +486,11 @@ function baseFetch(url) {
 	);
 	el('ai-sales-research-job-status').innerHTML =
 		'previous diagnostics';
+	let otherJobPolled = false;
 	fetchImpl = async url => {
 		const target = String(url);
 		if (target.includes('job_id=30')) {
+			otherJobPolled = true;
 			return resp(404, {
 				success: false,
 				message: 'Research job not found.'
@@ -474,7 +503,177 @@ function baseFetch(url) {
 	};
 	await job.recover(company);
 	assert.strictEqual(savedState(78), null);
+	assert.strictEqual(
+		otherJobPolled,
+		false,
+		"another account's job is never polled"
+	);
 	assert.doesNotMatch(panel(), /previous diagnostics/);
+
+	// Lost 202, then logout/login as a different account:
+	// recovery must never resubmit the other account's
+	// idempotency key; a manual submit by the new account
+	// starts a fresh request bound to that account.
+	storage.clear();
+	authenticatedUserId = 7;
+	const crossKeys = [];
+	let crossPosts = 0;
+	fetchImpl = async (url, options) => {
+		const target = String(url);
+		if (
+			target.includes(
+				'rerun_sales_company_research.php'
+			)
+		) {
+			crossPosts++;
+			const body = JSON.parse(options.body);
+			crossKeys.push(body);
+			if (crossPosts === 1) {
+				throw new Error('network down');
+			}
+			return resp(202, {
+				success: true,
+				data: {
+					job_id: 40,
+					sales_company_id: 78,
+					user_id: authenticatedUserId,
+					status: 'PENDING'
+				}
+			});
+		}
+		if (target.includes('job_id=40')) {
+			return resp(200, {
+				success: true,
+				data: {
+					job_id: 40,
+					user_id: authenticatedUserId,
+					status: 'COMPLETED',
+					outcome: 'COMPLETED',
+					attempts: 0
+				}
+			});
+		}
+		return (
+			baseFetch(url) ||
+			resp(200, { success: true, data: [] })
+		);
+	};
+	await job.submit(78);
+	assert.strictEqual(savedState(78)?.userId, 7);
+	assert(savedState(78)?.requestKey);
+	const lostKey = savedState(78).requestKey;
+	// Same account: refresh recovery resubmits the exact
+	// same key (idempotent), bound to the same user.
+	await job.recover(company);
+	await tick();
+	assert.strictEqual(crossPosts, 2);
+	assert.strictEqual(
+		crossKeys[1].idempotency_key,
+		lostKey,
+		'same-account recovery reuses the lost-202 key'
+	);
+	assert.strictEqual(crossKeys[1].expected_user_id, 7);
+
+	// Lose another 202 as user 7, then sign in as user 8.
+	storage.clear();
+	crossPosts = 0;
+	crossKeys.length = 0;
+	await job.submit(78);
+	assert.strictEqual(savedState(78)?.userId, 7);
+	const otherAccountKey = savedState(78).requestKey;
+	authenticatedUserId = 8;
+	await job.recover(company);
+	assert.strictEqual(
+		crossPosts,
+		1,
+		"recovery never resubmits another account's key"
+	);
+	assert.strictEqual(
+		savedState(78),
+		null,
+		"another account's saved state is cleared"
+	);
+	// Manual submit as user 8 is a fresh request, never a
+	// replay of user 7's key.
+	await job.submit(78);
+	await tick();
+	assert.strictEqual(crossPosts, 2);
+	assert.notStrictEqual(
+		crossKeys[1].idempotency_key,
+		otherAccountKey
+	);
+	assert.strictEqual(crossKeys[1].expected_user_id, 8);
+	authenticatedUserId = 7;
+
+	// Unbound legacy state (no userId) is never
+	// resubmitted by recovery.
+	storage.set(
+		'aiSalesResearchJobs',
+		JSON.stringify({
+			'78': {
+				companyId: 78,
+				requestKey: 'research-legacy',
+				jobId: null,
+				userId: null
+			}
+		})
+	);
+	let legacyPosts = 0;
+	fetchImpl = async (url, options) => {
+		if (
+			String(url).includes(
+				'rerun_sales_company_research.php'
+			)
+		) {
+			legacyPosts++;
+		}
+		return (
+			baseFetch(url) ||
+			resp(200, { success: true, data: [] })
+		);
+	};
+	await job.recover(company);
+	assert.strictEqual(legacyPosts, 0);
+	assert.strictEqual(savedState(78), null);
+
+	// Identity cannot be verified: nothing is enqueued
+	// and the bound saved state is kept for its owner.
+	storage.set(
+		'aiSalesResearchJobs',
+		JSON.stringify({
+			'78': {
+				companyId: 78,
+				requestKey: 'research-bound',
+				jobId: null,
+				userId: 7
+			}
+		})
+	);
+	identityProbeFails = true;
+	let unverifiedPosts = 0;
+	fetchImpl = async url => {
+		if (
+			String(url).includes(
+				'rerun_sales_company_research.php'
+			)
+		) {
+			unverifiedPosts++;
+		}
+		return (
+			baseFetch(url) ||
+			resp(200, { success: true, data: [] })
+		);
+	};
+	await job.recover(company);
+	await job.submit(78);
+	assert.strictEqual(unverifiedPosts, 0);
+	assert.strictEqual(
+		savedState(78)?.requestKey,
+		'research-bound',
+		'bound state survives an unverifiable session'
+	);
+	identityProbeFails = false;
+	storage.clear();
 
 	// Diagnostics HTML escapes untrusted text.
 	const html = job.diagnosticsHtml({
@@ -487,6 +686,14 @@ function baseFetch(url) {
 		retrieved_count: 1
 	});
 	assert.doesNotMatch(html, /<script>/);
+	assert.doesNotMatch(
+		job.diagnosticsHtml({
+			retryable: true,
+			retrieved_count: 2
+		}),
+		/retryable/,
+		'retryable is a control field, not display text'
+	);
 	assert.match(html, /&lt;script&gt;/);
 
 	// Card renders insufficient diagnostics from the

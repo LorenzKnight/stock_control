@@ -990,6 +990,11 @@ class AiSalesAgentClient
 	 * Diagnostics from a research response: the structured
 	 * `diagnostics` object when present, otherwise any
 	 * top-level reason carriers, normalized and sanitized.
+	 * The agent mirrors its retry classification
+	 * (retryable/failure_class/failure_code) at the response
+	 * top level and inside diagnostics; missing diagnostics
+	 * fields are folded in from the top level so the async
+	 * processor and stored evidence always see one shape.
 	 * INSUFFICIENT_EVIDENCE always yields a reason so the UI
 	 * can explain the outcome; COMPLETED without diagnostics
 	 * stays null (legacy shape).
@@ -1023,6 +1028,30 @@ class AiSalesAgentClient
 					),
 					$fallback
 				);
+		}
+
+		if (
+			$diagnostics !== null ||
+			$outcome === "INSUFFICIENT_EVIDENCE"
+		) {
+			$classification = array_intersect_key(
+				$data,
+				array_flip([
+					"retryable",
+					"failure_class",
+					"failure_code",
+				])
+			);
+			if ($classification !== []) {
+				$diagnostics =
+					SalesResearchDiagnostics::normalize(
+						array_merge(
+							$classification,
+							$diagnostics ?? []
+						),
+						$fallback
+					);
+			}
 		}
 
 		if (

@@ -29,8 +29,12 @@ namespace App\AiSales;
  *   worker's token. Historical evidence, manual identity,
  *   scores, contacts, leads, conversations and messages are
  *   never touched by failure paths.
- * - INSUFFICIENT_EVIDENCE is a valid completed outcome
- *   (status COMPLETED + outcome), never a job failure.
+ * - A genuine INSUFFICIENT_EVIDENCE is a valid completed
+ *   outcome (status COMPLETED + outcome), never a job
+ *   failure. A transient insufficient outcome (diagnostics
+ *   retryable) is recorded via recordFailure instead, so
+ *   the job retries with its diagnostics preserved and the
+ *   company keeps its pre-run status/evidence.
  * - Diagnostics are structured and sanitized on the way in
  *   and on the way out (SalesResearchDiagnostics).
  *

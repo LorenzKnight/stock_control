@@ -23,6 +23,12 @@ namespace App\AiSales;
  *   credential, ...) are dropped with their values;
  * - strings pass through the shared error sanitizer, which
  *   redacts bearer tokens and `key=value` secrets;
+ * - `retryable`/`failure_class`/`failure_code`, when
+ *   present, are the agent's explicit transient-vs-genuine/
+ *   permanent classification of an INSUFFICIENT_EVIDENCE
+ *   outcome and are preserved verbatim; `retryable` must be
+ *   a boolean (non-boolean values are dropped, never
+ *   coerced) and unknown failure classes/codes are dropped;
  * - a normalized `reasons` list of {code, message} is always
  *   derived when the payload carries reason information (a
  *   `reasons` list, or top-level `reason` / `reason_code` /
@@ -90,6 +96,72 @@ final class SalesResearchDiagnostics
 			'for this company.',
 		'official_website_not_found' =>
 			'No official company website could be confirmed.',
+		'transient_research_failure' =>
+			'Company research was interrupted by a ' .
+			'temporary problem. It will be retried ' .
+			'automatically.',
+		'transient_research_failed' =>
+			'Company research was interrupted by a ' .
+			'temporary problem and could not be ' .
+			'completed. Please retry.',
+		'official_retrieval_timeout' =>
+			'Retrieving the official company website ' .
+			'timed out.',
+		'official_retrieval_failed' =>
+			'The official company website could not be ' .
+			'retrieved.',
+		'external_search_timeout' =>
+			'Searching for corroborating sources timed out.',
+		'external_search_failed' =>
+			'Searching for corroborating sources failed.',
+		'evidence_budget_exhausted' =>
+			'Evidence retrieval ran out of its time budget.',
+		'total_budget_exhausted' =>
+			'The research ran out of its time budget ' .
+			'before enough evidence was verified.',
+		'connection_failed' =>
+			'A source could not be reached.',
+		'dns_resolution_failed' =>
+			'A source address could not be resolved.',
+		'dns_timeout' =>
+			'Resolving a source address timed out.',
+		'request_timeout' =>
+			'Retrieving a source timed out.',
+	];
+
+	/**
+	 * Diagnostic codes that, on their own, mean the run ran
+	 * out of time rather than reaching a genuine verdict.
+	 * Used only when the agent sent no explicit boolean
+	 * `retryable` classification (older agents).
+	 */
+	private const CORE_TIMEOUT_CODES = [
+		'research_timeout',
+		'total_timeout',
+		'evidence_timeout',
+		'evidence_budget_exhausted',
+		'total_budget_exhausted',
+	];
+
+	/**
+	 * Transient retrieval/search codes. Without an explicit
+	 * `retryable`, these only activate a retry when no
+	 * evidence was accepted at all, so a genuine verdict
+	 * reached from other sources is never retried merely
+	 * because one optional source failed.
+	 */
+	private const TRANSIENT_SOURCE_CODES = [
+		'official_retrieval_timeout',
+		'official_retrieval_failed',
+		'official_website_unreachable',
+		'external_search_timeout',
+		'external_search_failed',
+		'connection_failed',
+		'dns_resolution_failed',
+		'dns_timeout',
+		'request_timeout',
+		'provider_unavailable',
+		'ai_provider_failed',
 	];
 
 	/**
@@ -194,7 +266,208 @@ final class SalesResearchDiagnostics
 			$diagnostics['reason_code']
 		);
 
+		// The retry classification is a control field, not
+		// display text: only a real boolean survives, so a
+		// string like "false" can never be read as truthy.
+		if (
+			array_key_exists('retryable', $diagnostics) &&
+			!is_bool($diagnostics['retryable'])
+		) {
+			unset($diagnostics['retryable']);
+		}
+		if (
+			array_key_exists('failure_class', $diagnostics) &&
+			!in_array(
+				$diagnostics['failure_class'],
+				[
+					'genuine_insufficient_evidence',
+					'permanent',
+					'transient',
+				],
+				true
+			)
+		) {
+			unset($diagnostics['failure_class']);
+		}
+		foreach (['failure_code', 'code'] as $codeKey) {
+			if (
+				array_key_exists($codeKey, $diagnostics) &&
+				!(
+					is_string($diagnostics[$codeKey]) &&
+					preg_match(
+						'/^[a-z][a-z0-9_]{1,63}$/',
+						$diagnostics[$codeKey]
+					) === 1
+				)
+			) {
+				unset($diagnostics[$codeKey]);
+			}
+		}
+
 		return $diagnostics === [] ? null : $diagnostics;
+	}
+
+	/**
+	 * Whether an INSUFFICIENT_EVIDENCE outcome is a
+	 * transient failure the async job should retry, rather
+	 * than a genuine/permanent verdict.
+	 *
+	 * Contract with the Python agent: diagnostics carries
+	 * `retryable` (boolean), `failure_class`
+	 * (genuine_insufficient_evidence|permanent|transient)
+	 * and `failure_code` on every research response and on
+	 * HTTP error diagnostics (mirrored at the response top
+	 * level). retryable/failure_class=transient means a
+	 * transient cause (timeout, budget exhaustion,
+	 * unreachable official site, search/provider failure)
+	 * prevented a genuine verdict; false/genuine/permanent
+	 * means the evidence was actually evaluated and found
+	 * insufficient (no/weak/conflicting evidence, robots/
+	 * SSRF/content rejections, analysis rejected) or a
+	 * deterministic blocker applies, and must not be
+	 * retried. The explicit classification is authoritative
+	 * in both directions. Under async_research the agent
+	 * may deliver a transient failure as a retryable HTTP
+	 * error carrying these diagnostics instead of a 200
+	 * insufficient outcome; both paths retry the job with
+	 * diagnostics preserved.
+	 *
+	 * Older agents send no field; then only unambiguous
+	 * timeout/budget codes activate a retry, plus transient
+	 * source failures when zero evidence was accepted.
+	 * Anything else is treated as genuine: no retry.
+	 */
+	public static function isRetryable(
+		?array $diagnostics
+	): bool {
+		if ($diagnostics === null) {
+			return false;
+		}
+		$diagnostics = self::normalize($diagnostics);
+		if ($diagnostics === null) {
+			return false;
+		}
+		$failureClass =
+			$diagnostics['failure_class'] ?? null;
+		if ($failureClass === 'transient') {
+			return true;
+		}
+		if (
+			$failureClass ===
+				'genuine_insufficient_evidence' ||
+			$failureClass === 'permanent'
+		) {
+			return false;
+		}
+		if (is_bool($diagnostics['retryable'] ?? null)) {
+			return $diagnostics['retryable'];
+		}
+
+		$codes = self::diagnosticCodes($diagnostics);
+		if (
+			array_intersect(
+				$codes,
+				self::CORE_TIMEOUT_CODES
+			) !== []
+		) {
+			return true;
+		}
+
+		$accepted =
+			$diagnostics['accepted_evidence_count'] ?? null;
+		if (
+			(is_int($accepted) || is_float($accepted)) &&
+			(int)$accepted === 0 &&
+			array_intersect(
+				$codes,
+				self::TRANSIENT_SOURCE_CODES
+			) !== []
+		) {
+			return true;
+		}
+		if (
+			(is_int($accepted) || is_float($accepted)) &&
+			(int)$accepted === 0
+		) {
+			foreach ($codes as $code) {
+				if (
+					preg_match(
+						'/^(?:robots_)?http_(408|429|5[0-9][0-9])$/',
+						$code
+					) === 1
+				) {
+					return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Every controlled code carried by normalized
+	 * diagnostics: reasons, diagnostic events and stage
+	 * summaries.
+	 *
+	 * @return array<int, string>
+	 */
+	private static function diagnosticCodes(
+		array $diagnostics
+	): array {
+		$codes = [];
+		$collect = static function ($code) use (&$codes): void {
+			if (
+				is_string($code) &&
+				preg_match(
+					'/^[a-z][a-z0-9_]{1,63}$/',
+					strtolower(trim($code))
+				) === 1
+			) {
+				$codes[] = strtolower(trim($code));
+			}
+		};
+
+		foreach (
+			$diagnostics['reasons'] ?? [] as $reason
+		) {
+			if (is_array($reason)) {
+				$collect($reason['code'] ?? null);
+			}
+		}
+		foreach (
+			$diagnostics['events'] ?? [] as $event
+		) {
+			if (!is_array($event)) {
+				continue;
+			}
+			$status = strtolower(
+				(string)($event['status'] ?? '')
+			);
+			if (
+				in_array(
+					$status,
+					['failed', 'timeout', 'rejected'],
+					true
+				)
+			) {
+				$collect($event['code'] ?? null);
+			}
+		}
+		foreach (
+			$diagnostics['stages'] ?? [] as $stage
+		) {
+			if (
+				!is_array($stage) ||
+				!is_array($stage['codes'] ?? null)
+			) {
+				continue;
+			}
+			foreach ($stage['codes'] as $code) {
+				$collect($code);
+			}
+		}
+
+		return array_values(array_unique($codes));
 	}
 
 	/**

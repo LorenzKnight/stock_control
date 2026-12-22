@@ -216,19 +216,66 @@ async def research_company(
         diagnostics = getattr(error, "diagnostics", None)
         if diagnostics is not None:
             # Secret-free structured diagnostics at the top level of
-            # the error body; the message stays generic and the
-            # failure remains a retryable provider failure.
+            # the error body; the message stays generic.  The retry
+            # decision is explicit (``retryable``/``failure_class``/
+            # ``failure_code``, also inside diagnostics) and the HTTP
+            # status carries it for existing consumers: under
+            # async_research a transient AI/retrieval/infra failure
+            # answers 503 so the PHP research-job worker retries it
+            # with backoff instead of completing the job as
+            # INSUFFICIENT_EVIDENCE, and a permanent provider failure
+            # answers 422 (definitive).  Failures without an explicit
+            # status keep the previous 500.  Partial evidence metadata
+            # gathered before the failure is preserved alongside.
             logger.error(
                 "AI Sales research-company failed: %s", type(error).__name__
             )
+            diagnostics_dump = (
+                diagnostics.model_dump()
+                if hasattr(diagnostics, "model_dump")
+                else diagnostics
+            )
+            failure_code = getattr(error, "failure_code", None) or (
+                diagnostics_dump.get("failure_code")
+                if isinstance(diagnostics_dump, dict)
+                else None
+            )
+            failure_class = getattr(error, "failure_class", None) or (
+                diagnostics_dump.get("failure_class")
+                if isinstance(diagnostics_dump, dict)
+                else None
+            )
+            retryable = getattr(error, "retryable", None)
+            if retryable is None and isinstance(diagnostics_dump, dict):
+                retryable = diagnostics_dump.get("retryable")
+            status_code = getattr(error, "status_code", 500) or 500
+            if failure_class is None and not retryable:
+                # No explicit classification (legacy failure):
+                # retryability follows the HTTP status, as before.
+                retryable = status_code in {408, 429} or status_code >= 500
+                if isinstance(diagnostics_dump, dict):
+                    diagnostics_dump = {
+                        **diagnostics_dump,
+                        "retryable": bool(retryable),
+                    }
+            evidence = getattr(error, "evidence", None) or []
             return JSONResponse(
-                status_code=500,
+                status_code=status_code,
                 content={
                     "detail": "AI Sales agent request failed.",
-                    "diagnostics": (
-                        diagnostics.model_dump()
-                        if hasattr(diagnostics, "model_dump")
-                        else diagnostics
+                    "code": failure_code,
+                    "failure_code": failure_code,
+                    "failure_class": failure_class,
+                    "retryable": bool(retryable),
+                    "diagnostics": diagnostics_dump,
+                    "evidence": [
+                        item.model_dump()
+                        if hasattr(item, "model_dump")
+                        else item
+                        for item in evidence
+                    ],
+                    "retrieval_failures": list(
+                        getattr(error, "retrieval_failures", None) or []
                     ),
                 },
             )

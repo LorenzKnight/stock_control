@@ -439,6 +439,21 @@ DiagnosticStatus = Literal[
     "skipped",
 ]
 
+# Why a research run did not verify, for retry decisions:
+# * ``genuine_insufficient_evidence`` -- retrieval/search/AI completed
+#   and the evidence genuinely does not establish the company;
+# * ``permanent`` -- a deterministic blocker (SSRF/security rejection,
+#   robots disallow, TLS failure, a non-retryable provider 4xx, ...)
+#   that re-running the same job cannot fix;
+# * ``transient`` -- a timeout or provider/retrieval/infra failure
+#   that a later attempt may succeed through (``retryable=True``).
+# Verified responses carry ``failure_class=None``/``retryable=False``.
+ResearchFailureClass = Literal[
+    "genuine_insufficient_evidence",
+    "permanent",
+    "transient",
+]
+
 
 class CompanyResearchDiagnosticEvent(BaseModel):
     """One sanitised diagnostic event.
@@ -472,8 +487,28 @@ class CompanyResearchDiagnosticStageSummary(BaseModel):
 
 
 class CompanyResearchDiagnostics(BaseModel):
-    """Structured, secret-free research diagnostics for persistence/UI."""
+    """Structured, secret-free research diagnostics for persistence/UI.
 
+    ``retryable``/``failure_class``/``failure_code`` (mirrored as
+    ``code`` so existing diagnostics consumers that derive a reason
+    from a top-level code keep working) state the retry decision
+    explicitly.  Under ``async_research`` a transient failure is not
+    returned as a 200 ``INSUFFICIENT_EVIDENCE`` at all: it is raised
+    and the HTTP layer answers 503 with this diagnostics object in
+    the error body, which is exactly the shape the PHP job worker
+    already treats as retryable (408/429/5xx) while preserving
+    diagnostics.  Genuine/permanent insufficient evidence stays a
+    200 outcome with ``retryable=False``.
+    """
+
+    retryable: bool = False
+    failure_class: ResearchFailureClass | None = None
+    failure_code: str | None = Field(
+        default=None, pattern=r"^[a-z0-9_]+$"
+    )
+    code: str | None = Field(
+        default=None, pattern=r"^[a-z0-9_]+$"
+    )
     execution_profile: ResearchExecutionProfile = "sync"
     evidence_budget_seconds: float = Field(default=12.0, ge=0)
     total_budget_seconds: float = Field(default=28.0, ge=0)
@@ -491,6 +526,22 @@ class CompanyResearchDiagnostics(BaseModel):
         default_factory=list
     )
 
+    @model_validator(mode="after")
+    def _mirror_failure_code(self) -> "CompanyResearchDiagnostics":
+        # ``code`` and ``failure_code`` are the same controlled code;
+        # never let the two spellings disagree.
+        if self.failure_code and not self.code:
+            self.code = self.failure_code
+        elif self.code and not self.failure_code:
+            self.failure_code = self.code
+        elif self.code and self.failure_code and self.code != self.failure_code:
+            self.code = self.failure_code
+        if self.failure_class == "transient":
+            self.retryable = True
+        elif self.failure_class is not None:
+            self.retryable = False
+        return self
+
 
 class CompanyResearchResponse(BaseModel):
     """Verified research result.
@@ -504,6 +555,22 @@ class CompanyResearchResponse(BaseModel):
     status: ResearchStatus = "insufficient_evidence"
 
     outcome: ResearchOutcome = "INSUFFICIENT_EVIDENCE"
+
+    # Retry decision, mirrored in ``diagnostics``.  A 200
+    # INSUFFICIENT_EVIDENCE under async_research is always
+    # ``retryable=False`` (genuine or permanent); transient async
+    # failures are raised as a retryable HTTP error instead.  The
+    # synchronous profile keeps returning the structured
+    # insufficient outcome, with ``retryable=True`` /
+    # ``failure_class="transient"`` when a transient cause produced
+    # it, so sync callers can tell the two apart too.
+    retryable: bool = False
+
+    failure_class: ResearchFailureClass | None = None
+
+    failure_code: str | None = Field(
+        default=None, pattern=r"^[a-z0-9_]+$"
+    )
 
     summary: str | None = None
 
@@ -611,10 +678,36 @@ class CompanyResearchResponse(BaseModel):
         if self.summary:
             self.status = "verified"
             self.outcome = "VERIFIED"
+            self.retryable = False
+            self.failure_class = None
+            self.failure_code = None
         else:
             self.status = "insufficient_evidence"
             self.outcome = "INSUFFICIENT_EVIDENCE"
             self.description = None
+            if self.failure_class is None:
+                # Legacy constructors carry no classification; an
+                # unclassified insufficient outcome is the genuine
+                # one, never silently retryable.
+                self.failure_class = "genuine_insufficient_evidence"
+                self.failure_code = (
+                    self.failure_code or "insufficient_evidence"
+                )
+                self.retryable = False
+            elif self.failure_class == "transient":
+                self.retryable = True
+                self.failure_code = (
+                    self.failure_code or "transient_failure"
+                )
+            else:
+                self.retryable = False
+        # Diagnostics mirror the same decision unless the caller
+        # already classified them (they must never disagree).
+        if self.diagnostics.failure_class is None:
+            self.diagnostics.failure_class = self.failure_class
+            self.diagnostics.failure_code = self.failure_code
+            self.diagnostics.code = self.failure_code
+            self.diagnostics.retryable = self.retryable
         return self
 
 

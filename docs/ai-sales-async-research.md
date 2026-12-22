@@ -15,16 +15,25 @@ Browser ──POST rerun_sales_company_research.php──▶ HTTP 202 {job_id, s
 Worker  ──bin/process-sales-research-jobs.php─────▶ claim → agent → finalize
 ```
 
-Disconnecting or refreshing does not cancel a job. The
-browser keeps per-company state (job id, idempotency key,
-owning user id) in `sessionStorage`, resumes polling after
-refresh, resubmits a lost 202 with the same idempotency
-key, and can also recover the caller's latest job for a
+Disconnecting or refreshing does not cancel a job. Before
+queueing, the browser verifies the authenticated user
+(`GET get_sales_research_status.php?current_user=1`) and
+saves its per-company state (job id, idempotency key,
+owning user id) in `sessionStorage` bound to that user
+*before* the enqueue POST, which also carries
+`expected_user_id` for a server-side comparison with the
+session user (never trusted as identity). A lost 202 is
+therefore only ever resubmitted by the same account, with
+the same idempotency key; after a logout/login as someone
+else the saved state is cleared without resubmitting,
+polling or showing it, and unbound legacy state is never
+resubmitted either. The browser resumes polling after
+refresh and can also recover the caller's latest job for a
 company (`?sales_company_id=`) when browser state was
 cleared. Status reads are scoped to the owning user
 (root_access/system_admin gate plus owner check): another
 account's job is a plain 404 with no status or diagnostics
-leaked, and saved state from another account is cleared.
+leaked.
 
 ## Job lifecycle
 
@@ -38,11 +47,20 @@ Jobs live in `sales_research_jobs` (migration
 | `COMPLETED` | Finished; `outcome` is `COMPLETED` or `INSUFFICIENT_EVIDENCE` |
 | `FAILED` | Terminal failure after retries, or a definitive error |
 
-`INSUFFICIENT_EVIDENCE` is a valid completed outcome, not
-a failure: it is never retried automatically, previous
+A genuine `INSUFFICIENT_EVIDENCE` is a valid completed
+outcome, not a failure: it is not retried, previous
 verified evidence stays visible, and the attempt (with
 diagnostics) is stored under
-`research_evidence.latest_attempt` as before.
+`research_evidence.latest_attempt` as before. An
+insufficient outcome whose diagnostics classify it as
+transient (`diagnostics.retryable: true`, see Diagnostics)
+is not finalized as insufficient: it is recorded as a
+retryable attempt failure, the company keeps its pre-run
+status/evidence, and the job retries with the diagnostics
+preserved on the job (terminal `FAILED` at the attempt
+cap). The synchronous workflow is unchanged: it still
+completes insufficient outcomes immediately and only
+preserves the classification in the stored diagnostics.
 
 Guarantees, following the discovery-job pattern:
 
@@ -65,9 +83,12 @@ Guarantees, following the discovery-job pattern:
   30s without consuming an attempt. A RESEARCHING company
   older than 180s is an abandoned run and may be claimed
   again (crash recovery).
-- **Retries** — provider/timeout failures retry with
-  backoff (60s, 120s) up to 3 attempts; definitive errors
-  (invalid company, non-retryable HTTP 4xx) fail at once.
+- **Retries** — provider/timeout failures and transient
+  insufficient outcomes (`diagnostics.retryable: true`)
+  retry with backoff (60s, 120s) up to 3 attempts;
+  definitive errors (invalid company, non-retryable HTTP
+  4xx, `diagnostics.retryable: false`) fail/complete at
+  once without retry.
   Between attempts and on terminal failure the company's
   pre-run `research_status` is restored, so historical
   evidence, manual identity, scores, contacts, leads,
@@ -113,9 +134,37 @@ secrets redacted — and preserved through PHP → PostgreSQL
   least the insufficient-evidence reason, even if the agent
   sent no diagnostics. HTTP error bodies with diagnostics
   are preserved the same way via
-  `AiSalesAgentRequestException` (408/429/5xx retryable,
-  other 4xx definitive); exception messages never carry
-  response bodies or credentials.
+  `AiSalesAgentRequestException`; exception messages never
+  carry response bodies or credentials.
+
+`diagnostics.retryable` (boolean), `failure_class`
+(`genuine_insufficient_evidence` | `permanent` |
+`transient`) and `failure_code` are the agent's explicit
+classification, required on every research response
+(mirrored at the response top level) and on HTTP error
+diagnostics: transient/`true` when a transient cause
+(timeout, budget exhaustion, unreachable official site,
+search/provider failure) prevented a genuine verdict,
+genuine/permanent/`false` when the evidence was actually
+evaluated and found insufficient (no/weak/conflicting
+evidence, robots/SSRF/content rejections, analysis
+rejected), a deterministic blocker applies, or the
+research completed. Under `async_research` a transient
+failure may arrive as a retryable HTTP error carrying
+these diagnostics instead of a 200 insufficient outcome;
+both paths retry the job with diagnostics preserved. PHP
+preserves the classification verbatim (non-boolean
+`retryable` and unknown classes/codes are dropped, never
+coerced), the async processor and
+`AiSalesAgentRequestException::isRetryable()` treat it as
+authoritative in both directions, and the UI does not
+render it as display text. Older agents without the field
+fall back to a narrow inference: unambiguous timeout/
+budget codes retry, transient source failures retry only
+when zero evidence was accepted, and everything else is
+treated as genuine (no retry). Without an explicit field
+the HTTP class decides error retryability (408/429/5xx
+retryable, other 4xx definitive).
 
 New UI strings go through `mini_language_switcher.php`
 (en/es/sv) and are exposed by `get_sales_companies.php`

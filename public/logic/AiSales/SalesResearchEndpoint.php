@@ -27,9 +27,9 @@ class SalesResearchEndpoint
 	{
 		if (
 			$error instanceof \DomainException &&
-			$error->getCode() === 409
+			in_array($error->getCode(), [403, 409], true)
 		) {
-			return 409;
+			return $error->getCode();
 		}
 		if ($error instanceof \InvalidArgumentException) {
 			return 400;

@@ -15,6 +15,12 @@ header('Content-Type: application/json');
  * cleared). Reads are scoped to the authenticated owner:
  * another account's job returns the same 404 as a missing
  * one, with no diagnostics or status leaked.
+ *
+ * `?current_user=1` returns only the authenticated user id.
+ * The browser calls it immediately before queueing so the
+ * saved idempotency state is bound to that account before
+ * the enqueue POST; a lost 202 can then only ever be
+ * resubmitted by the same account.
  */
 try {
 	if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'GET') {
@@ -24,6 +30,16 @@ try {
 		'requireAuth',
 		'check_user_permission'
 	);
+	if (($_GET['current_user'] ?? '') === '1') {
+		echo json_encode(
+			[
+				'success' => true,
+				'data' => ['user_id' => $userId],
+			],
+			JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+		);
+		exit;
+	}
 	$repository = new SalesResearchJobRepository();
 	$jobId = (int)($_GET['job_id'] ?? 0);
 	$salesCompanyId =
