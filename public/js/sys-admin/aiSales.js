@@ -1598,6 +1598,20 @@ window.loadAiSales = async function () {
 			return vm;
 		}
 		const evidence = parseResearchEvidence(company || {});
+		// Legacy rows: resolve positional source_indexes
+		// verbatim against this attempt's evidence list.
+		const indexUrls = (evidence.evidence || []).map(
+			entry => entry && (entry.url || entry.source_url)
+		);
+		const entryUrls = entry => [
+			...(Array.isArray(entry.source_urls)
+				? entry.source_urls : []),
+			...(Array.isArray(entry.source_indexes)
+				? entry.source_indexes
+					.map(index => indexUrls[index])
+					.filter(Boolean)
+				: [])
+		];
 		const grouped = { verified: [], inferred: [], unknown: [] };
 		evidence.claims.forEach(claim => {
 			if (!claim || typeof claim !== 'object') return;
@@ -1608,22 +1622,27 @@ window.loadAiSales = async function () {
 				status,
 				strength: claim.strength || status,
 				source_ids: [],
-				source_urls: Array.isArray(claim.source_urls)
-					? claim.source_urls : [],
-				attempt: 'last_successful'
+				source_urls: entryUrls(claim),
+				attempt: 'last_successful',
+				origin: 'research'
 			});
 		});
 		return {
 			profile: {},
+			last_successful_research: company?.researched_at
+				? { researched_at: company.researched_at }
+				: null,
 			fields: evidence.identity_fields.map(entry => ({
 				field: entry.field,
 				value: entry.value ?? null,
 				state: entry.state || entry.status || 'unknown',
 				strength: entry.strength || 'unknown',
 				source_ids: [],
-				source_urls: Array.isArray(entry.source_urls)
-					? entry.source_urls : [],
-				attempt: 'last_successful'
+				source_urls: entryUrls(entry),
+				attempt: entry.strength === 'manual'
+					? 'manual' : 'last_successful',
+				origin: entry.strength === 'manual'
+					? 'manual' : 'research'
 			})),
 			claims: grouped,
 			sources: evidence.evidence

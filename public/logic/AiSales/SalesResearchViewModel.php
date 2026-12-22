@@ -42,6 +42,15 @@ final class SalesResearchViewModel
 		$evidence = self::decodeEvidence(
 			$company['research_evidence'] ?? null
 		);
+		// Source indexes are positional within each attempt's
+		// own evidence list; capture both namespaces before
+		// reconciliation de-duplicates evidence entries.
+		$historicalIndexUrls = self::indexUrlMap(
+			$evidence['evidence'] ?? []
+		);
+		$latestIndexUrls = self::indexUrlMap(
+			$evidence['latest_attempt']['evidence'] ?? []
+		);
 		$flat = self::flatValues($company);
 		$manual = self::manualFields($company);
 
@@ -56,7 +65,8 @@ final class SalesResearchViewModel
 		$sourceIds = [];
 		$registerSource = static function (
 			?string $url,
-			array $meta = []
+			array $meta = [],
+			?string $attempt = null
 		) use (&$sources, &$sourceIds): ?string {
 			if ($url === null || trim($url) === '') {
 				return null;
@@ -64,6 +74,13 @@ final class SalesResearchViewModel
 			$key = SalesResearchIdentity::sourceUrlKey($url);
 			if (isset($sourceIds[$key])) {
 				$id = $sourceIds[$key];
+				if ($attempt !== null && !in_array(
+					$attempt,
+					$sources[$id]['attempts'],
+					true
+				)) {
+					$sources[$id]['attempts'][] = $attempt;
+				}
 				foreach ($meta as $name => $value) {
 					if (($sources[$id][$name] ?? null) === null
 						&& $value !== null) {
@@ -80,14 +97,16 @@ final class SalesResearchViewModel
 				'title' => $meta['title'] ?? null,
 				'source_type' => $meta['source_type'] ?? null,
 				'page_kind' => $meta['page_kind'] ?? null,
-				'corroborated' => $meta['corroborated'] ?? null
+				'corroborated' => $meta['corroborated'] ?? null,
+				'attempts' => $attempt !== null ? [$attempt] : []
 			];
 			return $id;
 		};
 
 		// Evidence entries seed the registry with metadata;
 		// claim/field URLs then resolve to the same ids.
-		foreach (self::evidenceEntries($reconciled) as $entry) {
+		foreach (self::evidenceEntries($reconciled) as $attemptName => $entries) {
+			foreach ($entries as $entry) {
 			$registerSource(
 				self::nullableString(
 					$entry['url'] ?? $entry['source_url'] ?? null
@@ -105,8 +124,10 @@ final class SalesResearchViewModel
 					'corroborated' => isset($entry['corroborated'])
 						? (bool)$entry['corroborated']
 						: null
-				]
+				],
+				$attemptName
 			);
+			}
 		}
 		foreach (self::plainSources($company) as $url) {
 			$registerSource($url);
@@ -115,12 +136,14 @@ final class SalesResearchViewModel
 		$fields = self::shapeFields(
 			$reconciled['identity_fields'] ?? [],
 			'last_successful',
-			$registerSource
+			$registerSource,
+			$historicalIndexUrls
 		);
 		$claims = self::shapeClaims(
 			$reconciled['claims'] ?? [],
 			'last_successful',
-			$registerSource
+			$registerSource,
+			$historicalIndexUrls
 		);
 
 		$attempt = is_array($reconciled['latest_attempt'] ?? null)
@@ -129,8 +152,23 @@ final class SalesResearchViewModel
 		$latestAttempt = self::shapeLatestAttempt(
 			$attempt,
 			$company,
-			$registerSource
+			$registerSource,
+			$latestIndexUrls
 		);
+		$diagnostics = self::shapeDiagnostics(
+			$reconciled,
+			$attempt
+		);
+		// A successful historical research exists only when a
+		// completed run was retained; manual verification or a
+		// lone insufficient attempt never fabricates one.
+		$hasSuccessful = self::nullableString(
+			$company['researched_at'] ?? null
+		) !== null;
+		$historicalFields = array_values(array_filter(
+			$fields,
+			static fn ($field) => $field['origin'] !== 'manual'
+		));
 
 		$staleness = SalesResearchIdentity::qualificationStaleness(
 			$company
@@ -147,16 +185,20 @@ final class SalesResearchViewModel
 				),
 				'manually_verified_fields' => $manual
 			],
-			'last_successful_research' => [
+			'last_successful_research' => $hasSuccessful ? [
 				'researched_at' => self::nullableString(
 					$company['researched_at'] ?? null
 				),
-				'fields' => self::fieldsByName($fields),
+				'fields' => self::fieldsByName($historicalFields),
 				'claims' => $claims,
 				'unknowns' => array_values(
 					$reconciled['unknowns'] ?? []
-				)
-			],
+				),
+				'diagnostics' => array_values(array_filter(
+					$diagnostics,
+					static fn ($d) => $d['attempt'] === 'last_successful'
+				))
+			] : null,
 			'latest_attempt' => $latestAttempt,
 			'fields' => $fields,
 			'claims' => $claims,
@@ -189,43 +231,44 @@ final class SalesResearchViewModel
 					? (int)$company['research_retry_count']
 					: null
 			],
-			'diagnostics' => self::shapeDiagnostics(
-				$reconciled,
-				$attempt
-			)
+			'diagnostics' => $diagnostics
 		];
 	}
 
 	private static function shapeFields(
 		array $identityFields,
 		string $attempt,
-		callable $registerSource
+		callable $registerSource,
+		array $indexUrls = []
 	): array {
 		$fields = [];
 		foreach ($identityFields as $entry) {
 			if (!is_array($entry) || empty($entry['field'])) {
 				continue;
 			}
-			$sourceIds = [];
-			foreach ((array)($entry['source_urls'] ?? []) as $url) {
-				$id = $registerSource(
-					is_string($url) ? $url : null
-				);
-				if ($id !== null && !in_array($id, $sourceIds, true)) {
-					$sourceIds[] = $id;
-				}
-			}
+			$sourceIds = self::resolveSourceIds(
+				$entry,
+				$registerSource,
+				$indexUrls,
+				$attempt
+			);
+			$strength = self::nullableString(
+				$entry['strength'] ?? null
+			) ?? 'unknown';
 			$fields[] = [
 				'field' => (string)$entry['field'],
 				'value' => self::nullableString(
 					$entry['value'] ?? null
 				),
 				'state' => self::state($entry['state'] ?? null),
-				'strength' => self::nullableString(
-					$entry['strength'] ?? null
-				) ?? 'unknown',
+				'strength' => $strength,
 				'source_ids' => $sourceIds,
-				'attempt' => $attempt
+				// Manual verification is its own origin, never
+				// presented as an AI research result.
+				'attempt' => $strength === 'manual'
+					? 'manual' : $attempt,
+				'origin' => $strength === 'manual'
+					? 'manual' : 'research'
 			];
 		}
 		return $fields;
@@ -239,7 +282,8 @@ final class SalesResearchViewModel
 	private static function shapeClaims(
 		array $claims,
 		string $attempt,
-		callable $registerSource
+		callable $registerSource,
+		array $indexUrls = []
 	): array {
 		$byKey = [];
 		foreach ($claims as $claim) {
@@ -257,15 +301,12 @@ final class SalesResearchViewModel
 				?? 'general';
 			$key = $field . '|'
 				. SalesResearchIdentity::dedupeKey($text);
-			$sourceIds = [];
-			foreach ((array)($claim['source_urls'] ?? []) as $url) {
-				$id = $registerSource(
-					is_string($url) ? $url : null
-				);
-				if ($id !== null && !in_array($id, $sourceIds, true)) {
-					$sourceIds[] = $id;
-				}
-			}
+			$sourceIds = self::resolveSourceIds(
+				$claim,
+				$registerSource,
+				$indexUrls,
+				$attempt
+			);
 			$shaped = [
 				'field' => $field,
 				'text' => $text,
@@ -307,7 +348,8 @@ final class SalesResearchViewModel
 	private static function shapeLatestAttempt(
 		?array $attempt,
 		array $company,
-		callable $registerSource
+		callable $registerSource,
+		array $indexUrls = []
 	): ?array {
 		if ($attempt === null) {
 			return null;
@@ -327,12 +369,14 @@ final class SalesResearchViewModel
 			'fields' => self::shapeFields(
 				$attempt['identity_fields'] ?? [],
 				'latest_attempt',
-				$registerSource
+				$registerSource,
+				$indexUrls
 			),
 			'claims' => self::shapeClaims(
 				$attempt['claims'] ?? [],
 				'latest_attempt',
-				$registerSource
+				$registerSource,
+				$indexUrls
 			),
 			'unknowns' => array_values($attempt['unknowns'] ?? [])
 		];
@@ -344,7 +388,7 @@ final class SalesResearchViewModel
 	): array {
 		$diagnostics = [];
 		$seen = [];
-		$collect = static function ($bag) use (
+		$collect = static function ($bag, string $attemptName) use (
 			&$diagnostics,
 			&$seen,
 			&$collect
@@ -356,23 +400,25 @@ final class SalesResearchViewModel
 				? $bag['reasons'] : [];
 			foreach ($reasons as $reason) {
 				if (is_array($reason)) {
-					$collect($reason);
+					$collect($reason, $attemptName);
 				}
 			}
 			foreach (['gate_code', 'failure_code', 'code'] as $name) {
 				$code = self::nullableString($bag[$name] ?? null);
-				if ($code === null || isset($seen[$code])) {
+				$key = $attemptName . '|' . $code;
+				if ($code === null || isset($seen[$key])) {
 					continue;
 				}
-				$seen[$code] = true;
+				$seen[$key] = true;
 				$diagnostics[] = [
 					'code' => $code,
-					'message_key' => 'diag_' . $code
+					'message_key' => 'diag_' . $code,
+					'attempt' => $attemptName
 				];
 			}
 		};
-		$collect($attempt['diagnostics'] ?? null);
-		$collect($reconciled['diagnostics'] ?? null);
+		$collect($reconciled['diagnostics'] ?? null, 'last_successful');
+		$collect($attempt['diagnostics'] ?? null, 'latest_attempt');
 		return $diagnostics;
 	}
 
@@ -387,20 +433,80 @@ final class SalesResearchViewModel
 
 	private static function evidenceEntries(array $reconciled): array
 	{
-		$entries = [];
+		$grouped = [];
 		foreach ([
-			$reconciled['evidence'] ?? [],
-			$reconciled['latest_attempt']['evidence'] ?? []
-		] as $list) {
+			'last_successful' => $reconciled['evidence'] ?? [],
+			'latest_attempt' =>
+				$reconciled['latest_attempt']['evidence'] ?? []
+		] as $attemptName => $list) {
+			$grouped[$attemptName] = [];
 			if (is_array($list)) {
 				foreach ($list as $entry) {
 					if (is_array($entry)) {
-						$entries[] = $entry;
+						$grouped[$attemptName][] = $entry;
 					}
 				}
 			}
 		}
-		return $entries;
+		return $grouped;
+	}
+
+	/** Positional source_index => URL within one attempt. */
+	private static function indexUrlMap(mixed $evidence): array
+	{
+		$map = [];
+		if (!is_array($evidence)) {
+			return $map;
+		}
+		foreach (array_values($evidence) as $index => $entry) {
+			if (!is_array($entry)) {
+				continue;
+			}
+			$url = self::nullableString(
+				$entry['url'] ?? $entry['source_url'] ?? null
+			);
+			if ($url !== null) {
+				$map[$index] = $url;
+			}
+		}
+		return $map;
+	}
+
+	/**
+	 * Resolve both source_urls and positional source_indexes
+	 * (against this attempt's own evidence list) into
+	 * canonical registry ids, preserving original evidence.
+	 */
+	private static function resolveSourceIds(
+		array $entry,
+		callable $registerSource,
+		array $indexUrls,
+		string $attempt
+	): array {
+		$ids = [];
+		$urls = [];
+		foreach ((array)($entry['source_urls'] ?? []) as $url) {
+			if (is_string($url)) {
+				$urls[] = $url;
+			}
+		}
+		$single = self::nullableString($entry['source_url'] ?? null);
+		if ($single !== null) {
+			$urls[] = $single;
+		}
+		foreach ((array)($entry['source_indexes'] ?? []) as $index) {
+			if (is_numeric($index)
+				&& isset($indexUrls[(int)$index])) {
+				$urls[] = $indexUrls[(int)$index];
+			}
+		}
+		foreach ($urls as $url) {
+			$id = $registerSource($url, [], $attempt);
+			if ($id !== null && !in_array($id, $ids, true)) {
+				$ids[] = $id;
+			}
+		}
+		return $ids;
 	}
 
 	private static function plainSources(array $company): array

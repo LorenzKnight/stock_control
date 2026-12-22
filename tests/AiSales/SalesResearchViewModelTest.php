@@ -162,4 +162,145 @@ final class SalesResearchViewModelTest extends TestCase
 		$this->assertSame('inferred', $fields['country']['state']);
 		$this->assertSame('Legacy Co SRL', $vm['profile']['verified_name']);
 	}
+
+	public function testIndexOnlyProvenanceAndAttemptNamespaces(): void
+	{
+		// Index 0 means a different source in each attempt;
+		// duplicate URL variants collapse to one registry entry
+		// carrying both attempt provenances.
+		$vm = SalesResearchViewModel::fromCompany([
+			'company_name' => 'Index Co',
+			'research_status' => 'INSUFFICIENT_EVIDENCE',
+			'researched_at' => '2026-12-21 10:00:00',
+			'verified_name' => 'Index Co SRL',
+			'country' => 'Panama',
+			'research_evidence' => [
+				'identity_fields' => [[
+					'field' => 'verified_name',
+					'value' => 'Index Co SRL',
+					'state' => 'verified',
+					'strength' => 'official',
+					'source_indexes' => [0]
+				]],
+				'claims' => [[
+					'field' => 'country',
+					'text' => 'Panama',
+					'status' => 'verified',
+					'strength' => 'official',
+					'source_indexes' => [0, 1]
+				]],
+				'unknowns' => [],
+				'evidence' => [
+					['url' => 'https://index.example.com/'],
+					['url' => 'https://www.index.example.com']
+				],
+				'diagnostics' => ['gate_code' => 'research_completed'],
+				'latest_attempt' => [
+					'outcome' => 'INSUFFICIENT_EVIDENCE',
+					'attempted_at' => '2026-12-22 10:00:00',
+					'identity_fields' => [[
+						'field' => 'country',
+						'value' => 'Panama',
+						'state' => 'verified',
+						'strength' => 'official',
+						'source_indexes' => [0]
+					]],
+					'claims' => [],
+					'unknowns' => [],
+					'evidence' => [
+						['url' => 'https://other.example.com/']
+					],
+					'diagnostics' => [
+						'gate_code' => 'research_completed',
+						'reasons' => [['code' => 'name_mismatch']]
+					]
+				]
+			]
+		]);
+		$byId = [];
+		foreach ($vm['sources'] as $source) {
+			$byId[$source['id']] = $source;
+		}
+		$this->assertCount(2, $vm['sources']);
+		$fields = $this->fieldsByName($vm);
+		$nameSource = $byId[$fields['verified_name']['source_ids'][0]];
+		$this->assertStringContainsString(
+			'index.example.com',
+			$nameSource['url']
+		);
+		// Duplicate variants resolved to the same single id.
+		$countryClaim = $vm['claims']['verified'][0];
+		$this->assertCount(1, $countryClaim['source_ids']);
+		// Latest index 0 is its own namespace, not historical.
+		$latestField = $vm['latest_attempt']['fields'][0];
+		$latestSource = $byId[$latestField['source_ids'][0]];
+		$this->assertStringContainsString(
+			'other.example.com',
+			$latestSource['url']
+		);
+		$this->assertSame(['latest_attempt'], $latestSource['attempts']);
+		// Same diagnostic code in both attempts stays distinct
+		// with provenance and a localizable message key.
+		$completed = array_values(array_filter(
+			$vm['diagnostics'],
+			static fn ($d) => $d['code'] === 'research_completed'
+		));
+		$this->assertCount(2, $completed);
+		$this->assertSame(
+			['last_successful', 'latest_attempt'],
+			array_column($completed, 'attempt')
+		);
+		foreach ($vm['diagnostics'] as $diagnostic) {
+			$this->assertSame(
+				'diag_' . $diagnostic['code'],
+				$diagnostic['message_key']
+			);
+			$this->assertContains($diagnostic['attempt'], [
+				'last_successful', 'latest_attempt'
+			]);
+		}
+	}
+
+	public function testNoPreviousSuccessAndManualIsNotAiResearch(): void
+	{
+		$vm = SalesResearchViewModel::fromCompany([
+			'company_name' => 'Manual Co',
+			'research_status' => 'INSUFFICIENT_EVIDENCE',
+			'researched_at' => null,
+			'city' => 'Panama City',
+			'manually_verified_fields' => ['city'],
+			'research_evidence' => [
+				'identity_fields' => [],
+				'claims' => [],
+				'unknowns' => [],
+				'latest_attempt' => [
+					'outcome' => 'INSUFFICIENT_EVIDENCE',
+					'attempted_at' => '2026-12-22 10:00:00',
+					'identity_fields' => [],
+					'claims' => [],
+					'unknowns' => [],
+					'diagnostics' => ['code' => 'name_mismatch']
+				]
+			]
+		]);
+		// No fabricated successful historical research.
+		$this->assertNull($vm['last_successful_research']);
+		$this->assertSame(
+			'INSUFFICIENT_EVIDENCE',
+			$vm['latest_attempt']['status']
+		);
+		$this->assertFalse($vm['latest_attempt']['succeeded']);
+		// Manual field preserved, labelled manual, not AI.
+		$fields = $this->fieldsByName($vm);
+		$this->assertSame('verified', $fields['city']['state']);
+		$this->assertSame('manual', $fields['city']['attempt']);
+		$this->assertSame('manual', $fields['city']['origin']);
+		$this->assertSame('Panama City', $vm['profile']['city']);
+		// Job, profile and latest outcome remain distinct.
+		$this->assertSame('INSUFFICIENT_EVIDENCE', $vm['job']['status']);
+		$this->assertSame(
+			'latest_attempt',
+			$vm['diagnostics'][0]['attempt']
+		);
+	}
 }
