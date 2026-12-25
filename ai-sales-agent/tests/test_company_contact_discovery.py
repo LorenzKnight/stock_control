@@ -324,6 +324,339 @@ class OfficialExtractionTest(unittest.TestCase):
 
 
 
+class OfficialCompletenessTest(unittest.TestCase):
+    """Phase 2 correction: published channels are not dropped
+    for a free-mail domain, a neighbouring WhatsApp word, or
+    adjacency in a contact list."""
+
+    def testFreeMailMailtoAndContactListOfficialReduced(self):
+        page = make_page(
+            """
+            <html><body><h1>Contacto</h1>
+            <p><a href="mailto:empresaonline@gmail.com">
+            empresaonline@gmail.com</a></p>
+            <ul>
+              <li>809-555-0100</li>
+              <li>809-555-0101</li>
+              <li>victor.apellido@hotmail.com</li>
+            </ul>
+            </body></html>
+            """,
+            "https://empresa.example/contacto",
+        )
+        contacts = extract_contacts_from_pages(
+            [page], "empresa.example"
+        )
+        gmail = by_email(contacts, "empresaonline@gmail.com")
+        self.assertIsNotNone(gmail)
+        self.assertEqual(
+            gmail.verification_status, OFFICIAL_PUBLISHED
+        )
+        self.assertLess(gmail.confidence_score, 95)
+        self.assertEqual(
+            gmail.channel_provenance["email"][
+                "verification_status"
+            ],
+            OFFICIAL_PUBLISHED,
+        )
+        self.assertTrue(has_verified_actionable_channel(gmail))
+        hotmail = by_email(
+            contacts, "victor.apellido@hotmail.com"
+        )
+        self.assertIsNotNone(hotmail)
+        self.assertEqual(
+            hotmail.verification_status, OFFICIAL_PUBLISHED
+        )
+        self.assertLess(hotmail.confidence_score, 88)
+        # The person's name is not inferred from the localpart.
+        self.assertIsNone(hotmail.name)
+
+    def testJsonLdFreeMailOfficialReducedPersonProvenance(self):
+        page = make_page(
+            """
+            <html><head><script type="application/ld+json">
+            {"@type": "Organization", "name": "Empresa",
+             "email": "empresa@hotmail.com",
+             "telephone": ["809-555-0100", "809-555-0101"],
+             "employee": {"@type": "Person", "name": "Ana Pérez",
+               "jobTitle": "Gerente de Operaciones",
+               "email": "ana.perez@gmail.com"}}
+            </script></head><body><p>Empresa.</p></body></html>
+            """,
+            "https://empresa.example/",
+            page_kind="homepage",
+        )
+        contacts = extract_contacts_from_pages(
+            [page], "empresa.example"
+        )
+        org = by_email(contacts, "empresa@hotmail.com")
+        self.assertIsNotNone(org)
+        self.assertEqual(org.verification_status, OFFICIAL_PUBLISHED)
+        self.assertLess(org.confidence_score, 95)
+        ana = by_email(contacts, "ana.perez@gmail.com")
+        self.assertIsNotNone(ana)
+        self.assertEqual(ana.name, "Ana Pérez")
+        self.assertEqual(
+            ana.channel_provenance["email"]["verification_status"],
+            OFFICIAL_PUBLISHED,
+        )
+        self.assertLess(
+            ana.channel_provenance["email"]["confidence_score"],
+            ana.channel_provenance["name"]["confidence_score"],
+        )
+        phones = {c.phone for c in contacts if c.phone}
+        self.assertEqual(phones, {"8095550100", "8095550101"})
+
+    def testLooseForeignEmailRetainedUnverifiedThirdPartyOut(self):
+        page = make_page(
+            """
+            <html><body>
+            <p>En una entrevista se cita a autora@hotmail.com
+            como referencia del sector durante una conversación
+            larga sobre la historia de la empresa y sus inicios
+            en el mercado local hace ya varias décadas atrás.</p>
+            <p>Web diseñada por
+            <a href="mailto:hola@agencia.example">
+            hola@agencia.example</a></p>
+            <p>Nuestro aliado: info@socio.example</p>
+            </body></html>
+            """,
+            "https://empresa.example/nosotros",
+            page_kind="about",
+        )
+        contacts = extract_contacts_from_pages(
+            [page], "empresa.example"
+        )
+        loose = by_email(contacts, "autora@hotmail.com")
+        self.assertIsNotNone(loose)
+        self.assertEqual(
+            loose.verification_status, UNVERIFIED_SUGGESTION
+        )
+        self.assertFalse(has_verified_actionable_channel(loose))
+        emails = {c.email for c in contacts if c.email}
+        self.assertNotIn("hola@agencia.example", emails)
+        self.assertNotIn("info@socio.example", emails)
+
+    def testEncodedPublishedEmailsDecoded(self):
+        # Cloudflare XOR encoding for ventas@gmail.com.
+        raw = b"ventas@gmail.com"
+        key = 0x2A
+        cfemail = bytes(
+            [key] + [byte ^ key for byte in raw]
+        ).hex()
+        page = make_page(
+            f"""
+            <html><body><h1>Contacto</h1>
+            <p>compras [at] empresa [dot] example</p>
+            <p>logistica arroba gmail punto com</p>
+            <p>info @ empresa . example</p>
+            <p>soporte&#64;empresa.example</p>
+            <p><a href="mailto:gerencia%40empresa.example">
+            Gerencia</a></p>
+            <p>Correo: <a href="/cdn-cgi/l/email-protection#{cfemail}"
+            data-cfemail="{cfemail}">[email protected]</a></p>
+            </body></html>
+            """,
+            "https://empresa.example/contacto",
+        )
+        contacts = extract_contacts_from_pages(
+            [page], "empresa.example"
+        )
+        emails = {c.email for c in contacts if c.email}
+        self.assertTrue({
+            "compras@empresa.example",
+            "logistica@gmail.com",
+            "info@empresa.example",
+            "soporte@empresa.example",
+            "gerencia@empresa.example",
+            "ventas@gmail.com",
+        } <= emails)
+        ventas = by_email(contacts, "ventas@gmail.com")
+        self.assertEqual(
+            ventas.verification_status, OFFICIAL_PUBLISHED
+        )
+        self.assertLess(ventas.confidence_score, 95)
+
+    def testWhatsappLabelOwnSegmentOnly(self):
+        page = make_page(
+            """
+            <html><body>
+            <p>Telefono: 809-555-0100 Whatsapp: 809-555-0101
+            Telefono: 809-555-0102</p>
+            <p>Telefono: <a href="tel:+18095550103">
+            809-555-0103</a> Whatsapp:
+            <a href="https://wa.me/18095550104">809-555-0104</a>
+            Telefono: <a href="tel:+18095550105">
+            809-555-0105</a></p>
+            </body></html>
+            """,
+            "https://empresa.example/contacto",
+        )
+        contacts = extract_contacts_from_pages(
+            [page], "empresa.example"
+        )
+        whatsapps = {c.whatsapp for c in contacts if c.whatsapp}
+        self.assertEqual(
+            whatsapps, {"8095550101", "+18095550104"}
+        )
+        phones = {c.phone for c in contacts if c.phone}
+        self.assertEqual(phones, {
+            "8095550100", "8095550102",
+            "+18095550103", "+18095550105",
+        })
+        # A WhatsApp word in a neighbouring segment never
+        # classifies this segment's number.
+        heading_page = make_page(
+            "<p>WhatsApp</p><p>809-555-0106</p>",
+            "https://empresa.example/contacto",
+        )
+        heading_contacts = extract_contacts_from_pages(
+            [heading_page], "empresa.example"
+        )
+        self.assertEqual(
+            {c.whatsapp for c in heading_contacts if c.whatsapp},
+            set(),
+        )
+        self.assertEqual(
+            {c.phone for c in heading_contacts if c.phone},
+            {"8095550106"},
+        )
+
+    def testWhatsappShortLinksUseAnchorNumber(self):
+        page = make_page(
+            """
+            <html><body>
+            <p>Telefono: 809-555-0100</p>
+            <p><a href="https://wa.link/abc123">809-555-0101</a></p>
+            <p><a href="https://chat.whatsapp.com/AbCdEf">
+            809-555-0102</a></p>
+            <p><a href="https://chat.whatsapp.com/send?phone=18095550103">
+            Escríbenos</a></p>
+            <p><a href="https://wa.link/xyz789">WhatsApp</a></p>
+            <p><a href="https://wa.me.evil.example/18095550104">
+            809-555-0104</a></p>
+            </body></html>
+            """,
+            "https://empresa.example/contactos",
+        )
+        contacts = extract_contacts_from_pages(
+            [page], "empresa.example"
+        )
+        whatsapps = {c.whatsapp for c in contacts if c.whatsapp}
+        self.assertEqual(whatsapps, {
+            "8095550101", "8095550102", "+18095550103",
+        })
+        # The wa.link anchor number is WhatsApp only, not also
+        # a voice phone from its page-text echo.
+        wa_only = next(
+            c for c in contacts if c.whatsapp == "8095550101"
+        )
+        self.assertIsNone(wa_only.phone)
+        phones = {c.phone for c in contacts if c.phone}
+        self.assertIn("8095550100", phones)
+        self.assertNotIn("8095550101", phones)
+
+    def testAdjacentPhonesNotMergedMultipleKept(self):
+        page = make_page(
+            """
+            <html><body><h1>Contacto</h1>
+            <p>809-555-0100
+            809-555-0101</p>
+            <p>809-555-0102 / 809-555-0103; 809-555-0104
+            809-555-0105</p>
+            <p>+1 809 555 0106 +34 612 345 678</p>
+            </body></html>
+            """,
+            "https://empresa.example/contacto",
+        )
+        contacts = extract_contacts_from_pages(
+            [page], "empresa.example"
+        )
+        phones = {c.phone for c in contacts if c.phone}
+        self.assertEqual(phones, {
+            "8095550100", "8095550101", "8095550102",
+            "8095550103", "8095550104", "8095550105",
+            "+18095550106", "+34612345678",
+        })
+        # The same shape buried in long prose is not a phone.
+        prose_page = make_page(
+            "<p>El codigo interno de referencia del catalogo "
+            "impreso durante la temporada pasada era el "
+            "809-555-0199 segun el archivo historico de la "
+            "empresa y sus sucursales en la region.</p>",
+            "https://empresa.example/nosotros",
+            page_kind="about",
+        )
+        prose_contacts = extract_contacts_from_pages(
+            [prose_page], "empresa.example"
+        )
+        self.assertEqual(
+            [c.phone for c in prose_contacts if c.phone], []
+        )
+
+    def testTelLinkNeverWhatsappFromNearbyWord(self):
+        page = make_page(
+            """
+            <html><body>
+            <p>Whatsapp: <a href="tel:+18095550100">
+            809-555-0100</a></p>
+            <p>Telefono / Whatsapp: 809-555-0101</p>
+            </body></html>
+            """,
+            "https://empresa.example/contacto",
+        )
+        contacts = extract_contacts_from_pages(
+            [page], "empresa.example"
+        )
+        tel = next(
+            c for c in contacts if c.phone == "+18095550100"
+        )
+        self.assertIsNone(tel.whatsapp)
+        both = next(
+            c for c in contacts if c.phone == "8095550101"
+        )
+        self.assertEqual(both.whatsapp, "8095550101")
+
+    def testDepartmentFromOwnSegmentOnly(self):
+        page = make_page(
+            """
+            <html><body>
+            <p>Compras: Telefono: 809-555-0100
+            Ventas: Telefono: 809-555-0101</p>
+            <p>Compras: info@empresa.example
+            Ventas: contacto@empresa.example</p>
+            </body></html>
+            """,
+            "https://empresa.example/contacto",
+        )
+        contacts = extract_contacts_from_pages(
+            [page], "empresa.example"
+        )
+        by_phone = {c.phone: c.department for c in contacts if c.phone}
+        self.assertEqual(by_phone["8095550100"], "purchasing")
+        self.assertEqual(by_phone["8095550101"], "sales")
+        self.assertEqual(
+            by_email(contacts, "info@empresa.example").department,
+            "purchasing",
+        )
+        self.assertEqual(
+            by_email(
+                contacts, "contacto@empresa.example"
+            ).department,
+            "sales",
+        )
+
+    def testExternalFreeMailStillRejected(self):
+        contacts = extract_contacts_from_text(
+            "Escriba a empresa@gmail.com o ventas@empresa.example",
+            "https://directorio.example/empresa",
+            "empresa.example",
+            verification_status=EXTERNALLY_CORROBORATED,
+        )
+        emails = {c.email for c in contacts if c.email}
+        self.assertEqual(emails, {"ventas@empresa.example"})
+
+
 class ChannelProvenanceMergeTest(unittest.TestCase):
     def testOfficialEmailDoesNotVerifyUnverifiedPhone(self):
         official = ExtractedContact(
@@ -506,6 +839,92 @@ class ChannelProvenanceMergeTest(unittest.TestCase):
         )
 
 
+
+class DedupeIntegrityTest(unittest.TestCase):
+    def _contact(self, **overrides):
+        values = dict(
+            contact_type="department", department="sales",
+            source_url="https://acme.example/contacto",
+            source_type="COMPANY_WEBSITE",
+            verification_status=OFFICIAL_PUBLISHED,
+            confidence_score=90, relevance_score=58,
+        )
+        values.update(overrides)
+        return ExtractedContact(**values)
+
+    def testDistinctInternationalSuffixesAreNotMerged(self):
+        # +1 809 555 0100 and +34 809 555 0100 share the
+        # national suffix but are different numbers.
+        merged = dedupe_and_rank([
+            self._contact(phone="+18095550100"),
+            self._contact(phone="+348095550100"),
+            self._contact(whatsapp="+18095550100"),
+        ])
+        self.assertEqual(len(merged), 2)
+        numbers = sorted(
+            (c.phone or "") + "/" + (c.whatsapp or "")
+            for c in merged
+        )
+        self.assertIn("+348095550100/", numbers)
+        self.assertIn("+18095550100/+18095550100", numbers)
+
+    def testNationalAndInternationalFormsStillMerge(self):
+        merged = dedupe_and_rank([
+            self._contact(phone="809-555-0100"),
+            self._contact(whatsapp="+18095550100"),
+            self._contact(phone="070-123 45 67"),
+            self._contact(whatsapp="+46701234567"),
+        ])
+        self.assertEqual(len(merged), 2)
+
+    def testMultipleChannelsOfSamePersonArePreserved(self):
+        merged = dedupe_and_rank([
+            self._contact(
+                contact_type="named_person", name="Ana Ruiz",
+                email="ana@acme.example",
+                phone="+18095550100",
+            ),
+            self._contact(
+                contact_type="named_person", name="Ana Ruiz",
+                email="ana.ruiz@acme.example",
+                phone="+18095550100",
+            ),
+            self._contact(
+                contact_type="named_person", name="Ana Ruiz",
+                email="ana@acme.example",
+                phone="+18095550200",
+            ),
+        ])
+        self.assertEqual(len(merged), 3)
+        self.assertEqual(
+            sorted(c.email for c in merged),
+            [
+                "ana.ruiz@acme.example",
+                "ana@acme.example",
+                "ana@acme.example",
+            ],
+        )
+        self.assertEqual(
+            sorted(c.phone for c in merged),
+            [
+                "+18095550100",
+                "+18095550100",
+                "+18095550200",
+            ],
+        )
+        for contact in merged:
+            self.assertEqual(
+                contact.channel_provenance["email"]
+                ["verification_status"],
+                OFFICIAL_PUBLISHED,
+            )
+            self.assertEqual(
+                contact.channel_provenance["phone"]
+                ["verification_status"],
+                OFFICIAL_PUBLISHED,
+            )
+
+
 _HAS_SERVICE_DEPS = all(
     importlib.util.find_spec(name) is not None
     for name in ("pydantic", "openai", "httpx")
@@ -618,7 +1037,8 @@ class ContactServiceDiscoveryTest(unittest.IsolatedAsyncioTestCase):
         from app.schemas import CompanyContactSearchRequest
 
         page = make_page(
-            "<html><body><p>info@acme.example</p></body></html>",
+            "<html><body><p>info@acme.example</p>"
+            "<p>Telefono: 809-555-0100</p></body></html>",
             "https://acme.example/contacto",
         )
         retriever, search, ai = self._fakes(page)
@@ -626,7 +1046,8 @@ class ContactServiceDiscoveryTest(unittest.IsolatedAsyncioTestCase):
             retriever=retriever, search_provider=search, ai_provider=ai
         )
         response = await service.find_contacts(CompanyContactSearchRequest(
-            name="Acme", domain="acme.example",
+            name="Acme", website="https://acme.example",
+            domain="acme.example",
             evidence_urls=[
                 "https://acme.example/contacto",
                 "https://directorio.example/acme",
@@ -637,8 +1058,206 @@ class ContactServiceDiscoveryTest(unittest.IsolatedAsyncioTestCase):
             ("retrieve_url", "https://acme.example/contacto", False),
             retriever.calls,
         )
+        # Email + phone already evidenced: no rediscovery.
+        self.assertFalse(any(
+            call[0] == "retrieve" for call in retriever.calls
+        ))
+        self.assertFalse(
+            response.diagnostics["contact_page_discovery"]
+        )
+        self.assertEqual(
+            response.diagnostics["official_missing_channels"], []
+        )
         self.assertEqual(response.diagnostics["evidence_urls_official"], 1)
         self.assertEqual(response.diagnostics["evidence_urls_ignored"], 1)
+
+    async def testPhoneOnlyEvidenceStillDiscoversEmail(self):
+        from app.company_contact_service import CompanyContactService
+        from app.official_website import RetrievalResult
+        from app.schemas import CompanyContactSearchRequest
+
+        evidence_page = make_page(
+            "<html><body><p>Telefono: 809-555-0100</p>"
+            "</body></html>",
+            "https://acme.example/",
+            page_kind="homepage",
+        )
+        contact_page = make_page(
+            "<html><body><p>empresaonline@gmail.com</p>"
+            "<p>Telefono: 809-555-0100</p></body></html>",
+            "https://acme.example/contacto",
+        )
+
+        class Retriever:
+            def __init__(self):
+                self.calls = []
+
+            async def retrieve_url(self, url, **kwargs):
+                self.calls.append(
+                    ("retrieve_url", url, kwargs.get("timeout_seconds"))
+                )
+                return RetrievalResult(
+                    start_url=url, pages=(evidence_page,)
+                )
+
+            async def retrieve(self, **kwargs):
+                self.calls.append(
+                    ("retrieve", kwargs.get("timeout_seconds"))
+                )
+                return RetrievalResult(
+                    start_url="https://acme.example/",
+                    pages=(contact_page,),
+                )
+
+        class Search:
+            async def search_companies(self, query, limit=8, **kwargs):
+                return []
+
+        retriever = Retriever()
+        service = CompanyContactService(
+            retriever=retriever, search_provider=Search(),
+            ai_provider=object(),
+        )
+        response = await service.find_contacts(
+            CompanyContactSearchRequest(
+                name="Acme", website="https://acme.example",
+                domain="acme.example",
+                evidence_urls=["https://acme.example/"],
+            )
+        )
+        self.assertEqual(response.outcome, "COMPLETED")
+        self.assertIn(
+            "empresaonline@gmail.com",
+            [c.email for c in response.contacts],
+        )
+        gmail = next(
+            c for c in response.contacts
+            if c.email == "empresaonline@gmail.com"
+        )
+        self.assertEqual(
+            gmail.verification_status, OFFICIAL_PUBLISHED
+        )
+        self.assertLess(gmail.confidence_score, 95)
+        self.assertTrue(
+            response.diagnostics["contact_page_discovery"]
+        )
+        self.assertEqual(
+            response.diagnostics[
+                "contact_discovery_missing_channels"
+            ],
+            ["email"],
+        )
+        # Discovery stays inside the shared official deadline.
+        retrieve_timeout = next(
+            call[1] for call in retriever.calls
+            if call[0] == "retrieve"
+        )
+        self.assertLessEqual(retrieve_timeout, 30.0)
+        self.assertGreater(retrieve_timeout, 0)
+
+    async def testEmailOnlyEvidenceStillDiscoversPhone(self):
+        from app.company_contact_service import CompanyContactService
+        from app.official_website import RetrievalResult
+        from app.schemas import CompanyContactSearchRequest
+
+        evidence_page = make_page(
+            "<html><body><p>info@acme.example</p></body></html>",
+            "https://acme.example/",
+            page_kind="homepage",
+        )
+        contact_page = make_page(
+            "<html><body><p>Whatsapp: 809-555-0101</p>"
+            "</body></html>",
+            "https://acme.example/contacto",
+        )
+
+        class Retriever:
+            async def retrieve_url(self, url, **kwargs):
+                return RetrievalResult(
+                    start_url=url, pages=(evidence_page,)
+                )
+
+            async def retrieve(self, **kwargs):
+                return RetrievalResult(
+                    start_url="https://acme.example/",
+                    pages=(contact_page,),
+                )
+
+        class Search:
+            async def search_companies(self, query, limit=8, **kwargs):
+                return []
+
+        service = CompanyContactService(
+            retriever=Retriever(), search_provider=Search(),
+            ai_provider=object(),
+        )
+        response = await service.find_contacts(
+            CompanyContactSearchRequest(
+                name="Acme", website="https://acme.example",
+                domain="acme.example",
+                evidence_urls=["https://acme.example/"],
+            )
+        )
+        self.assertEqual(response.outcome, "COMPLETED")
+        self.assertIn(
+            "8095550101",
+            [c.whatsapp for c in response.contacts],
+        )
+        self.assertEqual(
+            response.diagnostics[
+                "contact_discovery_missing_channels"
+            ],
+            ["phone_or_whatsapp"],
+        )
+
+    async def testDiscoveryFailurePreservesPartialPhone(self):
+        from app.company_contact_service import CompanyContactService
+        from app.official_website import RetrievalResult
+        from app.schemas import CompanyContactSearchRequest
+
+        evidence_page = make_page(
+            "<html><body><p>Telefono: 809-555-0100</p>"
+            "</body></html>",
+            "https://acme.example/",
+            page_kind="homepage",
+        )
+
+        class Retriever:
+            async def retrieve_url(self, url, **kwargs):
+                return RetrievalResult(
+                    start_url=url, pages=(evidence_page,)
+                )
+
+            async def retrieve(self, **kwargs):
+                raise RuntimeError("boom")
+
+        class Search:
+            async def search_companies(self, query, limit=8, **kwargs):
+                return []
+
+        service = CompanyContactService(
+            retriever=Retriever(), search_provider=Search(),
+            ai_provider=object(),
+        )
+        response = await service.find_contacts(
+            CompanyContactSearchRequest(
+                name="Acme", website="https://acme.example",
+                domain="acme.example",
+                evidence_urls=["https://acme.example/"],
+            )
+        )
+        self.assertEqual(response.outcome, "COMPLETED")
+        self.assertIn(
+            "8095550100", [c.phone for c in response.contacts]
+        )
+        self.assertTrue(
+            response.diagnostics["contact_page_discovery"]
+        )
+        self.assertEqual(
+            response.diagnostics["official_missing_channels"],
+            ["email"],
+        )
+        self.assertFalse(response.diagnostics["retryable"])
 
     async def testHomepageEvidenceWithoutContactsDiscoversContactPage(self):
         from app.company_contact_service import CompanyContactService

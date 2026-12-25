@@ -544,6 +544,75 @@ final class SalesContactServiceTest extends TestCase
 		);
 	}
 
+	public function testGetContactsByCompanyOrdersPrimaryFirstStably(): void
+	{
+		$repository =
+			$this->createMock(
+				SalesContactRepository::class
+			);
+		// Storage order is deliberately not the
+		// presentation order: primary is oldest, and
+		// two non-primary contacts share a
+		// created_at so the id tiebreak decides.
+		$repository
+			->expects($this->once())
+			->method('findByCompanyId')
+			->with(77, '')
+			->willReturn([
+				"success" => true,
+				"data" => [
+					[
+						"sales_contact_id" => 101,
+						"first_name" => "Newer",
+						"is_primary" => false,
+						"do_not_contact" => false,
+						"created_at" =>
+							"2026-12-22 10:00:00",
+					],
+					[
+						"sales_contact_id" => 102,
+						"first_name" => "Primary",
+						"is_primary" => "t",
+						"do_not_contact" => false,
+						"created_at" =>
+							"2026-12-20 10:00:00",
+					],
+					[
+						"sales_contact_id" => 103,
+						"first_name" => "SameTime",
+						"is_primary" => false,
+						"do_not_contact" => false,
+						"created_at" =>
+							"2026-12-22 10:00:00",
+					],
+					[
+						"sales_contact_id" => 104,
+						"first_name" => "Undated",
+						"is_primary" => false,
+						"do_not_contact" => false,
+						"created_at" => null,
+					],
+				],
+			]);
+
+		$service =
+			new SalesContactService(
+				$repository
+			);
+		$contacts = $service->getContactsByCompany(77);
+
+		$this->assertSame(
+			[102, 103, 101, 104],
+			array_map(
+				fn (array $contact): int =>
+					(int)$contact["sales_contact_id"],
+				$contacts
+			)
+		);
+		$this->assertTrue($contacts[0]["is_primary"]);
+	}
+
+
 
 		public function testGetPrimaryContactByCompanyReturnsPrimaryContact(): void
 	{

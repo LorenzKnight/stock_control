@@ -491,6 +491,324 @@ vm.runInContext(
 	));
 	assert(qualWaiting.includes('WAITING'));
 
+	// ---- Primary first, clearly identified, stable ----
+	const unordered = [
+		{
+			contact_type: 'GENERIC',
+			full_name: 'generic',
+			department: 'generic',
+			email: 'info@onelux.example.com',
+			is_primary: 'f'
+		},
+		{
+			contact_type: 'NAMED',
+			name: 'Ana Pérez',
+			email: 'ana@onelux.example.com',
+			is_primary: 't'
+		},
+		{
+			contact_type: 'DEPARTMENT',
+			full_name: 'sales',
+			department: 'sales',
+			email: 'ventas@onelux.example.com',
+			is_primary: false
+		}
+	];
+	const sortedHtml = renderSection(company, unordered);
+	assert(
+		sortedHtml.indexOf('Ana Pérez')
+			< sortedHtml.indexOf('info@onelux.example.com')
+	);
+	assert(
+		sortedHtml.indexOf('info@onelux.example.com')
+			< sortedHtml.indexOf('ventas@onelux.example.com')
+	);
+	// Input order is not mutated by the render sort.
+	assert.strictEqual(unordered[0].email, 'info@onelux.example.com');
+	assert(sortedHtml.includes('ai-sales-contact--primary'));
+	assert(sortedHtml.includes('data-contact-primary="true"'));
+	assert.strictEqual(
+		(sortedHtml.match(/ai-sales-contact-primary/g) || [])
+			.length,
+		1
+	);
+	// Synthetic full_name values (raw department key)
+	// never head the card; the localized label does.
+	assert(!sortedHtml.includes(
+		'<strong class="ai-sales-contact-name">generic</strong>'
+	));
+	assert(!sortedHtml.includes(
+		'<strong class="ai-sales-contact-name">sales</strong>'
+	));
+	assert(sortedHtml.includes(
+		'<strong class="ai-sales-contact-name">General</strong>'
+	));
+	assert(sortedHtml.includes(
+		'<strong class="ai-sales-contact-name">Sales</strong>'
+	));
+	// A real name is preserved exactly.
+	assert(sortedHtml.includes(
+		'<strong class="ai-sales-contact-name">Ana Pérez</strong>'
+	));
+
+	// ---- Verification per channel, separately ----
+	const perChannel = renderContact({
+		contact_type: 'GENERIC',
+		department: 'sales',
+		email: 'ventas@onelux.example.com',
+		phone: '+1 809 555 0134',
+		whatsapp: '+1 809 555 0199',
+		verification_status: 'OFFICIAL_PUBLISHED',
+		source_url: 'https://onelux.example.com/contacto',
+		source_type: 'COMPANY_WEBSITE',
+		evidence: 'Official contact page lists ventas@.',
+		channel_provenance: JSON.stringify({
+			email: {
+				verification_status: 'OFFICIAL_PUBLISHED',
+				source_type: 'COMPANY_WEBSITE',
+				source_url: 'https://onelux.example.com/contacto'
+			},
+			phone: {
+				verification_status: 'INFERRED',
+				source_type: 'WEB'
+			},
+			whatsapp: {
+				verification_status: 'UNVERIFIED_SUGGESTION',
+				source_type: 'WEB'
+			}
+		}),
+		is_primary: true
+	});
+	assert(perChannel.includes(
+		'data-channel-verification="email:official_published"'
+	));
+	assert(perChannel.includes(
+		'data-channel-verification="phone:inferred"'
+	));
+	assert(perChannel.includes(
+		'data-channel-verification="whatsapp:unverified"'
+	));
+	// No headline badge implying every channel is
+	// official, and no raw enum labels.
+	assert(!perChannel.includes('data-contact-verification='));
+	assert(!perChannel.includes('COMPANY WEBSITE'));
+	assert(perChannel.includes('Company website'));
+	assert(perChannel.includes('Inferred'));
+	assert(perChannel.includes('Unverified'));
+	assert(perChannel.includes(
+		'Official contact page lists ventas@.'
+	));
+
+	// Localized labels win over the English fallbacks,
+	// including the COMPANY_WEBSITE alias to the
+	// already-delivered official-website label.
+	context.__aiSalesResearchTranslations = {
+		contact_department_generic: 'General',
+		contact_type_generic: 'Contacto genérico',
+		primary_contact: 'Contacto principal',
+		contact_verification_official_published:
+			'Publicado oficial',
+		contact_verification_unverified: 'Sin verificar',
+		state_inferred: 'Inferido',
+		source_type_official_website: 'SITIO OFICIAL',
+		contact_email: 'Correo'
+	};
+	const localized = renderContact({
+		contact_type: 'generic_corporate',
+		full_name: 'generic',
+		department: 'generic',
+		email: 'info@onelux.example.com',
+		whatsapp: '+1 809 555 0199',
+		source_type: 'COMPANY_WEBSITE',
+		source_url: 'https://onelux.example.com/contacto',
+		channel_provenance: {
+			email: {
+				verification_status: 'OFFICIAL_PUBLISHED',
+				source_type: 'COMPANY_WEBSITE'
+			},
+			whatsapp: {
+				verification_status: 'UNVERIFIED_SUGGESTION',
+				source_type: 'COMPANY_WEBSITE'
+			}
+		},
+		is_primary: 1
+	});
+	assert(localized.includes('Contacto principal'));
+	assert(localized.includes('Contacto genérico'));
+	assert(localized.includes('Publicado oficial'));
+	assert(localized.includes('Sin verificar'));
+	assert(localized.includes('SITIO OFICIAL'));
+	assert(!localized.includes('COMPANY WEBSITE'));
+	assert(!localized.includes('>generic<'));
+	context.__aiSalesResearchTranslations = {};
+
+	// ---- Diagnostics visible on completed ----
+	const diagnostics = {
+		reasons: [{
+			code: 'official_website_not_found',
+			message: 'No official website.'
+		}],
+		official_pages_retrieved: 2
+	};
+	const completedDiag = renderSection(company, [
+		{ contact_type: 'GENERIC', email: 'a@b.example.com' }
+	], {
+		job: {
+			job_id: 9,
+			status: 'COMPLETED',
+			outcome: 'COMPLETED',
+			diagnostics
+		}
+	});
+	assert(completedDiag.includes('Contact discovery completed.'));
+	assert(completedDiag.includes('ai-sales-research-diagnostics'));
+	assert(completedDiag.includes('official_pages_retrieved'));
+
+	const noContactsDiag = renderSection(company, [], {
+		job: {
+			job_id: 9,
+			status: 'COMPLETED',
+			outcome: 'NO_CONTACTS',
+			diagnostics
+		}
+	});
+	assert(noContactsDiag.includes('No contacts yet'));
+	assert(noContactsDiag.includes('ai-sales-research-diagnostics'));
+
+	// ---- Status recovery: empty job, no polling ----
+	const panelEl = el('ai-sales-contact-discovery-status');
+	for (const emptyBody of [
+		{ success: true, job: null, has_job: false },
+		{ success: true, data: { job: null, has_job: false } },
+		{
+			success: true,
+			data: {
+				has_job: false,
+				job_id: null,
+				sales_company_id: 78,
+				user_id: 7,
+				status: null,
+				outcome: null,
+				diagnostics: null
+			}
+		}
+	]) {
+		const recoveryCalls = [];
+		fetchImpl = async url => {
+			recoveryCalls.push(String(url));
+			return jsonResponse(200, emptyBody);
+		};
+		storage.delete('aiSalesContactDiscoveryJobs');
+		panelEl.innerHTML =
+			'<div data-contact-progress="processing"></div>';
+		contactButton.disabled = true;
+		await discovery.recover(company);
+		assert.strictEqual(recoveryCalls.length, 1);
+		assert(recoveryCalls[0].includes(
+			'get_sales_contact_discovery_status.php'
+				+ '?sales_company_id=78'
+		));
+		assert(!recoveryCalls.some(url =>
+			url.includes('find_sales_contacts.php')));
+		assert.strictEqual(panelEl.innerHTML, '');
+		assert.strictEqual(contactButton.disabled, false);
+	}
+
+	// Empty job also clears a stale saved failed state
+	// (after the account-binding check) without
+	// creating or polling a job.
+	{
+		const recoveryCalls = [];
+		storage.set('aiSalesContactDiscoveryJobs', JSON.stringify({
+			78: { companyId: 78, jobId: 41, userId: 7, failed: true }
+		}));
+		fetchImpl = async url => {
+			recoveryCalls.push(String(url));
+			if (String(url).includes('current_user=1')) {
+				return jsonResponse(200, {
+					success: true,
+					data: { user_id: 7 }
+				});
+			}
+			return jsonResponse(200, {
+				success: true,
+				job: null,
+				has_job: false
+			});
+		};
+		panelEl.innerHTML =
+			'<div data-contact-progress="processing"></div>';
+		await discovery.recover(company);
+		assert.strictEqual(recoveryCalls.length, 2);
+		assert(!recoveryCalls.some(url =>
+			url.includes('find_sales_contacts.php')
+			|| url.includes('job_id=')));
+		assert.strictEqual(
+			JSON.parse(storage.get('aiSalesContactDiscoveryJobs'))['78'],
+			undefined
+		);
+		assert.strictEqual(panelEl.innerHTML, '');
+		storage.delete('aiSalesContactDiscoveryJobs');
+	}
+
+	// Polling an explicit empty answer stops at once.
+	{
+		let pollCalls = 0;
+		fetchImpl = async () => {
+			pollCalls++;
+			return jsonResponse(200, {
+				success: true,
+				data: { job: null, has_job: false }
+			});
+		};
+		panelEl.innerHTML =
+			'<div data-contact-progress="processing"></div>';
+		const result = await discovery.poll(78, 999);
+		assert.strictEqual(result, null);
+		assert.strictEqual(pollCalls, 1);
+		assert.strictEqual(panelEl.innerHTML, '');
+		assert.strictEqual(contactButton.disabled, false);
+	}
+
+	// Recovery of a completed job shows diagnostics,
+	// without polling or creating a job.
+	{
+		const recoveryCalls = [];
+		fetchImpl = async url => {
+			recoveryCalls.push(String(url));
+			return jsonResponse(200, {
+				success: true,
+				data: {
+					job: {
+						job_id: 42,
+						user_id: 7,
+						status: 'COMPLETED',
+						outcome: 'COMPLETED',
+						diagnostics
+					}
+				}
+			});
+		};
+		storage.delete('aiSalesContactDiscoveryJobs');
+		panelEl.innerHTML = '';
+		await discovery.recover(company);
+		assert.strictEqual(recoveryCalls.length, 1);
+		assert(panelEl.innerHTML.includes(
+			'Contact discovery completed.'
+		));
+		assert(panelEl.innerHTML.includes(
+			'ai-sales-research-diagnostics'
+		));
+		assert(panelEl.innerHTML.includes(
+			'ai-sales-contact-alert--completed'
+		));
+		assert.strictEqual(
+			contactButtonLabel.textContent,
+			'Re-run contact discovery'
+		);
+		panelEl.innerHTML = '';
+	}
+
 	// ---- Async enqueue + polling (user-bound, idempotent) ----
 	const calls = [];
 	let pollCount = 0;

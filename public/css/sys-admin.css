@@ -2494,6 +2494,14 @@
 	background: #ede9fe;
 	color: #5b21b6;
 }
+.ai-sales-contact-verification--inferred {
+	background: #e0e7ff;
+	color: #3730a3;
+}
+.ai-sales-contact-verification--rejected {
+	background: #fee2e2;
+	color: #991b1b;
+}
 .ai-sales-qualification-summary {
 	display: grid;
 	grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2662,6 +2670,17 @@
 	box-sizing: border-box;
 	min-width: 0;
 }
+/* Primary contact: first in the list and unmistakable
+   at a glance (border, tint and filled badge), without
+   changing the card layout or the name/evidence. */
+.ai-sales-contacts-card .ai-sales-contact--primary {
+	background: #f0fdf4;
+	border: 2px solid #16a34a;
+}
+.ai-sales-contact--primary .ai-sales-contact-primary {
+	background: #166534;
+	color: #fff;
+}
 .ai-sales-contact-badges {
 	display: flex;
 	flex-wrap: wrap;
@@ -2710,6 +2729,22 @@
 .ai-sales-contact-link {
 	color: #0162a7;
 	overflow-wrap: anywhere;
+}
+/* Per-channel verification + source, kept on the
+   channel's own row so states never bleed across. */
+.ai-sales-contact-channel-provenance {
+	display: inline-flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px 6px;
+}
+.ai-sales-contact-channel-verification {
+	padding: 1px 7px;
+	font-size: 10px;
+}
+.ai-sales-contact-channel-source {
+	font-size: 11px;
+	color: #526173;
 }
 .ai-sales-contact-scores {
 	display: flex;

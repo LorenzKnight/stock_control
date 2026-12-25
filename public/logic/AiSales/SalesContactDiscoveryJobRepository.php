@@ -947,6 +947,7 @@ class SalesContactDiscoveryJobRepository
 	public static function publicView(array $job): array
 	{
 		$view = [
+			'has_job' => true,
 			'job_id' =>
 				(int)$job['sales_contact_discovery_job_id'],
 			'sales_company_id' =>
@@ -983,5 +984,35 @@ class SalesContactDiscoveryJobRepository
 						'completed. Please retry.';
 		}
 		return $view;
+	}
+
+	/**
+	 * Explicit empty view for an authorized company-level
+	 * lookup when this user has no contact-discovery job
+	 * for the company yet. Same keys as publicView() so
+	 * clients never have to special-case the shape;
+	 * has_job=false and job_id/status null say there is
+	 * nothing to poll. This is not an error and reveals
+	 * nothing about any other account's jobs.
+	 */
+	public static function emptyView(
+		int $salesCompanyId,
+		int $userId
+	): array {
+		return [
+			'has_job' => false,
+			'job_id' => null,
+			'sales_company_id' => $salesCompanyId,
+			'user_id' => $userId,
+			'status' => null,
+			'outcome' => null,
+			'contact_discovery_only' => true,
+			'result' => null,
+			'attempts' => 0,
+			'diagnostics' => null,
+			'created_at' => null,
+			'updated_at' => null,
+			'completed_at' => null,
+		];
 	}
 }

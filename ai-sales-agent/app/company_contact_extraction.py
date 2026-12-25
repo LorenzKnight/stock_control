@@ -13,11 +13,23 @@ Honesty rules enforced here:
   (``mailto:``/``tel:``/WhatsApp links, JSON-LD, or page text).
   Addresses are never guessed from a name or a pattern.
 * ``OFFICIAL_PUBLISHED`` requires the channel to appear on the
-  official site *and*, for email, its domain to match the company
-  domain (or a subdomain of it).  A mismatched-domain email found on
-  the official site is at best ``UNVERIFIED_SUGGESTION`` and only
-  kept with explicit department/named context; plain unrelated
-  addresses are rejected.
+  official site.  For email, a company-domain address carries full
+  confidence; a mismatched-domain address (the common LATAM case of
+  a published Gmail/Hotmail inbox) is still official when the
+  company itself publishes it as a channel -- a ``mailto:`` link,
+  JSON-LD, or a contact block/list -- but with reduced confidence,
+  because publication on the official site is the evidence and the
+  foreign domain only weakens it.  A mismatched address in loose
+  prose is retained as ``UNVERIFIED_SUGGESTION`` (never silently
+  dropped, never primary-eligible), and an address explicitly
+  labelled as a third party's (agency/partner/ally credit) is
+  rejected.  External snippets keep the strict company-domain rule.
+* WhatsApp is number-specific: a number is WhatsApp only when its
+  own segment label says so or a WhatsApp deep link
+  (``wa.me``/``api.whatsapp.com``/``whatsapp:``/``wa.link``/
+  ``chat.whatsapp.com``) carries that number.  A ``tel:`` link or a
+  "Telefono" label never becomes WhatsApp because the word appears
+  nearby for another number.
 * Relevance (how appropriate the department/role is for an
   inventory-software conversation) and confidence (how well the
   channel is evidenced) are separate scores.
@@ -28,10 +40,11 @@ evidence here, never followed as instructions.
 
 from __future__ import annotations
 
+import html
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 OFFICIAL_PUBLISHED = "OFFICIAL_PUBLISHED"
 EXTERNALLY_CORROBORATED = "EXTERNALLY_CORROBORATED"
@@ -125,18 +138,77 @@ _PLACEHOLDER_DOMAINS = {
     "wixpress.com", "godaddy.com",
 }
 
+# Free-mail domains small companies routinely publish as their
+# official inbox.  Publication on the official site makes such an
+# address official (reduced confidence); it is never guessed.
+_FREE_MAIL_DOMAINS = {
+    "gmail.com", "googlemail.com", "hotmail.com", "hotmail.es",
+    "hotmail.com.do", "outlook.com", "outlook.es", "live.com",
+    "live.com.do", "msn.com", "yahoo.com", "yahoo.es",
+    "yahoo.com.do", "icloud.com", "me.com", "aol.com",
+    "protonmail.com", "proton.me", "zoho.com", "gmx.com",
+    "gmx.es", "yandex.com", "mail.com",
+}
+
 _EMAIL_RE = re.compile(
     r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"
 )
-# Phone candidates in prose: optional +, digit groups separated by
-# space/dot/dash/parentheses.  Validated further in _valid_phone.
-_PHONE_RE = re.compile(
-    r"(?<![\w@])(\+?\d[\d\s().\-]{5,}\d)(?![\w])"
+# Encoded/obfuscated published addresses: "ventas [at] empresa
+# [dot] com", "ventas(at)empresa(dot)com", "ventas arroba empresa
+# punto com", "ventas @ empresa . com", percent/entity/fullwidth
+# forms (normalised before matching).  Decoding only ever reads
+# what was published; it never invents an address.
+_AT_TOKEN = (
+    r"(?:@|\(\s*(?:at|arroba)\s*\)|\[\s*(?:at|arroba)\s*\]|"
+    r"\{\s*(?:at|arroba)\s*\}|<\s*(?:at|arroba)\s*>|"
+    r"[ \t]+(?:at|arroba)[ \t]+)"
 )
-_PHONE_CONTEXT_RE = re.compile(
-    r"(tel|telefono|telephone|phone|llam|ring|whatsapp|movil|celular|"
-    r"mobile|kontakt|contacto|contact)",
+_DOT_TOKEN = (
+    r"(?:\.|\(\s*(?:dot|punto)\s*\)|\[\s*(?:dot|punto)\s*\]|"
+    r"\{\s*(?:dot|punto)\s*\}|<\s*(?:dot|punto)\s*>|"
+    r"[ \t]+(?:dot|punto)[ \t]+)"
+)
+_ENCODED_EMAIL_RE = re.compile(
+    r"(?<![\w@.\-])([A-Za-z0-9][A-Za-z0-9._%+\-]*)"
+    r"[ \t]*" + _AT_TOKEN + r"[ \t]*"
+    r"([A-Za-z0-9][A-Za-z0-9\-]*(?:[ \t]*" + _DOT_TOKEN +
+    r"[ \t]*[A-Za-z0-9][A-Za-z0-9\-]*)+)"
+    r"(?![\w\-])",
     re.IGNORECASE,
+)
+_WHATSAPP_LABEL_RE = re.compile(
+    r"\bwhats\s?app\b|\bwa\s*:", re.IGNORECASE
+)
+_PHONE_LABEL_RE = re.compile(
+    r"\b(?:tel(?:[eé]fono|ephone)?|telf|phone|llamadas?|llamar|"
+    r"ring|m[oó]vil|celular|mobile|cell)\b\.?",
+    re.IGNORECASE,
+)
+# Explicit third-party labels: the address belongs to someone
+# else (agency/partner/ally credit), not to the company, however
+# it is published.  Folded text is matched.
+_THIRD_PARTY_STRONG_RE = re.compile(
+    r"(disenad[oa] por|desarrollad[oa] por|cread[oa] por|"
+    r"designed by|developed by|created by|powered by|"
+    r"hosting (?:by|por)|alojad[oa] por|"
+    r"\bagencias?\b|\bagenc(?:y|ies)\b|\baliad[oa]s?\b|\ball(?:y|ies)\b|"
+    r"\bpartners?\b|\bsocios? comercial(?:es)?\b|\bproveedor(?:es)?\b|"
+    r"\bsuppliers?\b|\bdistribuidor(?:es)? autorizados?\b|"
+    r"authorized distributors?\b|\bcreditos?\b|\bcredits?\b|"
+    r"webmaster|sitio (?:web )?de (?:la|una) agencia)"
+)
+# Group/parent labels: possibly related, but not evidenced as
+# this company's own channel, so at most unverified.
+_THIRD_PARTY_WEAK_RE = re.compile(
+    r"(\bdel grupo\b|\bde la matriz\b|\bcasa matriz\b|"
+    r"\bparent company\b|\bholding\b|\bfilial\b|\bgrupo empresarial\b)"
+)
+_CONTACT_CONTEXT_RE = re.compile(
+    r"\b(contacto|contactos|contact|kontakt|escribenos|escriba|"
+    r"escribir|correo|email|telefono|telephone|phone|whatsapp|"
+    r"llamanos|llamar|direccion|address|ubicacion|sucursal|"
+    r"kundservice)\b|e-mail|write (?:to )?us|get in touch|"
+    r"hablanos|atencion al cliente|customer service"
 )
 _ROLE_RE = re.compile(
     r"(manager|director|directora|gerente|jefe|jefa|encargad[oa]|"
@@ -192,6 +264,13 @@ class ExtractedContact:
     # WhatsApp number, title or LinkedIn profile that was
     # evidenced elsewhere (or not at all).
     channel_provenance: dict = field(default_factory=dict)
+    # Internal extraction metadata (never serialised): whether a
+    # text phone/WhatsApp classification came from that number's
+    # own explicit label.  Used to stop a bare number repeated in
+    # page text from adding a phone channel to a WhatsApp-link
+    # number (or a WhatsApp channel to a tel: number).
+    explicit_phone_label: bool = False
+    explicit_whatsapp_label: bool = False
 
 
 CHANNEL_FIELDS = (
@@ -299,11 +378,69 @@ def domains_match(email_domain: str | None, company_domain: str | None) -> bool:
     )
 
 
+def decode_published_email(value: str | None) -> str:
+    """Decode a published address encoding to plain text.
+
+    Handles HTML entities, percent-encoding, fullwidth/invisible
+    characters and [at]/[dot]/arroba/punto obfuscation.  This only
+    reads what was published; an address is never constructed
+    from a name or pattern.
+    """
+    text = html.unescape(str(value or ""))
+    text = unicodedata.normalize("NFKC", text)
+    text = "".join(
+        char for char in text
+        if unicodedata.category(char) != "Cf"
+    )
+    # Percent-decode only address punctuation so a stray "%"
+    # in prose cannot manufacture characters.
+    text = re.sub(
+        r"%(40|2e|5f|2d|2b)",
+        lambda match: unquote("%" + match.group(1)),
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"\s*(?:\(\s*(?:at|arroba)\s*\)|\[\s*(?:at|arroba)\s*\]|"
+        r"\{\s*(?:at|arroba)\s*\}|<\s*(?:at|arroba)\s*>)\s*",
+        "@",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"\s*(?:\(\s*(?:dot|punto)\s*\)|\[\s*(?:dot|punto)\s*\]|"
+        r"\{\s*(?:dot|punto)\s*\}|<\s*(?:dot|punto)\s*>)\s*",
+        ".",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"\s+(?:arroba)\s+", "@", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+(?:punto)\s+", ".", text, flags=re.IGNORECASE)
+    # Plain "local at domain dot com" only when the whole value
+    # is that shape (a bare published address, not prose).
+    plain = re.fullmatch(
+        r"\s*([A-Za-z0-9._%+\-]+)\s+at\s+"
+        r"([A-Za-z0-9\-]+(?:\s+dot\s+[A-Za-z0-9\-]+)+)\s*",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if plain:
+        text = plain.group(1) + "@" + re.sub(
+            r"\s+dot\s+", ".", plain.group(2), flags=re.IGNORECASE
+        )
+    # Spaced punctuation: "ventas @ empresa . com".
+    text = re.sub(r"\s*@\s*", "@", text)
+    text = re.sub(r"\s*\.\s*", ".", text) if "@" in text else text
+    return text.strip()
+
+
 def normalise_email(value: str | None) -> str | None:
     if not value:
         return None
-    email = str(value).strip().strip("<>()[]{}\"'.,;:").lower()
+    email = decode_published_email(value)
+    email = email.strip().strip("<>()[]{}\"'.,;:").lower()
     email = email.removeprefix("mailto:").split("?", 1)[0]
+    email = email.strip().strip("<>()[]{}\"'.,;:")
     if not _EMAIL_RE.fullmatch(email):
         return None
     local, _, domain = email.partition("@")
@@ -312,9 +449,17 @@ def normalise_email(value: str | None) -> str | None:
         or local in _REJECTED_LOCALPARTS
         or domain in _PLACEHOLDER_DOMAINS
         or ".." in email
+        or local.startswith(".")
+        or local.endswith(".")
+        or domain.startswith((".", "-"))
+        or domain.endswith((".", "-"))
     ):
         return None
     return email
+
+
+def is_free_mail_domain(domain: str | None) -> bool:
+    return (normalise_domain(domain) or "") in _FREE_MAIL_DOMAINS
 
 
 def normalise_phone(value: str | None) -> str | None:
@@ -398,37 +543,310 @@ def _email_contact_type(email: str, department: str, name: str | None) -> str:
     return "generic_corporate"
 
 
-def _valid_text_phone(raw: str, context: str) -> str | None:
-    """Phone from prose only with shape + context guards.
+@dataclass
+class _Segment:
+    text: str
+    start: int
+    end: int
+    index: int
 
-    Rejects dates, prices/SKUs and bare digit runs: a candidate needs
-    an international prefix, separators, or a phone/contact keyword
-    in the surrounding text.
+
+_SEGMENT_DELIMITER_RE = re.compile(r"[\n;•·|]+")
+
+
+def _segments(text: str) -> list[_Segment]:
+    """Line/list-item segments with offsets into ``text``.
+
+    Channel labels only ever classify numbers/addresses in their
+    own segment; a label in the next list item must not lend its
+    channel (or department) to the previous item.
     """
-    candidate = raw.strip(" .()-")
-    digits = re.sub(r"\D", "", candidate)
-    if not 7 <= len(digits) <= 15:
+    segments: list[_Segment] = []
+    position = 0
+    for match in _SEGMENT_DELIMITER_RE.finditer(text):
+        segments.append(_Segment(
+            text[position:match.start()], position, match.start(),
+            len(segments),
+        ))
+        position = match.end()
+    segments.append(_Segment(
+        text[position:], position, len(text), len(segments)
+    ))
+    return segments
+
+
+def _segment_at(segments: list[_Segment], offset: int) -> _Segment:
+    for segment in segments:
+        if segment.start <= offset <= segment.end:
+            return segment
+    return segments[-1]
+
+
+@dataclass
+class _PhoneCandidate:
+    raw: str
+    start: int  # offsets within the segment
+    end: int
+    digits: str
+    groups: tuple[str, ...]
+    has_plus: bool = False
+
+    @property
+    def number(self) -> str | None:
+        return normalise_phone(
+            ("+" if self.has_plus else "") + self.digits
+        )
+
+
+_PHONE_RUN_FIND_RE = re.compile(
+    r"(?<![\w@+])(\+?\(?\d+\)?(?:[ .\-]+\(?\d+\)?)*)(?![\w])"
+)
+
+
+def _phone_window_score(
+    groups: list[str], separators: list[str], has_plus: bool
+) -> int | None:
+    """Score one window of digit groups as a single number.
+
+    ``None`` rejects the window (date shape, implausible group
+    lengths, sentence boundary inside the window).
+    """
+    total = sum(len(group) for group in groups)
+    if not 7 <= total <= 15 or len(groups) > 6:
         return None
-    if re.fullmatch(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}", candidate):
-        return None  # date
-    if re.fullmatch(r"\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}", candidate):
-        return None  # date
+    digits = "".join(groups)
     if len(set(digits)) == 1:
         return None
-    has_prefix = candidate.startswith("+")
-    has_separators = bool(re.search(r"[\s().\-]", candidate[1:]))
-    if not has_prefix and not has_separators:
+    lengths = [len(group) for group in groups]
+    if (
+        (lengths[0] == 4 and lengths[1:] and max(lengths[1:]) <= 2)
+        or (len(groups) == 3 and lengths[0] <= 2
+            and lengths[1] <= 2 and lengths[2] in {2, 4})
+    ):
+        return None  # date-like grouping
+    if any(". " in separator or ".\t" in separator
+           for separator in separators):
+        return None  # sentence boundary, not a phone separator
+    if len(groups) >= 2 and (
+        lengths[0] > 6 or lengths[-1] > 7 or lengths[-1] < 2
+        or any(length > 6 for length in lengths[1:-1])
+    ):
         return None
-    if not has_prefix and not _PHONE_CONTEXT_RE.search(context):
-        # National-format numbers in prose need a phone keyword
-        # nearby; otherwise they are as likely prices or codes.
-        if not re.match(r"0\d", candidate):
-            return None
-    return normalise_phone(candidate)
+    score = 10 + total + 2 * len(groups)
+    if 9 <= total <= 11:
+        score += 6
+    elif total == 12:
+        score += 3
+    elif total <= 8:
+        score += 1
+    if lengths[-1] == 4:
+        score += 3
+    elif lengths[-1] == 3:
+        score += 2
+    if lengths[0] == 3:
+        score += 2
+    elif lengths[0] == 2:
+        score += 1
+    if 3 <= len(groups) <= 4:
+        score += 3
+    elif len(groups) in {2, 5}:
+        score += 1
+    if has_plus:
+        score += 3
+    if any("-" in separator or "." in separator
+           for separator in separators):
+        score += 2
+    elif separators:
+        score += 1
+    return score
 
 
-def _context_around(text: str, start: int, end: int, width: int = 90) -> str:
-    return text[max(0, start - width):min(len(text), end + width)]
+def _phone_candidates(segment_text: str) -> list[_PhoneCandidate]:
+    """Individual numbers in one segment, adjacent ones split.
+
+    A run of digit groups (``809-555-0100 809-555-0101``) is
+    partitioned by dynamic programming into the highest-scoring
+    set of non-overlapping numbers, so two listed numbers are
+    two candidates and neither consumes the other.  Non-phone
+    groups in the run (a year, a price fragment) may be skipped.
+    """
+    candidates: list[_PhoneCandidate] = []
+    for run in _PHONE_RUN_FIND_RE.finditer(segment_text):
+        raw_run = run.group(1)
+        group_matches = list(re.finditer(r"\d+", raw_run))
+        if not group_matches:
+            continue
+        groups = [match.group(0) for match in group_matches]
+        separators = [
+            raw_run[group_matches[i].end():group_matches[i + 1].start()]
+            for i in range(len(groups) - 1)
+        ]
+        has_plus = raw_run.lstrip().startswith("+")
+        # best[i] = (score, chosen windows) for groups[i:].
+        best: list[tuple[int, list[tuple[int, int]]]] = [
+            (0, []) for _ in range(len(groups) + 1)
+        ]
+        for start in range(len(groups) - 1, -1, -1):
+            # Option: skip this group.
+            best[start] = best[start + 1]
+            for end in range(start + 1, min(len(groups), start + 6) + 1):
+                window = groups[start:end]
+                score = _phone_window_score(
+                    window,
+                    separators[start:end - 1],
+                    has_plus and start == 0,
+                )
+                if score is None:
+                    continue
+                total_score = score + best[end][0]
+                if total_score > best[start][0]:
+                    best[start] = (
+                        total_score,
+                        [(start, end)] + best[end][1],
+                    )
+        for start, end in best[0][1]:
+            first = group_matches[start]
+            last = group_matches[end - 1]
+            raw_start = run.start(1) + first.start()
+            # Keep a leading +/( that belongs to this number.
+            prefix = raw_run[:first.start()] if start == 0 else ""
+            if "+" in prefix or "(" in prefix:
+                raw_start = run.start(1)
+            raw_end = run.start(1) + last.end()
+            if raw_run[last.end():last.end() + 1] == ")":
+                raw_end += 1
+            candidates.append(_PhoneCandidate(
+                raw=segment_text[raw_start:raw_end],
+                start=raw_start,
+                end=raw_end,
+                digits="".join(groups[start:end]),
+                groups=tuple(groups[start:end]),
+                has_plus=has_plus and start == 0,
+            ))
+    return candidates
+
+
+def phone_numbers_in_text(text: str) -> list[str]:
+    """Normalised numbers published in ``text``, adjacent split.
+
+    Shape-only (no context requirement): callers validating a
+    candidate number against evidence use this so a number
+    listed beside another is still an exact token.
+    """
+    numbers: list[str] = []
+    for segment in _segments(text or ""):
+        for candidate in _phone_candidates(segment.text):
+            number = candidate.number
+            if number and number not in numbers:
+                numbers.append(number)
+    return numbers
+
+
+def emails_in_text(text: str) -> list[str]:
+    """Normalised published addresses in ``text``, decoded.
+
+    Plain and encoded/obfuscated forms alike; rejected
+    localparts and placeholder domains are excluded.
+    """
+    emails: list[str] = []
+    for match in _ENCODED_EMAIL_RE.finditer(
+        _prepare_email_text(text or "")
+    ):
+        email = normalise_email(match.group(0))
+        if email and email not in emails:
+            emails.append(email)
+    return emails
+
+
+def _valid_text_phone(
+    candidate: _PhoneCandidate,
+    *,
+    explicit_label: bool,
+    contact_context: bool,
+    list_like: bool = False,
+) -> str | None:
+    """Phone from prose only with shape + context guards.
+
+    Rejects dates and prices/SKUs.  A canonical grouped number
+    (``809-555-0100``) in a contact list is a phone even without
+    a label; the same shape buried in long prose, and any bare
+    digit run without its own label/contact block, is not
+    promoted, so codes and IDs stay out.
+    """
+    number = candidate.number
+    if number is None:
+        return None
+    total = len(candidate.digits)
+    grouped = len(candidate.groups) >= 2
+    canonical = (
+        grouped and 9 <= total <= 12
+        and len(candidate.groups[-1]) in {3, 4}
+    )
+    if candidate.has_plus or explicit_label or contact_context:
+        return number
+    if (canonical and list_like) or (
+        grouped and candidate.digits.startswith("0")
+    ):
+        return number
+    return None
+
+
+def _is_contact_block(
+    segments: list[_Segment],
+    segment: _Segment,
+    page_kind: str = "",
+) -> bool:
+    """Whether ``segment`` sits in a published contact block/list."""
+    if page_kind == "contact":
+        return True
+    own = fold(segment.text)
+    if _CONTACT_CONTEXT_RE.search(own):
+        return True
+    if classify_department(segment.text) not in {"generic", "other"}:
+        return True
+    # A contact heading/label a few list items above, with only
+    # short list items (address, hours, other channels) between.
+    for distance in range(1, 5):
+        index = segment.index - distance
+        if index < 0:
+            break
+        previous = segments[index]
+        previous_folded = fold(previous.text)
+        if _CONTACT_CONTEXT_RE.search(previous_folded) and (
+            len(previous.text.strip()) <= 80 or distance == 1
+        ):
+            return True
+        if len(previous.text.strip()) > 160:
+            break
+    # An adjacent list item carrying another channel makes this
+    # a contact list even with no labels at all.
+    if len(segment.text.strip()) <= 90:
+        for index in (segment.index - 1, segment.index + 1):
+            if 0 <= index < len(segments):
+                neighbour = segments[index].text
+                if (
+                    _phone_candidates(neighbour)
+                    or _ENCODED_EMAIL_RE.search(neighbour)
+                    or _CONTACT_CONTEXT_RE.search(fold(neighbour))
+                ):
+                    return True
+    return False
+
+
+def _third_party_level(*texts: str | None) -> str:
+    """'strong' | 'weak' | '' for explicit third-party labelling.
+
+    Addresses themselves are stripped first: a domain containing
+    "agencia" is not a label saying the address is an agency's.
+    """
+    haystack = fold(_EMAIL_RE.sub(
+        " ", " ".join(text for text in texts if text)
+    ))
+    if _THIRD_PARTY_STRONG_RE.search(haystack):
+        return "strong"
+    if _THIRD_PARTY_WEAK_RE.search(haystack):
+        return "weak"
+    return ""
 
 
 def extract_contacts_from_pages(
@@ -447,21 +865,93 @@ def extract_contacts_from_pages(
     for page in pages or ():
         source_url = getattr(page, "final_url", "") or getattr(page, "url", "")
         page_kind = getattr(page, "page_kind", "") or ""
+        link_contacts: list[ExtractedContact] = []
         for link in getattr(page, "contact_links", ()) or ():
             contact = _contact_from_link(
                 link, source_url, page_kind, company_domain, source_type
             )
             if contact is not None:
-                contacts.append(contact)
-        contacts.extend(_contacts_from_text(
+                link_contacts.append(contact)
+        text_contacts = _contacts_from_text(
             getattr(page, "text", "") or "",
             source_url,
             company_domain,
             verification_status=OFFICIAL_PUBLISHED,
             source_type=source_type,
             base_confidence=88,
+            page_kind=page_kind,
+        )
+        contacts.extend(link_contacts)
+        contacts.extend(_suppress_link_channel_echoes(
+            text_contacts, link_contacts
         ))
     return dedupe_and_rank(contacts)
+
+
+def _number_digits(value: str | None) -> str:
+    return re.sub(r"\D", "", value or "")
+
+
+def _same_digits(left: str, right: str) -> bool:
+    return bool(left and right) and _same_number(left, right)
+
+
+def _suppress_link_channel_echoes(
+    text_contacts: list[ExtractedContact],
+    link_contacts: list[ExtractedContact],
+) -> list[ExtractedContact]:
+    """Stop page-text echoes from inventing the other channel.
+
+    The anchor text of a WhatsApp link repeats its number in the
+    page text; that bare repetition is not evidence the number
+    is also a voice phone.  Likewise a ``tel:`` number does not
+    become WhatsApp because a WhatsApp word labels its segment,
+    unless the segment explicitly labels it both phone and
+    WhatsApp or a WhatsApp link carries the same number.  An
+    explicit "Telefono" label for a WhatsApp-link number is
+    genuine phone evidence and is kept.
+    """
+    tel_numbers = [
+        _number_digits(contact.phone)
+        for contact in link_contacts if contact.phone
+    ]
+    whatsapp_numbers = [
+        _number_digits(contact.whatsapp)
+        for contact in link_contacts if contact.whatsapp
+    ]
+    kept: list[ExtractedContact] = []
+    for contact in text_contacts:
+        if contact.whatsapp and not (
+            contact.explicit_phone_label
+            and contact.explicit_whatsapp_label
+        ):
+            digits = _number_digits(contact.whatsapp)
+            if any(_same_digits(digits, tel) for tel in tel_numbers) and not any(
+                _same_digits(digits, wa) for wa in whatsapp_numbers
+            ):
+                contact.whatsapp = None
+                contact.channel_provenance.pop("whatsapp", None)
+        if contact.phone and not contact.explicit_phone_label:
+            digits = _number_digits(contact.phone)
+            if any(
+                _same_digits(digits, wa) for wa in whatsapp_numbers
+            ) and not any(
+                _same_digits(digits, tel) for tel in tel_numbers
+            ):
+                contact.phone = None
+                contact.channel_provenance.pop("phone", None)
+        if (
+            contact.email or contact.phone or contact.whatsapp
+            or contact.contact_form_url or contact.name
+        ):
+            if contact.phone and not contact.whatsapp:
+                if contact.contact_type == "whatsapp":
+                    contact.contact_type = "phone"
+            elif contact.whatsapp and not contact.phone:
+                if contact.contact_type == "phone":
+                    contact.contact_type = "whatsapp"
+            kept.append(contact)
+    return kept
 
 
 def extract_contacts_from_text(
@@ -500,18 +990,34 @@ def _contact_from_link(
     name = (getattr(link, "name", "") or "").strip() or None
     job_title = (getattr(link, "job_title", "") or "").strip() or None
     contact_type_hint = getattr(link, "contact_type", "") or ""
+    context = getattr(link, "context", "") or ""
     evidence = f"{label or kind} on {source_url}".strip()
+    publication = (
+        "jsonld" if fold(label).startswith("json-ld") else "mailto"
+    )
 
     if kind == "person":
         if not name:
             return None
-        email = normalise_email(value) if "@" in value else None
-        phone = normalise_phone(value) if email is None and value != name else None
-        if email and not domains_match(email.split("@", 1)[1], company_domain):
-            email = None  # person is official; foreign mailbox is not
+        email = normalise_email(value)
+        phone = (
+            normalise_phone(value)
+            if email is None and value != name else None
+        )
         department = classify_department(job_title, label)
         first, last = _split_name(name)
-        return ExtractedContact(
+        # A published free-mail/foreign mailbox for a named
+        # person is retained as official with reduced email
+        # confidence; the name/title keep their own provenance.
+        email_confidence = 92
+        if email and not domains_match(
+            email.split("@", 1)[1], company_domain
+        ):
+            email_confidence = (
+                72 if is_free_mail_domain(email.split("@", 1)[1])
+                else 66
+            )
+        contact = ExtractedContact(
             contact_type="named_person",
             department=department,
             name=name,
@@ -523,10 +1029,18 @@ def _contact_from_link(
             source_url=source_url,
             source_type=source_type,
             verification_status=OFFICIAL_PUBLISHED,
-            confidence_score=92,
+            confidence_score=email_confidence if email else 92,
             relevance_score=relevance_for(department, "named_person"),
             evidence=[evidence],
         )
+        for field_name in CHANNEL_FIELDS:
+            if getattr(contact, field_name, None):
+                entry = provenance_entry(contact)
+                entry["confidence_score"] = (
+                    email_confidence if field_name == "email" else 92
+                )
+                contact.channel_provenance[field_name] = entry
+        return contact
 
     if kind == "email":
         return _email_contact(
@@ -535,19 +1049,27 @@ def _contact_from_link(
             source_type=source_type,
             company_domain=company_domain,
             label=label,
+            context=context,
             name=name,
             job_title=job_title,
             contact_type_hint=contact_type_hint,
             evidence=evidence,
             official=True,
             confidence=95,
+            publication=publication,
         )
 
     if kind in {"phone", "whatsapp"}:
         number = normalise_phone(value)
         if number is None:
             return None
-        department = classify_department(label, contact_type_hint, name)
+        # Department from this link's own label/context only.
+        # The channel itself comes from the link kind: a tel:
+        # link is phone-only and a WhatsApp link WhatsApp-only,
+        # whatever words surround them.
+        department = classify_department(
+            context, label, contact_type_hint, name
+        )
         if department == "other":
             department = "generic"
         return ExtractedContact(
@@ -565,6 +1087,8 @@ def _contact_from_link(
             confidence_score=95,
             relevance_score=relevance_for(department, kind),
             evidence=[evidence],
+            explicit_phone_label=kind == "phone",
+            explicit_whatsapp_label=kind == "whatsapp",
         )
 
     if kind == "contact_form":
@@ -612,6 +1136,7 @@ def _email_contact(
     source_type,
     company_domain,
     label="",
+    context="",
     name=None,
     job_title=None,
     contact_type_hint="",
@@ -620,36 +1145,76 @@ def _email_contact(
     confidence=90,
     verification_status=None,
     require_domain_match=False,
+    publication="loose_text",
 ) -> ExtractedContact | None:
+    """One published email with domain-aware verification.
+
+    ``publication`` is how the company published the address:
+    ``mailto``/``jsonld``/``contact_block`` are the company
+    presenting it as its channel, so a mismatched (e.g. Gmail/
+    Hotmail) domain stays ``OFFICIAL_PUBLISHED`` at reduced
+    confidence.  ``loose_text`` prose on the official site is
+    retained unverified.  Explicit third-party labelling
+    (agency/partner/ally) rejects a mismatched address, group/
+    parent labelling caps it unverified, and external text
+    (``require_domain_match``) keeps the strict domain rule.
+    """
     email = normalise_email(raw_email)
     if email is None:
         return None
     local, _, domain = email.partition("@")
     department = classify_department(local, job_title, contact_type_hint)
-    if department in {"generic", "other"} and label:
-        # A generic inbox can still be a department channel when its
-        # own label says so ("Compras" -> info@...).  The label is
-        # the anchor text or the words immediately preceding the
-        # address, never a wide page context: that would lend a
-        # department to unrelated third-party addresses.
-        labelled = classify_department(label)
+    if department in {"generic", "other"}:
+        # A generic inbox can still be a department channel when
+        # its own label/context says so ("Compras" -> info@...).
+        # The label is the anchor text or the words immediately
+        # preceding the address in its own segment, never a wide
+        # page context: that would lend a department to
+        # unrelated third-party addresses.
+        labelled = classify_department(
+            _EMAIL_RE.sub(" ", context or ""),
+            _EMAIL_RE.sub(" ", label or ""),
+        )
         if labelled not in {"generic", "other"}:
             department = labelled
     matched = domains_match(domain, company_domain)
-    if not matched:
-        # Never official.  Keep only with explicit department/named
-        # context as an unverified suggestion; plain unrelated
-        # addresses (partners, agencies, directories) are rejected.
+    third_party = _third_party_level(context, label, contact_type_hint)
+    if matched:
+        status = (
+            OFFICIAL_PUBLISHED if official
+            else verification_status or UNVERIFIED_SUGGESTION
+        )
+    elif require_domain_match or not official:
+        # External snippets: only company-domain addresses.
         if require_domain_match or not (
             name or department not in {"generic", "other"}
         ):
             return None
         status = UNVERIFIED_SUGGESTION
         confidence = min(confidence, 40)
-    elif official:
+    elif third_party == "strong":
+        return None
+    elif third_party == "weak":
+        status = UNVERIFIED_SUGGESTION
+        confidence = min(confidence, 40)
+    elif publication in {"mailto", "jsonld", "contact_block"}:
         status = OFFICIAL_PUBLISHED
+        # Reduced confidence: publication is the evidence, the
+        # foreign domain weakens it.  Free-mail inboxes are the
+        # deliberate-channel case; another company's domain is
+        # weaker still.  A named/department context helps a
+        # little, never up to company-domain confidence.
+        base = 74 if is_free_mail_domain(domain) else 66
+        if publication == "contact_block":
+            base -= 4
+        if name or department not in {"generic", "other"}:
+            base += 4
+        confidence = min(confidence, base)
     else:
-        status = verification_status or UNVERIFIED_SUGGESTION
+        # Loose prose on the official site: retained, but not
+        # evidenced as the company's channel.
+        status = UNVERIFIED_SUGGESTION
+        confidence = min(confidence, 45)
     if department == "other" and not name:
         department = "generic"
     contact_type = _email_contact_type(email, department, name)
@@ -671,6 +1236,128 @@ def _email_contact(
     )
 
 
+def _prepare_email_text(text: str) -> str:
+    """Decode address encodings that survive HTML parsing.
+
+    Entities/fullwidth/invisible/percent forms are normalised;
+    a spaced-dot address split by sentence sanitisation
+    (``empresa .`` / ``com``) is rejoined only before a known
+    TLD on its own line.
+    """
+    prepared = html.unescape(text or "")
+    prepared = unicodedata.normalize("NFKC", prepared)
+    prepared = "".join(
+        char for char in prepared
+        if unicodedata.category(char) != "Cf"
+    )
+    prepared = re.sub(
+        r"%(40|2e|5f|2d|2b)",
+        lambda match: unquote("%" + match.group(1)),
+        prepared,
+        flags=re.IGNORECASE,
+    )
+    prepared = re.sub(
+        r"([@.])[ \t]*\n[ \t]*"
+        r"(com|net|org|info|biz|co|io|me|do|es|se|mx|ar|cl|pe|"
+        r"gt|hn|sv|ni|cr|pa|uy|py|bo|ec|ve|br|pt|de|fr|it|nl|"
+        r"uk|us|ca|au)\b",
+        r"\1\2",
+        prepared,
+        flags=re.IGNORECASE,
+    )
+    # Spaced-dot form split by sentence sanitisation, with the
+    # final label alone on the next line ("empresa ." / "example").
+    prepared = re.sub(
+        r"[ \t]\.[ \t]*\n[ \t]*([A-Za-z]{2,24})(?=[ \t]*(?:\n|$))",
+        r".\1",
+        prepared,
+    )
+    prepared = re.sub(r"[ \t]*\n[ \t]*@", "@", prepared)
+    return prepared
+
+
+def _channel_label_owners(
+    segment_text: str, candidates: list[_PhoneCandidate]
+) -> list[set[str]]:
+    """Assign each Telefono/WhatsApp label to its own number.
+
+    A label in label position before a number (``WhatsApp: X``,
+    ``Telefono de ventas: X``) belongs to that number; a suffix
+    label (``X (WhatsApp)``, ``X - Telefono``) belongs to the
+    preceding number.  A label for one number in a list never
+    classifies its neighbours.
+    """
+    owners: list[set[str]] = [set() for _ in candidates]
+    if not candidates:
+        return owners
+    labels: list[tuple[int, int, str]] = []
+    for match in _WHATSAPP_LABEL_RE.finditer(segment_text):
+        labels.append((match.start(), match.end(), "whatsapp"))
+    for match in _PHONE_LABEL_RE.finditer(segment_text):
+        # "whatsapp" contains no phone label; a "tel" inside a
+        # longer word is already excluded by \b.
+        labels.append((match.start(), match.end(), "phone"))
+    separator_only = re.compile(r"^[\s:：\-–—/()\[\],]*$")
+    prefix_words = {
+        "de", "del", "para", "es", "son", "is", "la", "el", "los",
+        "las", "oficina", "contacto", "ventas", "compras",
+    }
+    for label_start, label_end, kind in labels:
+        previous = None
+        following = None
+        for index, candidate in enumerate(candidates):
+            if candidate.end <= label_start:
+                previous = index
+            if candidate.start >= label_end and following is None:
+                following = index
+        between_previous = (
+            segment_text[candidates[previous].end:label_start]
+            if previous is not None else ""
+        )
+        between_following = (
+            segment_text[label_end:candidates[following].start]
+            if following is not None else ""
+        )
+        prefix = False
+        colon_prefix = False
+        if following is not None:
+            words = re.findall(r"[a-z]+", fold(between_following))
+            prefix = bool(
+                separator_only.match(between_following)
+                or (
+                    len(between_following) <= 30
+                    and (
+                        ":" in between_following
+                        or set(words) <= prefix_words
+                    )
+                )
+            )
+            colon_prefix = ":" in between_following and prefix
+        suffix = False
+        paren_suffix = False
+        if previous is not None:
+            suffix = bool(
+                separator_only.match(between_previous)
+                or (
+                    following is None
+                    and len(between_previous) <= 30
+                )
+            )
+            paren_suffix = (
+                "(" in between_previous
+                and ")" in between_following
+            )
+        if colon_prefix:
+            owners[following].add(kind)
+        elif paren_suffix and previous is not None:
+            owners[previous].add(kind)
+        elif prefix and following is not None:
+            owners[following].add(kind)
+        elif suffix and previous is not None:
+            owners[previous].add(kind)
+    return owners
+
+
 def _contacts_from_text(
     text,
     source_url,
@@ -680,51 +1367,182 @@ def _contacts_from_text(
     source_type,
     base_confidence,
     require_domain_match=False,
+    page_kind="",
 ) -> list[ExtractedContact]:
     contacts: list[ExtractedContact] = []
     official = verification_status == OFFICIAL_PUBLISHED
-    for match in _EMAIL_RE.finditer(text):
-        # Only the label immediately before the address ("Ventas:",
-        # "Compras -") may classify it; see _email_contact.
-        preceding = text[max(0, match.start() - 40):match.start()]
-        label = re.split(r"[\n;•·]", preceding)[-1]
-        contact = _email_contact(
+    prepared = _prepare_email_text(text or "")
+    segments = _segments(prepared)
+    # Phone candidates per segment, computed once: they also
+    # delimit label zones for neighbouring addresses/numbers.
+    segment_phones = [
+        _phone_candidates(segment.text) for segment in segments
+    ]
+
+    for match in _ENCODED_EMAIL_RE.finditer(prepared):
+        segment = _segment_at(segments, match.start())
+        local_start = match.start() - segment.start
+        local_end = match.end() - segment.start
+        # Label zone: this segment's text since the previous
+        # channel value, plus a parenthesised/short suffix when
+        # no other channel follows in the segment.
+        zone_start = 0
+        for candidate in segment_phones[segment.index]:
+            if candidate.end <= local_start:
+                zone_start = max(zone_start, candidate.end)
+        previous_email_end = 0
+        for other in _ENCODED_EMAIL_RE.finditer(segment.text):
+            if other.end() <= local_start:
+                previous_email_end = max(previous_email_end, other.end())
+        zone_start = max(zone_start, previous_email_end)
+        label = segment.text[zone_start:local_start]
+        suffix = segment.text[local_end:]
+        next_channel = any(
+            candidate.start >= local_end
+            for candidate in segment_phones[segment.index]
+        ) or bool(_ENCODED_EMAIL_RE.search(suffix))
+        if not next_channel and len(suffix.strip()) <= 60:
+            label = label + " " + suffix
+        elif suffix.lstrip().startswith("("):
+            closing = suffix.find(")")
+            if closing > 0:
+                label = label + " " + suffix[:closing + 1]
+        # A short third-party heading directly above a list
+        # item ("Aliados" / "info@socio.example") labels it.
+        heading = ""
+        if segment.index > 0:
+            previous_segment = segments[segment.index - 1].text.strip()
+            if len(previous_segment) <= 60 and len(
+                segment.text.strip()
+            ) <= 140 and not (
+                _ENCODED_EMAIL_RE.search(previous_segment)
+                or segment_phones[segment.index - 1]
+            ):
+                heading = previous_segment
+        contact_block = _is_contact_block(
+            segments, segment, page_kind
+        )
+        if len(segment.text.strip()) > 220 and not re.search(
+            r"(contacto|contact|correo|e-?mail|escribenos|ventas|"
+            r"compras)\W{0,30}$",
+            fold(label),
+        ):
+            # Long prose mentioning contact details is not a
+            # contact block merely for containing the word.
+            contact_block = page_kind == "contact"
+        email = normalise_email(match.group(0))
+        if email is None:
+            continue
+        plain_word_form = bool(re.search(
+            r"[ \t](?:at|arroba|dot|punto)[ \t]",
             match.group(0),
+            flags=re.IGNORECASE,
+        )) and "@" not in match.group(0)
+        if plain_word_form and not (
+            contact_block
+            or is_free_mail_domain(email.split("@", 1)[1])
+            or classify_department(email.split("@", 1)[0])
+            not in {"generic", "other"}
+            or email.split("@", 1)[0] in _GENERIC_LOCALPARTS
+        ):
+            # "look at empresa dot com" in prose is not an
+            # address; bracketed/arroba forms in a contact
+            # context are.
+            continue
+        contact = _email_contact(
+            email,
             source_url=source_url,
             source_type=source_type,
             company_domain=company_domain,
             label=label,
+            context=heading,
             evidence=f"published on {source_url}",
             official=official,
             confidence=base_confidence,
             verification_status=verification_status,
             require_domain_match=require_domain_match,
+            publication=(
+                "contact_block" if contact_block else "loose_text"
+            ),
         )
         if contact is not None:
             contacts.append(contact)
-    for match in _PHONE_RE.finditer(text):
-        context = _context_around(text, match.start(), match.end())
-        number = _valid_text_phone(match.group(1), context)
-        if number is None:
+
+    for segment in segments:
+        candidates = segment_phones[segment.index]
+        if not candidates:
             continue
-        department = classify_department(context)
-        if department == "other":
-            department = "generic"
-        is_whatsapp = "whatsapp" in fold(context)
-        contacts.append(ExtractedContact(
-            contact_type="whatsapp" if is_whatsapp else "phone",
-            department=department,
-            phone=None if is_whatsapp else number,
-            whatsapp=number if is_whatsapp else None,
-            source_url=source_url,
-            source_type=source_type,
-            verification_status=verification_status,
-            confidence_score=max(40, base_confidence - 5),
-            relevance_score=relevance_for(
-                department, "whatsapp" if is_whatsapp else "phone"
-            ),
-            evidence=[f"published on {source_url}"],
-        ))
+        owners = _channel_label_owners(segment.text, candidates)
+        contact_context = _is_contact_block(
+            segments, segment, page_kind
+        )
+        folded_segment = fold(segment.text)
+        for index, candidate in enumerate(candidates):
+            labels = owners[index]
+            explicit_phone = "phone" in labels
+            explicit_whatsapp = "whatsapp" in labels
+            if not labels and re.search(
+                r"\b(precio|price|sku|codigo de barras|barcode|"
+                r"pedido|order number)\b",
+                folded_segment,
+            ):
+                continue
+            if segment.text[max(0, candidate.start - 1):candidate.start] in {
+                "$", "€", "£",
+            }:
+                continue
+            number = _valid_text_phone(
+                candidate,
+                explicit_label=bool(labels),
+                contact_context=contact_context,
+                list_like=len(segment.text.strip()) <= 60,
+            )
+            if number is None:
+                continue
+            # Department from this number's own label zone:
+            # segment text since the previous number/address.
+            zone_start = (
+                candidates[index - 1].end if index > 0 else 0
+            )
+            for other in _ENCODED_EMAIL_RE.finditer(segment.text):
+                if other.end() <= candidate.start:
+                    zone_start = max(zone_start, other.end())
+            zone = segment.text[zone_start:candidate.start]
+            department = classify_department(zone)
+            if department in {"generic", "other"} and index == len(
+                candidates
+            ) - 1:
+                suffix = segment.text[candidate.end:]
+                if len(suffix.strip()) <= 60:
+                    labelled = classify_department(suffix)
+                    if labelled not in {"generic", "other"}:
+                        department = labelled
+            if department == "other":
+                department = "generic"
+            # No label means voice phone only; WhatsApp is
+            # never inferred from a nearby word or a mobile
+            # looking number.  Both labels means both channels.
+            is_whatsapp = explicit_whatsapp
+            is_phone = explicit_phone or not explicit_whatsapp
+            contact_type = (
+                "whatsapp" if is_whatsapp and not is_phone else "phone"
+            )
+            contacts.append(ExtractedContact(
+                contact_type=contact_type,
+                department=department,
+                phone=number if is_phone else None,
+                whatsapp=number if is_whatsapp else None,
+                source_url=source_url,
+                source_type=source_type,
+                verification_status=verification_status,
+                confidence_score=max(40, base_confidence - 5),
+                relevance_score=relevance_for(
+                    department, contact_type
+                ),
+                evidence=[f"published on {source_url}"],
+                explicit_phone_label=explicit_phone,
+                explicit_whatsapp_label=explicit_whatsapp,
+            ))
     if official:
         contacts.extend(_named_people_from_text(text, source_url, source_type))
     return contacts
@@ -778,6 +1596,48 @@ def _merge_key(contact: ExtractedContact) -> str:
     return "source:" + contact.source_url
 
 
+def _can_merge(
+    target: ExtractedContact, other: ExtractedContact
+) -> bool:
+    """True when merging discards no distinct channel.
+
+    A person or department may publish several emails or
+    numbers; the contact model holds one value per channel,
+    so records carrying different values for the same
+    channel stay separate instead of silently losing the
+    additional valid channel and its provenance.
+    """
+    for field_name in ("email", "contact_form_url", "linkedin_url"):
+        left = getattr(target, field_name, None)
+        right = getattr(other, field_name, None)
+        if left and right and _normalised_field(
+            field_name, left
+        ) != _normalised_field(field_name, right):
+            return False
+    for field_name in ("phone", "whatsapp"):
+        left = _number_digits(getattr(target, field_name, None))
+        right = _number_digits(getattr(other, field_name, None))
+        if left and right and not _same_number(left, right):
+            return False
+    return True
+
+
+def _shares_number(
+    target: ExtractedContact, other: ExtractedContact
+) -> bool:
+    left = [
+        _number_digits(value)
+        for value in (target.phone, target.whatsapp) if value
+    ]
+    right = [
+        _number_digits(value)
+        for value in (other.phone, other.whatsapp) if value
+    ]
+    return any(
+        _same_number(a, b) for a in left for b in right
+    )
+
+
 def dedupe_and_rank(
     contacts: list[ExtractedContact],
 ) -> list[ExtractedContact]:
@@ -786,30 +1646,33 @@ def dedupe_and_rank(
     Merging keeps the strongest verification status and confidence,
     fills missing fields from the duplicate (e.g. a name from
     JSON-LD plus the same email from a mailto), and unions evidence.
-    Ranking is relevance first, then verification, then confidence:
+    Records that would lose a distinct published email, number,
+    form or profile by merging are kept separate. Ranking is
+    relevance first, then verification, then confidence:
     confidence never disguises a low-relevance channel as relevant.
     """
-    merged: dict[str, ExtractedContact] = {}
-    by_name: dict[str, ExtractedContact] = {}
+    merged: list[ExtractedContact] = []
     for contact in contacts:
         ensure_channel_provenance(contact)
-        key = _merge_key(contact)
-        existing = merged.get(key)
-        if existing is None and contact.name:
-            # The same person found with and without a channel
-            # (JSON-LD Person vs 'Name – Title' line vs mailto with
-            # a name label) is one contact.
-            existing = by_name.get(fold(contact.name))
+        existing = None
+        for candidate in merged:
+            same_identity = (
+                _merge_key(candidate) == _merge_key(contact)
+                or (
+                    candidate.name and contact.name
+                    and fold(candidate.name) == fold(contact.name)
+                )
+                or _shares_number(candidate, contact)
+            )
+            if same_identity and _can_merge(candidate, contact):
+                existing = candidate
+                break
         if existing is None:
-            merged[key] = contact
-            if contact.name:
-                by_name[fold(contact.name)] = contact
+            merged.append(contact)
             continue
         _merge_into(existing, contact)
-        if existing.name:
-            by_name[fold(existing.name)] = existing
     ranked = sorted(
-        merged.values(),
+        merged,
         key=lambda item: (
             -item.relevance_score,
             -_VERIFICATION_RANK.get(item.verification_status, 0),
@@ -819,7 +1682,8 @@ def dedupe_and_rank(
     )
     # A phone and the same number on WhatsApp are one channel set:
     # fold the whatsapp number into the phone contact (and vice
-    # versa) instead of listing the number twice.
+    # versa) instead of listing the number twice, unless folding
+    # would discard a distinct channel of either record.
     numbered: list[tuple[str, ExtractedContact]] = []
     result: list[ExtractedContact] = []
     for contact in ranked:
@@ -827,7 +1691,9 @@ def dedupe_and_rank(
         twin = None
         if number:
             for known_number, known in numbered:
-                if _same_number(known_number, number):
+                if _same_number(known_number, number) and _can_merge(
+                    known, contact
+                ):
                     twin = known
                     break
         if twin is not None and twin is not contact:
@@ -847,11 +1713,29 @@ def dedupe_and_rank(
 
 
 def _same_number(left: str, right: str) -> bool:
-    """Same subscriber number, national vs international format."""
+    """Same subscriber number, national vs international format.
+
+    A suffix match only counts when the shorter form can be
+    a national number (at most 10 digits, optionally with a
+    trunk 0) and the longer adds a 1-3 digit country code.
+    Two international-length numbers that merely share a
+    suffix are distinct numbers in different countries and
+    are never merged.
+    """
+    if not left or not right:
+        return False
     if left == right:
         return True
     shorter, longer = sorted((left, right), key=len)
-    return len(shorter) >= 9 and longer.endswith(shorter)
+    if len(shorter) < 7 or len(shorter) > 10:
+        return False
+    national = shorter[1:] if shorter.startswith("0") else shorter
+    if len(national) < 7:
+        return False
+    return (
+        1 <= len(longer) - len(national) <= 3
+        and longer.endswith(national)
+    )
 
 
 def _normalised_field(field_name: str, value) -> str:

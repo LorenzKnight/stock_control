@@ -102,6 +102,101 @@ final class SalesContactDiscoveryTest extends TestCase
 		);
 	}
 
+
+	/**
+	 * Stored row from the extraction defect: a number
+	 * labelled only as phone on the official page was
+	 * persisted as verified WhatsApp.
+	 */
+	private function misclassifiedWhatsappRow(
+		array $overrides = []
+	): array {
+		return $this->existingRow(array_merge(
+			[
+				'first_name' => '',
+				'last_name' => null,
+				'job_title' => null,
+				'email' => null,
+				'phone' => null,
+				'source_url' =>
+					'https://example.com/contacto',
+				'source_type' => 'COMPANY_WEBSITE',
+				'is_primary' => true,
+				'contact_type' => 'whatsapp',
+				'department' => 'generic',
+				'whatsapp' => '+1 809 555 0100',
+				'verification_status' =>
+					'OFFICIAL_PUBLISHED',
+				'confidence_score' => 95,
+				'relevance_score' => 60,
+				'evidence' =>
+					'WhatsApp published on official ' .
+					'contact page',
+				'channel_provenance' => json_encode([
+					'whatsapp' => [
+						'verification_status' =>
+							'OFFICIAL_PUBLISHED',
+						'source_url' =>
+							'https://example.com/contacto',
+						'source_type' =>
+							'COMPANY_WEBSITE',
+						'confidence_score' => 95,
+					],
+				]),
+			],
+			$overrides
+		));
+	}
+
+	/** Fresh re-run: same number, phone only, official. */
+	private function freshOfficialPhoneContact(
+		array $overrides = []
+	): array {
+		return array_merge(
+			[
+				'phone' => '+18095550100',
+				'contact_type' => 'phone',
+				'department' => 'generic',
+				'source_url' =>
+					'https://example.com/contacto',
+				'source_type' => 'COMPANY_WEBSITE',
+				'verification_status' =>
+					'OFFICIAL_PUBLISHED',
+				'confidence_score' => 90,
+				'relevance_score' => 60,
+				'evidence' => [
+					'Phone published on official ' .
+					'contact page',
+				],
+				'discovered_at' =>
+					'2026-12-22T12:00:00Z',
+				'channel_provenance' => [
+					'phone' => [
+						'verification_status' =>
+							'OFFICIAL_PUBLISHED',
+						'source_url' =>
+							'https://example.com/contacto',
+						'source_type' =>
+							'COMPANY_WEBSITE',
+						'confidence_score' => 90,
+					],
+				],
+			],
+			$overrides
+		);
+	}
+
+	/** Diagnostics of a complete official retrieval. */
+	private function sufficientCoverageDiagnostics(): array
+	{
+		return [
+			'official_pages_retrieved' => 3,
+			'official_retrieval_failures' => [],
+			'transient_failure' => false,
+			'retryable' => false,
+		];
+	}
+
 	public function testCreatesVerifiedAndGenericContactsAndRanksPrimaryByRelevance(): void
 	{
 		$repository = $this->fakeRepository();
@@ -1080,6 +1175,725 @@ final class SalesContactDiscoveryTest extends TestCase
 			400,
 			SalesContactDiscoveryEndpoint::statusFor(
 				new InvalidArgumentException('bad')
+			)
+		);
+	}
+
+
+	public function testPhoneOnlyOfficialEvidenceCorrectsMisclassifiedWhatsapp(): void
+	{
+		$repository = $this->fakeRepository([
+			$this->misclassifiedWhatsappRow(),
+		]);
+		$service = new SalesContactService($repository);
+
+		$result = $service->persistDiscoveredContacts(
+			77,
+			[$this->freshOfficialPhoneContact()],
+			1,
+			$this->sufficientCoverageDiagnostics()
+		);
+
+		$this->assertSame(0, $result['created']);
+		$this->assertSame(1, $result['updated']);
+		// Never deleted, primary and phone retained.
+		$this->assertCount(1, $repository->rows);
+		$row = $repository->rows[0];
+		$this->assertNull($row['whatsapp']);
+		$this->assertSame('+18095550100', $row['phone']);
+		$this->assertSame('phone', $row['contact_type']);
+		$this->assertTrue($row['is_primary']);
+		$this->assertFalse($row['do_not_contact']);
+		$this->assertSame(
+			10,
+			$result['primary_contact_id']
+		);
+		// Headline now rests on the official phone,
+		// paired with its source; confidence no longer
+		// carries the misclassified channel's 95.
+		$this->assertSame(
+			'OFFICIAL_PUBLISHED',
+			$row['verification_status']
+		);
+		$this->assertSame(
+			'https://example.com/contacto',
+			$row['source_url']
+		);
+		$this->assertSame(90, $row['confidence_score']);
+		// Historical evidence plus an auditable
+		// correction record.
+		$this->assertStringContainsString(
+			'WhatsApp published on official',
+			$row['evidence']
+		);
+		$this->assertStringContainsString(
+			'[correction 2026-12-22] WhatsApp ' .
+			'channel cleared: previous ' .
+			'OFFICIAL_PUBLISHED WhatsApp ' .
+			'classification',
+			$row['evidence']
+		);
+		$this->assertStringContainsString(
+			'phone only (source ' .
+			'https://example.com/contacto)',
+			$row['evidence']
+		);
+		$provenance = json_decode(
+			$row['channel_provenance'],
+			true
+		);
+		$this->assertSame(
+			'OFFICIAL_PUBLISHED',
+			$provenance['phone']['verification_status']
+		);
+		$this->assertSame(
+			'UNVERIFIED_SUGGESTION',
+			$provenance['whatsapp']
+				['verification_status']
+		);
+		$this->assertSame(
+			'OFFICIAL_PUBLISHED',
+			$provenance['whatsapp']
+				['previous_verification_status']
+		);
+		$this->assertSame(
+			'phone_only_confirmed',
+			$provenance['whatsapp']['correction']
+		);
+		$this->assertSame(
+			'https://example.com/contacto',
+			$provenance['whatsapp']
+				['corrected_source_url']
+		);
+
+		// Idempotent re-run: no duplicate correction,
+		// WhatsApp stays cleared, audit entry kept.
+		$service->persistDiscoveredContacts(
+			77,
+			[$this->freshOfficialPhoneContact()],
+			1,
+			$this->sufficientCoverageDiagnostics()
+		);
+		$this->assertCount(1, $repository->rows);
+		$row = $repository->rows[0];
+		$this->assertNull($row['whatsapp']);
+		$this->assertSame('+18095550100', $row['phone']);
+		$this->assertSame(
+			1,
+			substr_count($row['evidence'], '[correction')
+		);
+		$provenance = json_decode(
+			$row['channel_provenance'],
+			true
+		);
+		$this->assertSame(
+			'phone_only_confirmed',
+			$provenance['whatsapp']['correction']
+		);
+	}
+
+	public function testWhatsappCorrectionPreservesManualAndDoNotContact(): void
+	{
+		// Manual verified WhatsApp channel: preserved
+		// even though the row itself is not manual.
+		$repository = $this->fakeRepository([
+			$this->misclassifiedWhatsappRow([
+				'channel_provenance' => json_encode([
+					'whatsapp' => [
+						'verification_status' => 'MANUAL',
+						'source_url' => null,
+						'source_type' => 'MANUAL',
+						'confidence_score' => 100,
+					],
+				]),
+			]),
+		]);
+		$service = new SalesContactService($repository);
+		$service->persistDiscoveredContacts(
+			77,
+			[$this->freshOfficialPhoneContact()],
+			1,
+			$this->sufficientCoverageDiagnostics()
+		);
+		$row = $repository->rows[0];
+		$this->assertSame(
+			'+1 809 555 0100',
+			$row['whatsapp']
+		);
+		$provenance = json_decode(
+			$row['channel_provenance'],
+			true
+		);
+		$this->assertSame(
+			'MANUAL',
+			$provenance['whatsapp']
+				['verification_status']
+		);
+		$this->assertStringNotContainsString(
+			'[correction',
+			(string)$row['evidence']
+		);
+
+		// do_not_contact: left completely untouched.
+		$repository = $this->fakeRepository([
+			$this->misclassifiedWhatsappRow([
+				'do_not_contact' => true,
+			]),
+		]);
+		$service = new SalesContactService($repository);
+		$result = $service->persistDiscoveredContacts(
+			77,
+			[$this->freshOfficialPhoneContact()],
+			1,
+			$this->sufficientCoverageDiagnostics()
+		);
+		$this->assertSame(1, $result['skipped']);
+		$row = $repository->rows[0];
+		$this->assertSame(
+			'+1 809 555 0100',
+			$row['whatsapp']
+		);
+		$this->assertNull($row['phone']);
+		$this->assertTrue($row['do_not_contact']);
+		$this->assertStringNotContainsString(
+			'[correction',
+			(string)$row['evidence']
+		);
+
+		// Manual row: preserved exactly.
+		$repository = $this->fakeRepository([
+			$this->misclassifiedWhatsappRow([
+				'source_type' => 'MANUAL',
+				'verification_status' => 'MANUAL',
+			]),
+		]);
+		$service = new SalesContactService($repository);
+		$service->persistDiscoveredContacts(
+			77,
+			[$this->freshOfficialPhoneContact()],
+			1,
+			$this->sufficientCoverageDiagnostics()
+		);
+		$this->assertSame(
+			'+1 809 555 0100',
+			$repository->rows[0]['whatsapp']
+		);
+		$this->assertNull($repository->rows[0]['phone']);
+	}
+
+	public function testWhatsappCorrectionNotOnTransientOrWeakEvidence(): void
+	{
+		$weakPhone = fn (
+			string $status,
+			string $sourceType,
+			string $sourceUrl
+		): array => $this->freshOfficialPhoneContact([
+			'verification_status' => $status,
+			'channel_provenance' => [
+				'phone' => [
+					'verification_status' => $status,
+					'source_url' => $sourceUrl,
+					'source_type' => $sourceType,
+					'confidence_score' => 40,
+				],
+			],
+		]);
+
+		$cases = [
+			// Transient failure / empty re-run: the
+			// processor persists nothing, and an empty
+			// batch here must change nothing either.
+			[],
+			// Unverified phone suggestion.
+			[$weakPhone(
+				'UNVERIFIED_SUGGESTION',
+				'WEB',
+				'https://directorio.example/acme'
+			)],
+			// Externally corroborated phone is not
+			// fresh official phone-only evidence.
+			[$weakPhone(
+				'EXTERNALLY_CORROBORATED',
+				'WEB',
+				'https://directorio.example/acme'
+			)],
+			// Official status claimed from a
+			// non-official source type.
+			[$weakPhone(
+				'OFFICIAL_PUBLISHED',
+				'WEB',
+				'https://directorio.example/acme'
+			)],
+			// Fresh run still publishes the number as
+			// WhatsApp too: not phone-only.
+			[$this->freshOfficialPhoneContact([
+				'whatsapp' => '+18095550100',
+				'channel_provenance' => [
+					'phone' => [
+						'verification_status' =>
+							'OFFICIAL_PUBLISHED',
+						'source_url' =>
+							'https://example.com/contacto',
+						'source_type' =>
+							'COMPANY_WEBSITE',
+						'confidence_score' => 90,
+					],
+					'whatsapp' => [
+						'verification_status' =>
+							'OFFICIAL_PUBLISHED',
+						'source_url' =>
+							'https://example.com/contacto',
+						'source_type' =>
+							'COMPANY_WEBSITE',
+						'confidence_score' => 90,
+					],
+				],
+			])],
+		];
+
+		foreach ($cases as $contacts) {
+			$repository = $this->fakeRepository([
+				$this->misclassifiedWhatsappRow(),
+			]);
+			$service = new SalesContactService(
+				$repository
+			);
+			$service->persistDiscoveredContacts(
+				77,
+				$contacts,
+				1,
+				$this->sufficientCoverageDiagnostics()
+			);
+			$row = $repository->rows[0];
+			$this->assertSame(
+				'+1 809 555 0100',
+				$row['whatsapp']
+			);
+			$this->assertStringNotContainsString(
+				'[correction',
+				(string)$row['evidence']
+			);
+		}
+	}
+
+	public function testSupportedWhatsappAndDifferentPhoneAreNotCorrected(): void
+	{
+		// Independently corroborated WhatsApp is
+		// supported evidence, not the extraction
+		// defect: preserved, phone still adopted.
+		$repository = $this->fakeRepository([
+			$this->misclassifiedWhatsappRow([
+				'verification_status' =>
+					'EXTERNALLY_CORROBORATED',
+				'channel_provenance' => json_encode([
+					'whatsapp' => [
+						'verification_status' =>
+							'EXTERNALLY_CORROBORATED',
+						'source_url' =>
+							'https://directorio.example/acme',
+						'source_type' => 'WEB',
+						'confidence_score' => 80,
+					],
+				]),
+			]),
+		]);
+		$service = new SalesContactService($repository);
+		$service->persistDiscoveredContacts(
+			77,
+			[$this->freshOfficialPhoneContact()],
+			1,
+			$this->sufficientCoverageDiagnostics()
+		);
+		$row = $repository->rows[0];
+		$this->assertSame(
+			'+1 809 555 0100',
+			$row['whatsapp']
+		);
+		$this->assertSame('+18095550100', $row['phone']);
+		$this->assertStringNotContainsString(
+			'[correction',
+			(string)$row['evidence']
+		);
+
+		// A different stored phone means the WhatsApp
+		// number could be a second line: never drop
+		// or overwrite either number on this evidence.
+		$repository = $this->fakeRepository([
+			$this->misclassifiedWhatsappRow([
+				'phone' => '+18095559999',
+			]),
+		]);
+		$service = new SalesContactService($repository);
+		$service->persistDiscoveredContacts(
+			77,
+			[$this->freshOfficialPhoneContact()],
+			1,
+			$this->sufficientCoverageDiagnostics()
+		);
+		$row = $repository->rows[0];
+		$this->assertSame(
+			'+1 809 555 0100',
+			$row['whatsapp']
+		);
+		$this->assertSame('+18095559999', $row['phone']);
+	}
+
+	public function testLegacyWhatsappRowWithoutProvenanceIsCorrected(): void
+	{
+		// Historical row predating channel_provenance:
+		// headline status evidences the WhatsApp
+		// channel, and the same correction applies.
+		$row = $this->misclassifiedWhatsappRow();
+		unset($row['channel_provenance']);
+		$repository = $this->fakeRepository([$row]);
+		$service = new SalesContactService($repository);
+
+		$service->persistDiscoveredContacts(
+			77,
+			[$this->freshOfficialPhoneContact()],
+			1,
+			$this->sufficientCoverageDiagnostics()
+		);
+
+		$this->assertCount(1, $repository->rows);
+		$this->assertNull($repository->rows[0]['whatsapp']);
+		$this->assertSame(
+			'+18095550100',
+			$repository->rows[0]['phone']
+		);
+		$this->assertStringContainsString(
+			'[correction',
+			$repository->rows[0]['evidence']
+		);
+	}
+
+
+	public function testWhatsappCorrectionRequiresDefectEvidenceAndCoverage(): void
+	{
+		// Stored WhatsApp from a DIFFERENT official page
+		// than the fresh phone listing: independent
+		// support, a telephone listing does not disprove
+		// WhatsApp, so it is preserved.
+		$repository = $this->fakeRepository([
+			$this->misclassifiedWhatsappRow([
+				'channel_provenance' => json_encode([
+					'whatsapp' => [
+						'verification_status' =>
+							'OFFICIAL_PUBLISHED',
+						'source_url' =>
+							'https://example.com/',
+						'source_type' =>
+							'COMPANY_WEBSITE',
+						'confidence_score' => 95,
+					],
+				]),
+			]),
+		]);
+		$service = new SalesContactService($repository);
+		$service->persistDiscoveredContacts(
+			77,
+			[$this->freshOfficialPhoneContact()],
+			1,
+			$this->sufficientCoverageDiagnostics()
+		);
+		$this->assertSame(
+			'+1 809 555 0100',
+			$repository->rows[0]['whatsapp']
+		);
+		$this->assertSame(
+			'+18095550100',
+			$repository->rows[0]['phone']
+		);
+		$this->assertStringNotContainsString(
+			'[correction',
+			(string)$repository->rows[0]['evidence']
+		);
+
+		// Same source, but partial/transient coverage:
+		// never downgrade on incomplete retrieval, and
+		// missing diagnostics are never sufficient.
+		$partialCases = [
+			null,
+			['official_pages_retrieved' => 0],
+			array_merge(
+				$this->sufficientCoverageDiagnostics(),
+				['transient_failure' => true]
+			),
+			array_merge(
+				$this->sufficientCoverageDiagnostics(),
+				[
+					'official_retrieval_failures' => [
+						'official_retrieval_failed',
+					],
+				]
+			),
+			array_merge(
+				$this->sufficientCoverageDiagnostics(),
+				[
+					'contact_page_discovery_skipped' =>
+						'deadline',
+				]
+			),
+			array_merge(
+				$this->sufficientCoverageDiagnostics(),
+				['evidence_budget_exhausted' => true]
+			),
+		];
+		foreach ($partialCases as $diagnostics) {
+			$repository = $this->fakeRepository([
+				$this->misclassifiedWhatsappRow(),
+			]);
+			$service = new SalesContactService(
+				$repository
+			);
+			$service->persistDiscoveredContacts(
+				77,
+				[$this->freshOfficialPhoneContact()],
+				1,
+				$diagnostics
+			);
+			$this->assertSame(
+				'+1 809 555 0100',
+				$repository->rows[0]['whatsapp']
+			);
+			$this->assertStringNotContainsString(
+				'[correction',
+				(string)$repository->rows[0]['evidence']
+			);
+		}
+
+		// Independently verified WhatsApp evidence for
+		// the same number elsewhere in the complete
+		// result protects it.
+		$repository = $this->fakeRepository([
+			$this->misclassifiedWhatsappRow(),
+		]);
+		$service = new SalesContactService($repository);
+		$service->persistDiscoveredContacts(
+			77,
+			[
+				$this->freshOfficialPhoneContact(),
+				[
+					'whatsapp' => '+18095550100',
+					'contact_type' => 'whatsapp',
+					'department' => 'generic',
+					'source_url' =>
+						'https://example.com/',
+					'source_type' => 'COMPANY_WEBSITE',
+					'verification_status' =>
+						'OFFICIAL_PUBLISHED',
+					'confidence_score' => 95,
+					'relevance_score' => 60,
+					'evidence' => [
+						'WhatsApp link on homepage',
+					],
+					'channel_provenance' => [
+						'whatsapp' => [
+							'verification_status' =>
+								'OFFICIAL_PUBLISHED',
+							'source_url' =>
+								'https://example.com/',
+							'source_type' =>
+								'COMPANY_WEBSITE',
+							'confidence_score' => 95,
+						],
+					],
+				],
+			],
+			1,
+			$this->sufficientCoverageDiagnostics()
+		);
+		$this->assertSame(
+			'+1 809 555 0100',
+			$repository->rows[0]['whatsapp']
+		);
+		$this->assertStringNotContainsString(
+			'[correction',
+			(string)$repository->rows[0]['evidence']
+		);
+	}
+
+	public function testDedupePreservesDistinctInternationalAndMultipleChannels(): void
+	{
+		$contact = fn (array $overrides): array =>
+			array_merge(
+				[
+					'name' => 'Ana Ruiz',
+					'contact_type' => 'named_person',
+					'department' => 'purchasing',
+					'source_url' =>
+						'https://example.com/equipo',
+					'source_type' => 'COMPANY_WEBSITE',
+					'verification_status' =>
+						'OFFICIAL_PUBLISHED',
+					'confidence_score' => 90,
+					'relevance_score' => 80,
+					'evidence' => ['Published on team page'],
+				],
+				$overrides
+			);
+
+		// Distinct international numbers sharing a
+		// suffix, a second email and a second number
+		// for the same person: nothing is discarded.
+		$repository = $this->fakeRepository();
+		$service = new SalesContactService($repository);
+		$result = $service->persistDiscoveredContacts(
+			77,
+			[
+				$contact([
+					'email' => 'ana@example.com',
+					'phone' => '+18095550100',
+				]),
+				$contact([
+					'email' => 'ana@example.com',
+					'phone' => '+348095550100',
+				]),
+				$contact([
+					'email' => 'ana.ruiz@example.com',
+					'phone' => '+18095550100',
+				]),
+				$contact([
+					'email' => 'ana@example.com',
+					'phone' => '+18095550200',
+				]),
+			],
+			1
+		);
+		$this->assertSame(4, $result['created']);
+		$this->assertCount(4, $repository->rows);
+		$phones = array_column(
+			$repository->rows,
+			'phone'
+		);
+		sort($phones);
+		$this->assertSame(
+			[
+				'+18095550100',
+				'+18095550100',
+				'+18095550200',
+				'+348095550100',
+			],
+			$phones
+		);
+		$emails = array_column(
+			$repository->rows,
+			'email'
+		);
+		sort($emails);
+		$this->assertSame(
+			[
+				'ana.ruiz@example.com',
+				'ana@example.com',
+				'ana@example.com',
+				'ana@example.com',
+			],
+			$emails
+		);
+
+		// National and international forms of the same
+		// number still dedupe into one contact.
+		$repository = $this->fakeRepository();
+		$service = new SalesContactService($repository);
+		$service->persistDiscoveredContacts(
+			77,
+			[
+				$contact([
+					'email' => 'ana@example.com',
+					'phone' => '809-555-0100',
+				]),
+				$contact([
+					'email' => 'ana@example.com',
+					'whatsapp' => '+18095550100',
+				]),
+			],
+			1
+		);
+		$this->assertCount(1, $repository->rows);
+		$this->assertSame(
+			'+18095550100',
+			$repository->rows[0]['whatsapp']
+		);
+	}
+
+	public function testStatusDataEmptyCompanyLookupAndExplicitJob404(): void
+	{
+		// Authorized company-level lookup with no job
+		// for this user yet: explicit empty view with
+		// exactly the publicView shape, not an error.
+		$empty = SalesContactDiscoveryEndpoint::statusData(
+			null,
+			false,
+			77,
+			1
+		);
+		$this->assertFalse($empty['has_job']);
+		$this->assertNull($empty['job_id']);
+		$this->assertSame(77, $empty['sales_company_id']);
+		$this->assertSame(1, $empty['user_id']);
+		$this->assertNull($empty['status']);
+		$this->assertNull($empty['outcome']);
+		$this->assertTrue($empty['contact_discovery_only']);
+		$this->assertNull($empty['result']);
+		$this->assertSame(0, $empty['attempts']);
+		$this->assertNull($empty['diagnostics']);
+		$this->assertNull($empty['created_at']);
+		$this->assertNull($empty['updated_at']);
+		$this->assertNull($empty['completed_at']);
+
+		$jobView = SalesContactDiscoveryEndpoint::statusData(
+			[
+				'sales_contact_discovery_job_id' => 5,
+				'sales_company_id' => 77,
+				'user_id' => 1,
+				'status' => 'COMPLETED',
+				'outcome' => 'COMPLETED',
+				'attempts' => 1,
+				'diagnostics' => null,
+				'result_payload' => null,
+			],
+			true,
+			77,
+			1
+		);
+		$this->assertTrue($jobView['has_job']);
+		$this->assertSame(5, $jobView['job_id']);
+		$this->assertSame(
+			array_keys($jobView),
+			array_keys($empty)
+		);
+
+		// Explicit job_id that does not resolve for
+		// this user (missing or another account's):
+		// 404, indistinguishable either way.
+		try {
+			SalesContactDiscoveryEndpoint::statusData(
+				null,
+				true,
+				77,
+				1
+			);
+			$this->fail(
+				'Explicit missing job must throw.'
+			);
+		} catch (Exception $error) {
+			$this->assertSame(
+				'Contact discovery job not found.',
+				$error->getMessage()
+			);
+			$this->assertSame(
+				404,
+				SalesContactDiscoveryEndpoint::statusFor(
+					$error
+				)
+			);
+		}
+		$this->assertSame(
+			404,
+			SalesContactDiscoveryEndpoint::statusFor(
+				new Exception(
+					'Sales company not found.'
+				)
 			)
 		);
 	}

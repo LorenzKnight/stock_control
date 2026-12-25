@@ -23,6 +23,38 @@ class SalesResearchEndpoint
 		);
 	}
 
+	/**
+	 * Status payload for one lookup. An explicit job_id
+	 * that does not resolve for this user (missing, or
+	 * another account's job) is a 404 with no details
+	 * leaked. A company-level lookup with no job yet is
+	 * a normal empty result, not an error: the caller
+	 * answers HTTP 200 with the explicit empty view.
+	 * Authorization happens before this is called and
+	 * the repository lookup is scoped to the user.
+	 */
+	public static function statusData(
+		?array $job,
+		bool $explicitJobId,
+		int $salesCompanyId,
+		int $userId
+	): array {
+		if ($job !== null) {
+			return SalesResearchJobRepository::publicView(
+				$job
+			);
+		}
+		if ($explicitJobId) {
+			throw new \Exception(
+				'Research job not found.'
+			);
+		}
+		return SalesResearchJobRepository::emptyView(
+			$salesCompanyId,
+			$userId
+		);
+	}
+
 	public static function statusFor(\Throwable $error): int
 	{
 		if (
