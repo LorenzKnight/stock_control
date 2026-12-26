@@ -163,7 +163,6 @@ class SalesQualificationService
 				strtoupper((string)($company['research_status'] ?? ''))
 				!== 'COMPLETED';
 			$historicalScore = isset($company['qualification_score'])
-				&& $company['qualification_score'] !== null
 				&& $company['qualification_score'] !== ''
 				? (int)$company['qualification_score']
 				: null;
@@ -299,7 +298,6 @@ class SalesQualificationService
 				$company['research_evidence'] ?? null
 			),
 			'researched_at' => isset($company['researched_at'])
-				&& $company['researched_at'] !== null
 				&& $company['researched_at'] !== ''
 				? (string)$company['researched_at']
 				: null,
@@ -319,7 +317,6 @@ class SalesQualificationService
 				'status' =>
 					$company['qualification_status'] ?? null,
 				'score' => isset($company['qualification_score'])
-					&& $company['qualification_score'] !== null
 					&& $company['qualification_score'] !== ''
 					? (int)$company['qualification_score']
 					: null,
@@ -353,7 +350,6 @@ class SalesQualificationService
 		if (
 			empty($company['qualified_at'])
 			|| !isset($company['qualification_score'])
-			|| $company['qualification_score'] === null
 			|| $company['qualification_score'] === ''
 		) {
 			return true;
@@ -443,7 +439,6 @@ class SalesQualificationService
 			'sales_contact_id' =>
 				(int)($contact['sales_contact_id'] ?? 0),
 			'updated_at' => isset($contact['updated_at'])
-				&& $contact['updated_at'] !== null
 				&& $contact['updated_at'] !== ''
 				? (string)$contact['updated_at']
 				: null,
@@ -916,9 +911,7 @@ class SalesQualificationService
 		if (pg_num_fields($result) === 0) {
 			return [];
 		}
-		$rows = pg_fetch_all($result);
-
-		return $rows === false ? [] : $rows;
+		return pg_fetch_all($result) ?: [];
 	}
 
 	private function connection()
