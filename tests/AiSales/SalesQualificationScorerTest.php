@@ -1152,6 +1152,231 @@ final class SalesQualificationScorerTest extends TestCase
 		}
 	}
 
+
+	public function testCompositeMultilingualCountryAliasesDoNotConflict(): void
+	{
+		// Exact production Onelux shape: verified
+		// "Dominican Republic" against a verified claim
+		// "Dominican Republic (República Dominicana)"
+		// drew a -20 conflict penalty.
+		$base = SalesQualificationScorer::score(
+			$this->rodasiLike(),
+			[]
+		);
+		$variants = [
+			'DO',
+			'DOM',
+			'Dominican Republic',
+			'República Dominicana',
+			'Dominikanska republiken',
+			'Dominican Republic (República Dominicana)',
+			'República Dominicana (Dominican Republic)',
+			'Dominican Republic / República Dominicana',
+			'Dominican Republic (DO)',
+			'República Dominicana (DOM)',
+			'Dominican Republic — República Dominicana',
+			'  DOMINICAN   REPUBLIC  (  REPÚBLICA DOMINICANA ) ',
+			'dominican republic - republica dominicana',
+		];
+		foreach ($variants as $variant) {
+			// As the flat structured value.
+			$company = $this->rodasiLike();
+			$company['country'] = $variant;
+			$result = SalesQualificationScorer::score(
+				$company,
+				[]
+			);
+			$this->assertNotContains(
+				'conflicting_evidence',
+				$result['flags'],
+				'flat: ' . $variant
+			);
+			$this->assertSame(
+				$base['business_fit'],
+				$result['business_fit'],
+				'fit: ' . $variant
+			);
+			$this->assertSame(
+				$base['contact_readiness'],
+				$result['contact_readiness'],
+				'readiness: ' . $variant
+			);
+			// As an additional verified claim.
+			$company = $this->rodasiLike();
+			$company['country'] = 'DO';
+			$company['research_evidence']['claims'][] = [
+				'field' => 'country',
+				'text' => 'Verified country: ' . $variant,
+				'status' => 'verified',
+				'source_urls' => [
+					'https://rodasi.example.com/'
+				]
+			];
+			$result = SalesQualificationScorer::score(
+				$company,
+				[]
+			);
+			$this->assertNotContains(
+				'conflicting_evidence',
+				$result['flags'],
+				'claim: ' . $variant
+			);
+			$this->assertSame(
+				$base['evidence_confidence'],
+				$result['evidence_confidence'],
+				'confidence: ' . $variant
+			);
+			// As the verified identity value itself.
+			$company = $this->rodasiLike();
+			$company['country'] = 'DO';
+			$company['research_evidence']
+				['identity_fields'][1]['value'] = $variant;
+			$result = SalesQualificationScorer::score(
+				$company,
+				[]
+			);
+			$this->assertNotContains(
+				'conflicting_evidence',
+				$result['flags'],
+				'identity: ' . $variant
+			);
+		}
+	}
+
+	public function testCompositeAliasesForOtherCountries(): void
+	{
+		foreach ([
+			['Sweden', 'Sweden (Sverige)'],
+			['Sweden', 'Sverige (SE)'],
+			['Sweden', 'Suecia / Sverige'],
+			['Sweden', 'SWE'],
+			['Spain', 'Spain (España)'],
+			['Spain', 'España (ESP)'],
+			['Spain', 'Spanien — España'],
+			['Spain', '  ESPAÑA  '],
+		] as [$verified, $flat]) {
+			$company = $this->rodasiLike();
+			$company['country'] = $flat;
+			$company['research_evidence']
+				['identity_fields'][1]['value'] = $verified;
+			$result = SalesQualificationScorer::score(
+				$company,
+				[]
+			);
+			$this->assertNotContains(
+				'conflicting_evidence',
+				$result['flags'],
+				$verified . ' vs ' . $flat
+			);
+		}
+	}
+
+	public function testAmbiguousAndUnknownCountriesDoNotConflict(): void
+	{
+		// A composite naming two different countries is
+		// ambiguous: never silently the first country, and
+		// not a verified contradiction by itself.
+		foreach ([
+			'Dominican Republic / Spain',
+			'Dominican Republic (España)',
+			'Atlantis',
+			'Dominican Republic (Caribbean)',
+		] as $value) {
+			$company = $this->rodasiLike();
+			$company['country'] = $value;
+			$result = SalesQualificationScorer::score(
+				$company,
+				[]
+			);
+			$this->assertNotContains(
+				'conflicting_evidence',
+				$result['flags'],
+				'flat: ' . $value
+			);
+			$company = $this->rodasiLike();
+			$company['country'] = 'DO';
+			$company['research_evidence']['claims'][] = [
+				'field' => 'country',
+				'text' => 'Verified country: ' . $value,
+				'status' => 'verified',
+				'source_urls' => [
+					'https://directory.example.net/rodasi'
+				]
+			];
+			$result = SalesQualificationScorer::score(
+				$company,
+				[]
+			);
+			$this->assertNotContains(
+				'conflicting_evidence',
+				$result['flags'],
+				'claim: ' . $value
+			);
+		}
+	}
+
+	public function testGenuineCountryConflictCountedOnceAcrossPaths(): void
+	{
+		// The same DO-vs-ES conflict reaches the scorer via
+		// verified values and via the flat structured field:
+		// one penalty, one conflict detail.
+		$company = $this->rodasiLike();
+		$company['country'] = 'Spain';
+		$company['research_evidence']['claims'][] = [
+			'field' => 'country',
+			'text' => 'Verified country: España',
+			'status' => 'verified',
+			'source_urls' => [
+				'https://directory.example.net/rodasi'
+			]
+		];
+		$result = SalesQualificationScorer::score($company, []);
+		$this->assertContains(
+			'conflicting_evidence',
+			$result['flags']
+		);
+		$penalty = $this->contribution(
+			$result,
+			'evidence_confidence',
+			'conflict_penalty'
+		);
+		$this->assertSame(-10, $penalty['points']);
+		$this->assertCount(1, $penalty['conflicts']);
+		$this->assertSame(
+			'country',
+			$penalty['conflicts'][0]['field']
+		);
+		// Contribution invariants and dimension totals.
+		$totals = [];
+		foreach ($result['contributions'] as $item) {
+			if ($item['kind'] === 'normal') {
+				$this->assertGreaterThanOrEqual(
+					0,
+					$item['points']
+				);
+				$this->assertLessThanOrEqual(
+					$item['max_points'],
+					$item['points']
+				);
+			}
+			$totals[$item['dimension']] =
+				($totals[$item['dimension']] ?? 0)
+				+ $item['points'];
+		}
+		$this->assertSame(
+			$result['business_fit'],
+			$totals['business_fit']
+		);
+		$this->assertSame(
+			$result['evidence_confidence'],
+			$totals['evidence_confidence']
+		);
+		$this->assertSame(
+			$result['contact_readiness'],
+			$totals['contact_readiness']
+		);
+	}
+
 	public function testGenuineCountryConflictKeepsPenaltyWithValuesAndSources(): void
 	{
 		$company = $this->rodasiLike();
