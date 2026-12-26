@@ -2564,24 +2564,31 @@ final class SalesQualificationScorer
 		return false;
 	}
 
-	/** Lowercase, accent-stripped, punctuation collapsed to spaces. */
 	/**
 	 * Canonical comparison value for a structured field.
 	 * Country values fold to their ISO 3166 alpha-2 code
-	 * across EN/ES/SV names and alpha-2/alpha-3 codes, so
+	 * across EN/ES/SV names, alpha-2/alpha-3 codes and
+	 * composite multilingual aliases (parenthetical
+	 * translations, slash/dash separated equivalents), so
 	 * spelling/language/formatting variants of one country
-	 * never read as conflicting countries. Unknown country
-	 * names keep their normalized text (still comparable).
+	 * never read as conflicting countries. A composite
+	 * value only canonicalizes when every meaningful
+	 * component resolves, independently and exactly, to
+	 * the same country: no unrestricted substring matching
+	 * and never the first recognized country of a genuinely
+	 * conflicting composite. Unknown or ambiguous country
+	 * values canonicalize to "" and never contradict a
+	 * verified country. Original evidence text and source
+	 * references are preserved untouched elsewhere.
 	 */
 	private static function canonicalFieldValue(
 		string $field,
 		string $value
 	): string {
-		$norm = self::normalizeText($value);
-		if ($field !== "country" || $norm === "") {
-			return $norm;
+		if ($field !== "country") {
+			return self::normalizeText($value);
 		}
-		return self::countryCode($norm) ?? $norm;
+		return self::countryCode($value) ?? "";
 	}
 
 	private static function fieldValuesEquivalent(
@@ -2589,11 +2596,105 @@ final class SalesQualificationScorer
 		string $a,
 		string $b
 	): bool {
+		if ($field === "country") {
+			$codeA = self::countryCode($a);
+			$codeB = self::countryCode($b);
+			// Unknown or ambiguous on either side is not a
+			// verified contradiction.
+			return $codeA === null
+				|| $codeB === null
+				|| $codeA === $codeB;
+		}
 		return self::canonicalFieldValue($field, $a)
 			=== self::canonicalFieldValue($field, $b);
 	}
 
-	private static function countryCode(string $norm): ?string
+	/**
+	 * Resolve a country value to one ISO alpha-2 code, or
+	 * null when unknown/ambiguous. Composite values are
+	 * split on parentheses, slashes, commas, semicolons,
+	 * pipes and spaced dashes; each component must resolve
+	 * exactly (dictionary name/code, or an exact covering
+	 * segmentation into dictionary names/codes) and all
+	 * components must identify the same country.
+	 */
+	private static function countryCode(string $value): ?string
+	{
+		$map = self::countryAliases();
+		$parts = preg_split(
+			"/[()\[\]\/\\\\|;,]+|\s+(?:\x{2014}|\x{2013}|-)\s+/u",
+			$value
+		);
+		if ($parts === false) {
+			return null;
+		}
+		$codes = [];
+		foreach ($parts as $part) {
+			$norm = self::normalizeText($part);
+			if ($norm === "" || $norm === "the") {
+				continue;
+			}
+			$componentCodes = self::countryComponentCodes(
+				$norm,
+				$map
+			);
+			if ($componentCodes === null) {
+				return null;
+			}
+			foreach ($componentCodes as $code) {
+				$codes[$code] = true;
+			}
+		}
+		if (count($codes) !== 1) {
+			return null;
+		}
+		return array_key_first($codes);
+	}
+
+	/**
+	 * Codes for one normalized component: an exact
+	 * dictionary hit, or an exact segmentation of every
+	 * token into dictionary names/codes (longest phrase
+	 * first). Any unmatched token makes the component
+	 * unknown (null) instead of selecting a substring.
+	 *
+	 * @param array<string,string> $map
+	 * @return list<string>|null
+	 */
+	private static function countryComponentCodes(
+		string $norm,
+		array $map
+	): ?array {
+		if (isset($map[$norm])) {
+			return [$map[$norm]];
+		}
+		$tokens = explode(" ", $norm);
+		$codes = [];
+		$offset = 0;
+		while ($offset < count($tokens)) {
+			$matched = false;
+			$maxPhrase = min(4, count($tokens) - $offset);
+			for ($length = $maxPhrase; $length >= 1; $length--) {
+				$phrase = implode(
+					" ",
+					array_slice($tokens, $offset, $length)
+				);
+				if (isset($map[$phrase])) {
+					$codes[] = $map[$phrase];
+					$offset += $length;
+					$matched = true;
+					break;
+				}
+			}
+			if (!$matched) {
+				return null;
+			}
+		}
+		return $codes === [] ? null : $codes;
+	}
+
+	/** @return array<string,string> normalized alias => alpha-2 */
+	private static function countryAliases(): array
 	{
 		static $map = null;
 		if ($map === null) {
@@ -2635,7 +2736,34 @@ final class SalesQualificationScorer
 				"CN" => ["china", "chn", "cn"],
 				"JP" => ["japan", "japon", "jpn", "jp"],
 				"IN" => ["india", "ind", "in"],
-				"AU" => ["australia", "aus", "au"]
+				"AU" => ["australia", "aus", "au"],
+				"GR" => ["greece", "grecia", "grekland", "grc", "gr"],
+				"IE" => ["ireland", "irlanda", "irland", "irl", "ie"],
+				"BE" => ["belgium", "belgica", "belgien", "bel", "be"],
+				"CH" => ["switzerland", "suiza", "schweiz", "che", "ch"],
+				"AT" => ["austria", "osterrike", "aut", "at"],
+				"CZ" => ["czechia", "czech republic", "chequia", "tjeckien", "cze", "cz"],
+				"HU" => ["hungary", "hungria", "ungern", "hun", "hu"],
+				"RO" => ["romania", "rumania", "rumanien", "rou", "ro"],
+				"BG" => ["bulgaria", "bulgarien", "bgr", "bg"],
+				"HR" => ["croatia", "croacia", "kroatien", "hrv", "hr"],
+				"SK" => ["slovakia", "eslovaquia", "slovakien", "svk", "sk"],
+				"SI" => ["slovenia", "eslovenia", "slovenien", "svn", "si"],
+				"LT" => ["lithuania", "lituania", "litauen", "ltu", "lt"],
+				"LV" => ["latvia", "letonia", "lettland", "lva", "lv"],
+				"EE" => ["estonia", "estland", "est", "ee"],
+				"IS" => ["iceland", "islandia", "island", "isl", "is"],
+				"LU" => ["luxembourg", "luxemburgo", "lux", "lu"],
+				"MT" => ["malta", "mlt", "mt"],
+				"CY" => ["cyprus", "chipre", "cypern", "cyp", "cy"],
+				"HT" => ["haiti", "hti", "ht"],
+				"JM" => ["jamaica", "jam", "jm"],
+				"TT" => ["trinidad and tobago", "trinidad y tobago", "tto", "tt"],
+				"BS" => ["bahamas", "bhs", "bs"],
+				"BZ" => ["belize", "belice", "blz", "bz"],
+				"GY" => ["guyana", "guy", "gy"],
+				"SR" => ["suriname", "surinam", "sur", "sr"],
+				"NZ" => ["new zealand", "nueva zelanda", "nya zeeland", "nzl", "nz"],
 			];
 			$map = [];
 			foreach ($countries as $code => $names) {
@@ -2644,9 +2772,10 @@ final class SalesQualificationScorer
 				}
 			}
 		}
-		return $map[$norm] ?? null;
+		return $map;
 	}
 
+	/** Lowercase, accent-stripped, punctuation collapsed to spaces. */
 	private static function normalizeText(string $text): string
 	{
 		$text = function_exists("mb_strtolower")
