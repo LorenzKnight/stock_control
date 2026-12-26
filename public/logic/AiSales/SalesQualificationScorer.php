@@ -1023,6 +1023,7 @@ final class SalesQualificationScorer
 	private static function conceptOf(string $term): string
 	{
 		$map = [
+			"operational_pain" => "/manual|manuell|spreadsheet|hoja de calculo|kalkylblad|excel|stockout|out of stock|falta de stock|sin stock|agotad|slutsalt|problem|issue|error|necesita|needs|behover/",
 			"warehouse" => "/distribution cent|centro de distribucion|distributionscenter|logistics cent|centro logistico|logistikcenter|warehouse|almacen|bodega|lager|fulfillment|almacenamiento/",
 			"sku" => "/sku|referencias|articulos|artiklar|variantes|variants|tallas|storlekar|sizes|thousands|miles|tusentals|hundreds|cientos/",
 			"distribution" => "/distribu|distribution/",
@@ -1046,7 +1047,6 @@ final class SalesQualificationScorer
 			"brand" => "/marca|brand|varumarke/",
 			"customers" => "/clientes|customers|kunder/",
 			"commerce" => "/comercio|commercial|comercial|negocio|business|foretag/",
-			"operational_pain" => "/manual|spreadsheet|hoja de calculo|kalkylblad|excel|stockout|out of stock|falta de stock|sin stock|agotad|slutsalt|problem|issue|error|necesita|needs|behover/"
 		];
 		foreach ($map as $concept => $pattern) {
 			if (preg_match($pattern, $term) === 1) {
@@ -1138,10 +1138,13 @@ final class SalesQualificationScorer
 						"/own inventory|inventario propio|stock propio|eget lager|existencias propias/",
 						$term
 					) !== 1
-					&& in_array(
-						self::conceptOf($term),
-						["own_inventory", "warehouse", "products"],
-						true
+					&& (
+						in_array(
+							self::conceptOf($term),
+							["own_inventory", "warehouse", "products"],
+							true
+						)
+						|| preg_match("/inventario|inventory|stock|almacena|lager/", $term) === 1
 					)
 				) {
 					continue;
