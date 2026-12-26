@@ -15,10 +15,8 @@ header('Content-Type: application/json');
  * browser polls get_sales_research_status.php and
  * disconnecting does not cancel the job. Qualification,
  * contacts, leads and outreach are never started by this
- * path. The synchronous initial workflow
- * (research_sales_company.php) is unchanged: a prospect
- * whose first research has not run yet (PENDING) still
- * starts there.
+ * path. The synchronous endpoint
+ * (research_sales_company.php) is likewise research-only.
  *
  * The browser binds its saved idempotency state to the
  * authenticated user before queueing and sends that id as

@@ -55,6 +55,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$result = pg_query(
 			self::$connection,
 			'TRUNCATE activity_history, ' .
+			'sales_qualification_history, ' .
 			'sales_contact_discovery_jobs, ' .
 			'sales_research_jobs, ' .
 			'sales_discovery_jobs, ' .
@@ -830,6 +831,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 
 		$dropAiTables = 'DROP TABLE IF EXISTS ' .
+			'sales_qualification_history, ' .
 			'sales_research_jobs, sales_discovery_jobs, ' .
 			'sales_ai_draft_jobs, ' .
 			'sales_message_reads, ' .
@@ -1479,6 +1481,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 
 		$dropAiTables = 'DROP TABLE IF EXISTS ' .
+			'sales_qualification_history, ' .
 			'sales_research_jobs, sales_discovery_jobs, ' .
 			'sales_ai_draft_jobs, ' .
 			'sales_message_reads, ' .
@@ -1724,7 +1727,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				file_put_contents(
 					$tree .
 					'/.conf/postgresql/migrations/' .
-					'006_runner_rollback_probe.sql',
+					'007_runner_rollback_probe.sql',
 					"CREATE TABLE runner_rollback_probe " .
 					"(id INTEGER);\nSELECT 1 / 0;\n"
 				);
@@ -1735,6 +1738,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		};
 
 		$dropAiTables = 'DROP TABLE IF EXISTS ' .
+			'sales_qualification_history, ' .
 			'sales_research_jobs, sales_discovery_jobs, ' .
 			'sales_ai_draft_jobs, ' .
 			'sales_message_reads, ' .
@@ -1820,6 +1824,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 					'003_ai_sales_verified_research.sql',
 					'004_ai_sales_research_jobs.sql',
 					'005_ai_sales_contact_discovery.sql',
+					'006_ai_sales_evidence_qualification.sql',
 				],
 				array_column($rows, 'version')
 			);
@@ -1865,7 +1870,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				'SELECT count(*) FROM schema_migrations'
 			);
 			$this->assertSame(
-				'5',
+				'6',
 				pg_fetch_result($count, 0, 0)
 			);
 			[$exit, $output] = $run($runner, true);
@@ -1906,7 +1911,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$count = pg_query(
 				self::$connection,
 				'SELECT count(*) FROM schema_migrations ' .
-				"WHERE version LIKE '006_%'"
+				"WHERE version LIKE '007_%'"
 			);
 			$this->assertSame(
 				'0',
@@ -1919,7 +1924,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 					'/.conf/postgresql/migrations/' .
 						'001_ai_sales_p1.sql',
 					'/.conf/postgresql/migrations/' .
-						'006_runner_rollback_probe.sql',
+						'007_runner_rollback_probe.sql',
 				] as $file) {
 					if (file_exists($tree . $file)) {
 						unlink($tree . $file);
@@ -8231,15 +8236,6 @@ WORKER
 				return ($this->handler)($company);
 			}
 
-			public function qualifyCompany(
-				array $company,
-				?int $timeout = null
-			): array {
-				throw new LogicException(
-					'Research-only job must not qualify.'
-				);
-			}
-
 			public function findCompanyContacts(
 				array $company,
 				?int $timeout = null,
@@ -9178,6 +9174,258 @@ WORKER
 			if ($dump !== false) {
 				pg_query(self::$connection, $dump);
 			}
+		}
+	}
+
+
+	public function testQualificationConcurrentTwoProcessesRealPostgres(): void
+	{
+		$config = self::validateTestDatabaseConfig([
+			'AI_SALES_PG_TESTS' => getenv('AI_SALES_PG_TESTS'),
+			'AI_SALES_PG_HOST' => getenv('AI_SALES_PG_HOST'),
+			'AI_SALES_PG_PORT' => getenv('AI_SALES_PG_PORT'),
+			'AI_SALES_PG_DB' => getenv('AI_SALES_PG_DB'),
+			'AI_SALES_PG_USER' => getenv('AI_SALES_PG_USER'),
+			'AI_SALES_PG_PASSWORD' => getenv('AI_SALES_PG_PASSWORD'),
+		]);
+		$dsn = 'host=' . self::escapeConnectionValue($config['host'])
+			. ' port=' . self::escapeConnectionValue($config['port'])
+			. ' dbname=' . self::escapeConnectionValue($config['dbname'])
+			. ' user=' . self::escapeConnectionValue($config['user'])
+			. ' password=' . self::escapeConnectionValue($config['password'])
+			. ' connect_timeout=5';
+		$userId = $this->insertReturningId(
+			"INSERT INTO users (name) VALUES ('Qualifier') RETURNING user_id"
+		);
+		$evidence = json_encode([
+			'identity_fields' => [[
+				'field' => 'business_activity',
+				'value' => 'Distribuidora mayorista de repuestos con inventario propio y almacén central, amplio catálogo',
+				'state' => 'verified', 'strength' => 'official',
+				'source_urls' => ['https://qual.example.com/'],
+				'source_indexes' => [0],
+			]],
+			'claims' => [],
+			'evidence' => [[
+				'url' => 'https://qual.example.com/',
+				'source_type' => 'official_website',
+			]],
+		]);
+		$insert = pg_query_params(
+			self::$connection,
+			"INSERT INTO sales_companies (company_name, website, "
+			. "industry, business_activity, description, "
+			. "research_status, research_summary, "
+			. "research_inventory_context, research_evidence, "
+			. "researched_at) VALUES ('Qual Co', "
+			. "'https://qual.example.com', 'Automotive Parts Wholesale', "
+			. "'distribution of auto parts', 'Desc', 'COMPLETED', "
+			. "'Summary', 'Context', $1::jsonb, CURRENT_TIMESTAMP) "
+			. "RETURNING sales_company_id",
+			[$evidence]
+		);
+		$this->assertNotFalse($insert, pg_last_error(self::$connection));
+		$companyId = (int)pg_fetch_result($insert, 0, 0);
+		$provenance = json_encode([
+			'email' => ['status' => 'OFFICIAL_PUBLISHED', 'source_url' => 'https://qual.example.com/contacto'],
+			'phone' => ['status' => 'OFFICIAL_PUBLISHED', 'source_url' => 'https://qual.example.com/contacto'],
+		]);
+		$contact = pg_query_params(
+			self::$connection,
+			"INSERT INTO sales_contacts (sales_company_id, first_name, "
+			. "last_name, email, phone, is_primary, verification_status, "
+			. "source_type, source_url, channel_provenance) VALUES "
+			. "($1, 'Ana', 'Pérez', 'ventas@qual.example.com', "
+			. "'+18095550100', TRUE, 'OFFICIAL_PUBLISHED', 'OFFICIAL', "
+			. "'https://qual.example.com/contacto', $2::jsonb)",
+			[$companyId, $provenance]
+		);
+		$this->assertNotFalse($contact, pg_last_error(self::$connection));
+
+		$root = dirname(__DIR__, 3);
+		$workerCode = str_replace('__ROOT__', var_export($root, true), <<<'WORKER'
+<?php
+require __ROOT__ . '/vendor/autoload.php';
+require __ROOT__ . '/public/logic/global_arrays.php';
+require __ROOT__ . '/public/inc/functions.php';
+$GLOBALS['sql'] = pg_connect(getenv('QUAL_DSN'), PGSQL_CONNECT_FORCE_NEW);
+if (!$GLOBALS['sql']) { fwrite(STDERR, "connect failed\n"); exit(2); }
+$db = pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT current_database()'), 0, 0);
+if ($db !== 'allstockcontrol_test') { fwrite(STDERR, "wrong db\n"); exit(2); }
+pg_query($GLOBALS['sql'], "SET statement_timeout = '30s'");
+pg_query($GLOBALS['sql'], "SET lock_timeout = '25s'");
+file_put_contents(getenv('QUAL_PID_FILE'), (string)pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT pg_backend_pid()'), 0, 0));
+try {
+	$service = new App\AiSales\SalesQualificationService(
+		new App\AiSales\SalesCompanyRepository(),
+		new App\AiSales\SalesContactRepository()
+	);
+	$result = $service->qualify((int)getenv('QUAL_COMPANY'), (int)getenv('QUAL_USER'));
+	echo json_encode([
+		'score' => $result['score'], 'level' => $result['level'],
+		'business_fit' => $result['business_fit'],
+		'history_id' => $result['history_id'],
+	]);
+} catch (Throwable $e) {
+	fwrite(STDERR, get_class($e) . ': ' . $e->getMessage() . "\n");
+	exit(3);
+}
+WORKER
+		);
+		$worker = tempnam(sys_get_temp_dir(), 'qualworker-');
+		$this->assertNotFalse($worker);
+		$this->assertNotFalse(file_put_contents($worker, $workerCode));
+		$holder = self::connect();
+		$processes = [];
+		try {
+			// Barrier: history insert pauses first worker
+			// inside its transaction holding advisory 6957;
+			// second worker then genuinely waits on 6957.
+			$this->assertNotFalse(pg_query($holder, 'BEGIN'));
+			$this->assertNotFalse(pg_query(
+				$holder,
+				'LOCK TABLE sales_qualification_history IN SHARE ROW EXCLUSIVE MODE'
+			));
+			$spawn = function (string $mode) use ($worker, $dsn, $companyId, $userId, &$processes): void {
+				$out = tempnam(sys_get_temp_dir(), 'qualout-');
+				$err = tempnam(sys_get_temp_dir(), 'qualerr-');
+				$this->assertNotFalse($out);
+				$this->assertNotFalse($err);
+				$env = array_merge(getenv() ?: [], [
+					'QUAL_DSN' => $dsn,
+					'QUAL_COMPANY' => (string)$companyId,
+					'QUAL_USER' => (string)$userId,
+					'QUAL_PID_FILE' => $worker . '-' . $mode . '.pid',
+				]);
+				$process = proc_open(
+					[PHP_BINARY, $worker],
+					[0 => ['file', '/dev/null', 'r'], 1 => ['file', $out, 'w'], 2 => ['file', $err, 'w']],
+					$pipes, null, $env
+				);
+				$this->assertIsResource($process);
+				$processes[$mode] = ['process' => $process, 'out' => $out, 'err' => $err, 'exit' => null];
+			};
+			$readPid = static function (string $mode) use ($worker): int {
+				for ($i = 0; $i < 100; $i++) {
+					$f = $worker . '-' . $mode . '.pid';
+					if (is_file($f) && filesize($f) > 0) {
+						return (int)file_get_contents($f);
+					}
+					usleep(50000);
+				}
+				return 0;
+			};
+			$lockCount = function (string $sql, array $params): int {
+				$result = pg_query_params(self::$connection, $sql, $params);
+				$this->assertNotFalse($result, pg_last_error(self::$connection));
+				return (int)pg_fetch_result($result, 0, 0);
+			};
+			$waitFor = function (callable $condition, string $description) use (&$processes): void {
+				$deadline = microtime(true) + 15;
+				while (microtime(true) < $deadline) {
+					if ($condition()) {
+						return;
+					}
+					foreach ($processes as $mode => $info) {
+						$status = proc_get_status($info['process']);
+						if (!$status['running'] && $info['exit'] === null) {
+							$processes[$mode]['exit'] = $status['exitcode'];
+							$this->fail($mode . ' exited before ' . $description . ': ' . (string)file_get_contents($info['err']));
+						}
+					}
+					usleep(50000);
+				}
+				$this->fail('Timed out waiting for ' . $description);
+			};
+			$advisory = 'SELECT COUNT(*) FROM pg_locks WHERE locktype = $1 '
+				. 'AND classid = 6957 AND objid = $2 AND objsubid = 2 '
+				. 'AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) '
+				. 'AND pid = $3 AND granted = $4';
+			$spawn('first');
+			$firstPid = $readPid('first');
+			$this->assertGreaterThan(0, $firstPid);
+			$waitFor(
+				fn(): bool => $lockCount($advisory, ['advisory', $companyId, $firstPid, 't']) === 1,
+				'first worker to hold 6957'
+			);
+			$spawn('second');
+			$secondPid = $readPid('second');
+			$this->assertGreaterThan(0, $secondPid);
+			$this->assertNotSame($firstPid, $secondPid);
+			$waitFor(
+				fn(): bool => $lockCount($advisory, ['advisory', $companyId, $secondPid, 'f']) >= 1,
+				'second worker to wait on 6957'
+			);
+			$this->assertNotFalse(pg_query($holder, 'COMMIT'));
+			$deadline = microtime(true) + 20;
+			foreach (array_keys($processes) as $mode) {
+				while ($processes[$mode]['exit'] === null) {
+					$status = proc_get_status($processes[$mode]['process']);
+					if (!$status['running']) {
+						$processes[$mode]['exit'] = $status['exitcode'];
+						break;
+					}
+					if (microtime(true) >= $deadline) {
+						$this->fail($mode . ' did not finish');
+					}
+					usleep(50000);
+				}
+				$this->assertSame(0, $processes[$mode]['exit'], (string)file_get_contents($processes[$mode]['err']));
+			}
+		} finally {
+			@pg_query($holder, 'ROLLBACK');
+			pg_close($holder);
+			foreach ($processes as $info) {
+				if (is_resource($info['process'])) {
+					$status = proc_get_status($info['process']);
+					if ($status['running']) {
+						proc_terminate($info['process']);
+					}
+					proc_close($info['process']);
+				}
+				@unlink($info['out']);
+				@unlink($info['err']);
+			}
+			@unlink($worker);
+			@unlink($worker . '-first.pid');
+			@unlink($worker . '-second.pid');
+		}
+		$row = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT qualification_score, qualification_level, '
+			. 'business_fit_score, evidence_confidence_score, '
+			. 'contact_readiness_score, qualification_model_version, '
+			. 'qualification_breakdown, qualification_snapshot, '
+			. 'qualified_at FROM sales_companies WHERE sales_company_id = $1',
+			[$companyId]
+		));
+		$this->assertSame('evidence-v1', $row['qualification_model_version']);
+		$this->assertSame((int)$row['business_fit_score'], (int)$row['qualification_score']);
+		$breakdown = json_decode($row['qualification_breakdown'], true);
+		$this->assertSame('evidence-v1', $breakdown['model_version']);
+		$this->assertSame((int)$row['business_fit_score'], $breakdown['dimensions']['business_fit']);
+		$history = pg_fetch_all(pg_query_params(
+			self::$connection,
+			'SELECT business_fit, model_version, snapshot FROM '
+			. 'sales_qualification_history WHERE sales_company_id = $1 '
+			. 'ORDER BY sales_qualification_history_id',
+			[$companyId]
+		)) ?: [];
+		// Serialized by 6957: second reloads/rescores and
+		// appends its own history; none lost or duplicated.
+		$this->assertCount(2, $history);
+		foreach ($history as $entry) {
+			$this->assertSame((int)$row['business_fit_score'], (int)$entry['business_fit']);
+			$this->assertSame('evidence-v1', $entry['model_version']);
+		}
+		// Stored snapshot matches final inputs (not stale).
+		$company = (new SalesCompanyRepository())->findById($companyId);
+		$contacts = (new SalesContactRepository())->findByCompanyId($companyId)['data'] ?? [];
+		$verdict = \App\AiSales\SalesQualificationService::staleness($company, $contacts);
+		$this->assertFalse($verdict['stale'], json_encode($verdict));
+		// No leads/conversations/outreach created.
+		foreach (['sales_leads', 'sales_conversations', 'sales_messages'] as $table) {
+			$this->assertSame('0', (string)pg_fetch_result(pg_query(self::$connection, 'SELECT COUNT(*) FROM ' . $table), 0, 0), $table);
 		}
 	}
 

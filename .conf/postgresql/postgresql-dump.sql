@@ -630,11 +630,40 @@ CREATE TABLE IF NOT EXISTS sales_companies (
 	research_claim_token VARCHAR(64) NULL,
 	contact_discovery_claim_token VARCHAR(64) NULL,
 	researched_at TIMESTAMP NULL,
-	qualification_status VARCHAR(20) DEFAULT 'PENDING', -- PENDING | QUALIFYING | COMPLETED | FAILED
-	qualification_score INTEGER NULL, -- 0 - 100
+	qualification_status VARCHAR(20) DEFAULT 'PENDING', -- PENDING | QUALIFYING | COMPLETED | FAILED | INSUFFICIENT
+	qualification_score INTEGER NULL, -- 0 - 100, mirrors business_fit_score
 	qualification_level VARCHAR(20) NULL, -- LOW | MEDIUM | HIGH
 	qualification_reason TEXT NULL,
 	qualified_at TIMESTAMP NULL,
+	-- Deterministic evidence-based qualification
+	-- (migration 006; all nullable, NULL = not recorded,
+	-- e.g. historical AI-scored rows)
+	qualification_model_version VARCHAR(64) NULL,
+	business_fit_score INTEGER NULL
+		CHECK (
+			business_fit_score IS NULL
+			OR business_fit_score BETWEEN 0 AND 100
+		),
+	evidence_confidence_score INTEGER NULL
+		CHECK (
+			evidence_confidence_score IS NULL
+			OR evidence_confidence_score BETWEEN 0 AND 100
+		),
+	contact_readiness_score INTEGER NULL
+		CHECK (
+			contact_readiness_score IS NULL
+			OR contact_readiness_score BETWEEN 0 AND 100
+		),
+	qualification_breakdown JSONB NULL
+		CHECK (
+			qualification_breakdown IS NULL
+			OR jsonb_typeof(qualification_breakdown) = 'object'
+		),
+	qualification_snapshot JSONB NULL
+		CHECK (
+			qualification_snapshot IS NULL
+			OR jsonb_typeof(qualification_snapshot) = 'object'
+		),
 	contact_search_status VARCHAR(20) DEFAULT 'PENDING', -- PENDING | SEARCHING | COMPLETED | NOT_FOUND | FAILED | SKIPPED
 	contact_searched_at TIMESTAMP NULL,
 	created_by INTEGER NULL,
@@ -1229,3 +1258,82 @@ CREATE INDEX IF NOT EXISTS
     idx_sales_contacts_company_phone
 ON sales_contacts (sales_company_id, phone)
 WHERE phone IS NOT NULL;
+
+-- AI SALES: Deterministic evidence-based qualification
+-- history (migration 006; keep convergent with
+-- 006_ai_sales_evidence_qualification.sql). The
+-- sales_companies qualification dimension/breakdown/
+-- snapshot columns are declared inline above. One row per
+-- qualification attempt, including INSUFFICIENT_EVIDENCE
+-- attempts that preserve the historical score; never
+-- dropped on rollback (audit trail).
+
+CREATE TABLE IF NOT EXISTS sales_qualification_history (
+    sales_qualification_history_id SERIAL PRIMARY KEY,
+
+    sales_company_id INTEGER NOT NULL
+        REFERENCES sales_companies(sales_company_id)
+        ON DELETE CASCADE,
+
+    qualified_by INTEGER NULL
+        REFERENCES users(user_id)
+        ON DELETE SET NULL,
+
+    model_version VARCHAR(64) NOT NULL,
+
+    outcome VARCHAR(30) NOT NULL,
+
+    business_fit INTEGER NULL
+        CHECK (
+            business_fit IS NULL
+            OR business_fit BETWEEN 0 AND 100
+        ),
+
+    evidence_confidence INTEGER NULL
+        CHECK (
+            evidence_confidence IS NULL
+            OR evidence_confidence BETWEEN 0 AND 100
+        ),
+
+    contact_readiness INTEGER NULL
+        CHECK (
+            contact_readiness IS NULL
+            OR contact_readiness BETWEEN 0 AND 100
+        ),
+
+    level VARCHAR(20) NULL
+        CHECK (
+            level IS NULL
+            OR level IN ('LOW', 'MEDIUM', 'HIGH')
+        ),
+
+    reason_code VARCHAR(64) NULL,
+
+    reason TEXT NULL,
+
+    breakdown JSONB NULL
+        CHECK (
+            breakdown IS NULL
+            OR jsonb_typeof(breakdown) = 'object'
+        ),
+
+    snapshot JSONB NULL
+        CHECK (
+            snapshot IS NULL
+            OR jsonb_typeof(snapshot) = 'object'
+        ),
+
+    qualified_at TIMESTAMPTZ NOT NULL
+        DEFAULT CURRENT_TIMESTAMP,
+
+    created_at TIMESTAMPTZ NOT NULL
+        DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS
+    idx_sales_qualification_history_company
+ON sales_qualification_history (
+    sales_company_id,
+    qualified_at DESC,
+    sales_qualification_history_id DESC
+);

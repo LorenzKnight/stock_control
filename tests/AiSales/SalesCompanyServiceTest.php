@@ -4,6 +4,8 @@ use App\AiSales\AiSalesAgentClient;
 use App\AiSales\AiSalesWorkflowBudget;
 use App\AiSales\SalesCompanyRepository;
 use App\AiSales\SalesCompanyService;
+use App\AiSales\SalesContactRepository;
+use App\AiSales\SalesQualificationService;
 use PHPUnit\Framework\TestCase;
 
 
@@ -501,359 +503,6 @@ final class SalesCompanyServiceTest extends TestCase
 
 
 		$service->markResearchFailed(
-			77
-		);
-	}
-
-
-    public function testMarkQualifyingUpdatesStatus(): void
-	{
-		$repository =
-			$this->createMock(
-				SalesCompanyRepository::class
-			);
-
-
-		$repository
-			->expects($this->once())
-			->method('updateQualification')
-			->with(
-				77,
-				$this->callback(
-					function (array $data): bool {
-
-						$this->assertSame(
-							'QUALIFYING',
-							$data['qualification_status']
-						);
-
-						$this->assertMatchesRegularExpression(
-							'/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/',
-							$data['updated_at']
-						);
-
-
-						return true;
-					}
-				)
-			);
-
-
-		$service =
-			new SalesCompanyService(
-				$repository
-			);
-
-
-		$service->markQualifying(
-			77
-		);
-	}
-
-
-	public function testCompleteQualificationStoresQualificationData(): void
-	{
-		$repository =
-			$this->createMock(
-				SalesCompanyRepository::class
-			);
-
-
-		$repository
-			->expects($this->once())
-			->method('updateQualification')
-			->with(
-				77,
-				$this->callback(
-					function (array $data): bool {
-
-						$this->assertSame(
-							88,
-							$data['qualification_score']
-						);
-
-						$this->assertSame(
-							'HIGH',
-							$data['qualification_level']
-						);
-
-						$this->assertSame(
-							'Strong warehousing, storage and distribution relevance.',
-							$data['qualification_reason']
-						);
-
-						$this->assertSame(
-							'COMPLETED',
-							$data['qualification_status']
-						);
-
-						$this->assertMatchesRegularExpression(
-							'/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/',
-							$data['qualified_at']
-						);
-
-						$this->assertSame(
-							$data['qualified_at'],
-							$data['updated_at']
-						);
-
-
-						return true;
-					}
-				)
-			);
-
-
-		$service =
-			new SalesCompanyService(
-				$repository
-			);
-
-
-		$service->completeQualification(
-			77,
-			[
-				'score' =>
-					88,
-
-				'level' =>
-					'HIGH',
-
-				'reason' =>
-					'Strong warehousing, storage and distribution relevance.'
-			]
-		);
-	}
-
-
-	public function testCompleteQualificationNormalizesLevel(): void
-	{
-		$repository =
-			$this->createMock(
-				SalesCompanyRepository::class
-			);
-
-
-		$repository
-			->expects($this->once())
-			->method('updateQualification')
-			->with(
-				77,
-				$this->callback(
-					function (array $data): bool {
-
-						$this->assertSame(
-							'MEDIUM',
-							$data['qualification_level']
-						);
-
-
-						return true;
-					}
-				)
-			);
-
-
-		$service =
-			new SalesCompanyService(
-				$repository
-			);
-
-
-		$service->completeQualification(
-			77,
-			[
-				'score' =>
-					55,
-
-				'level' =>
-					' medium ',
-
-				'reason' =>
-					'Moderate inventory relevance.'
-			]
-		);
-	}
-
-
-	public function testCompleteQualificationRejectsInvalidScore(): void
-	{
-		$repository =
-			$this->createMock(
-				SalesCompanyRepository::class
-			);
-
-
-		$repository
-			->expects($this->never())
-			->method(
-				'updateQualification'
-			);
-
-
-		$service =
-			new SalesCompanyService(
-				$repository
-			);
-
-
-		$this->expectException(
-			InvalidArgumentException::class
-		);
-
-		$this->expectExceptionMessage(
-			'Invalid qualification score.'
-		);
-
-
-		$service->completeQualification(
-			77,
-			[
-				'score' =>
-					101,
-
-				'level' =>
-					'HIGH',
-
-				'reason' =>
-					'Test reason.'
-			]
-		);
-	}
-
-
-	public function testCompleteQualificationRejectsInvalidLevel(): void
-	{
-		$repository =
-			$this->createMock(
-				SalesCompanyRepository::class
-			);
-
-
-		$repository
-			->expects($this->never())
-			->method(
-				'updateQualification'
-			);
-
-
-		$service =
-			new SalesCompanyService(
-				$repository
-			);
-
-
-		$this->expectException(
-			InvalidArgumentException::class
-		);
-
-		$this->expectExceptionMessage(
-			'Invalid qualification level.'
-		);
-
-
-		$service->completeQualification(
-			77,
-			[
-				'score' =>
-					88,
-
-				'level' =>
-					'EXCELLENT',
-
-				'reason' =>
-					'Test reason.'
-			]
-		);
-	}
-
-
-	public function testCompleteQualificationRejectsEmptyReason(): void
-	{
-		$repository =
-			$this->createMock(
-				SalesCompanyRepository::class
-			);
-
-
-		$repository
-			->expects($this->never())
-			->method(
-				'updateQualification'
-			);
-
-
-		$service =
-			new SalesCompanyService(
-				$repository
-			);
-
-
-		$this->expectException(
-			InvalidArgumentException::class
-		);
-
-		$this->expectExceptionMessage(
-			'Qualification reason is required.'
-		);
-
-
-		$service->completeQualification(
-			77,
-			[
-				'score' =>
-					88,
-
-				'level' =>
-					'HIGH',
-
-				'reason' =>
-					'   '
-			]
-		);
-	}
-
-
-	public function testMarkQualificationFailedUpdatesStatus(): void
-	{
-		$repository =
-			$this->createMock(
-				SalesCompanyRepository::class
-			);
-
-
-		$repository
-			->expects($this->once())
-			->method('updateQualification')
-			->with(
-				77,
-				$this->callback(
-					function (array $data): bool {
-
-						$this->assertSame(
-							'FAILED',
-							$data['qualification_status']
-						);
-
-						$this->assertMatchesRegularExpression(
-							'/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/',
-							$data['updated_at']
-						);
-
-
-						return true;
-					}
-				)
-			);
-
-
-		$service =
-			new SalesCompanyService(
-				$repository
-			);
-
-
-		$service->markQualificationFailed(
 			77
 		);
 	}
@@ -2862,26 +2511,15 @@ final class SalesCompanyServiceTest extends TestCase
 	}
 
 
-	public function testDeferredStagesRestorePreviousStatus(): void
+	public function testDeferredContactSearchRestoresPreviousStatus(): void
 	{
 		$repository =
 			$this->createMock(
 				SalesCompanyRepository::class
 			);
 
-		$qualification = null;
 		$contact = null;
 
-		$repository
-			->method('updateQualification')
-			->willReturnCallback(
-				function (
-					int $id,
-					array $data
-				) use (&$qualification): void {
-					$qualification = $data;
-				}
-			);
 
 		$repository
 			->method('updateContactSearch')
@@ -2899,25 +2537,7 @@ final class SalesCompanyServiceTest extends TestCase
 				$repository
 			);
 
-		$service->deferQualification(
-			78,
-			'COMPLETED'
-		);
 
-		$this->assertSame(
-			'COMPLETED',
-			$qualification['qualification_status']
-		);
-
-		$service->deferQualification(
-			78,
-			'QUALIFYING'
-		);
-
-		$this->assertSame(
-			'PENDING',
-			$qualification['qualification_status']
-		);
 
 		$service->deferContactSearch(
 			78,
@@ -3057,4 +2677,107 @@ final class SalesCompanyServiceTest extends TestCase
 		);
 	}
 
+	public function testFreshQualificationStaysCurrentAfterReconciliation(): void
+	{
+		// Stored evidence whose read-side reconciliation
+		// changes its shape (flat city folded in, unknown
+		// contradicting a verified field pruned). The
+		// snapshot was taken on the raw stored row, so the
+		// single canonical verdict must stay current in the
+		// legacy fields and the view model alike.
+		$company = [
+			'sales_company_id' => 7,
+			'company_name' => 'Canon Co',
+			'verified_name' => 'Canon Co S.R.L.',
+			'website' => 'https://canon.example.com',
+			'domain' => 'canon.example.com',
+			'country' => 'Dominican Republic',
+			'city' => 'Santo Domingo',
+			'industry' => 'Automotive Parts Wholesale',
+			'business_activity' => 'distribution of auto parts',
+			'research_status' => 'COMPLETED',
+			'researched_at' => '2026-12-20 09:00:00',
+			'research_evidence' => json_encode([
+				'identity_fields' => [
+					[
+						'field' => 'verified_name',
+						'value' => 'Canon Co S.R.L.',
+						'state' => 'verified',
+						'source_urls' => ['https://canon.example.com/'],
+					],
+					[
+						'field' => 'industry',
+						'value' => 'Automotive Parts Wholesale',
+						'state' => 'verified',
+						'source_urls' => ['https://canon.example.com/'],
+					],
+				],
+				'claims' => [
+					[
+						'field' => 'city',
+						'text' => 'City could not be established.',
+						'status' => 'unknown',
+						'source_urls' => [],
+					],
+				],
+				'unknowns' => ['city'],
+			]),
+			'qualification_status' => 'COMPLETED',
+			'qualification_score' => 78,
+			'qualification_level' => 'HIGH',
+			'business_fit_score' => 78,
+			'qualified_at' => '2026-12-26 10:00:00',
+			'qualification_model_version' => 'evidence-v1',
+		];
+		$snapshot = SalesQualificationService::snapshotFor($company, []);
+		$snapshot['model_version'] = 'evidence-v1';
+		$company['qualification_snapshot'] = json_encode($snapshot);
+
+		$changed = $company;
+		$changed['sales_company_id'] = 8;
+		$changed['city'] = 'Santiago';
+
+		$repository = $this->createMock(SalesCompanyRepository::class);
+		$repository->method('findAll')->willReturn([
+			'success' => true,
+			'data' => [$company, $changed],
+		]);
+		$contactRepository = $this->createMock(
+			SalesContactRepository::class
+		);
+		$contactRepository->method('findByCompanyIds')
+			->willReturn([7 => [], 8 => []]);
+
+		$service = new SalesCompanyService(
+			$repository,
+			$contactRepository
+		);
+		[$fresh, $stale] = $service->getCompanies();
+
+		$this->assertFalse($fresh['qualification_stale']);
+		$this->assertNull($fresh['qualification_stale_reason']);
+		$this->assertFalse(
+			$fresh['research_view_model']['qualification']['stale']
+		);
+		$this->assertNull(
+			$fresh['research_view_model']['qualification']
+				['stale_reason_code']
+		);
+
+		// A genuine identity change still goes stale, with
+		// the same verdict in legacy fields and view model.
+		$this->assertTrue($stale['qualification_stale']);
+		$this->assertSame(
+			'identity_changed',
+			$stale['qualification_stale_reason']
+		);
+		$this->assertTrue(
+			$stale['research_view_model']['qualification']['stale']
+		);
+		$this->assertSame(
+			'identity_changed',
+			$stale['research_view_model']['qualification']
+				['stale_reason_code']
+		);
+	}
 }

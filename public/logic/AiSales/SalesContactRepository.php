@@ -79,6 +79,54 @@ class SalesContactRepository
 	}
 
 
+	/**
+	 * Contacts for many companies in one query (no N+1 in
+	 * company lists), grouped by sales_company_id. Only the
+	 * fields qualification staleness/scoring read.
+	 *
+	 * @param int[] $salesCompanyIds
+	 * @return array<int, array>
+	 */
+	public function findByCompanyIds(array $salesCompanyIds): array
+	{
+		$ids = array_values(array_unique(array_filter(
+			array_map('intval', $salesCompanyIds),
+			static fn (int $id): bool => $id > 0
+		)));
+		if ($ids === []) {
+			return [];
+		}
+		global $sql;
+		if (!$sql) {
+			$sql = \get_pg_connection();
+		}
+		$result = pg_query_params(
+			$sql,
+			'SELECT sales_contact_id, sales_company_id, '
+			. 'first_name, last_name, job_title, email, '
+			. 'phone, whatsapp, contact_form_url, '
+			. 'contact_type, department, verification_status, '
+			. 'source_type, source_url, channel_provenance, '
+			. 'confidence_score, relevance_score, is_primary, '
+			. 'do_not_contact, updated_at '
+			. 'FROM sales_contacts '
+			. 'WHERE sales_company_id = ANY($1::int[]) '
+			. 'ORDER BY sales_company_id, sales_contact_id',
+			['{' . implode(',', $ids) . '}']
+		);
+		if ($result === false) {
+			throw new \RuntimeException(
+				'Could not load sales contacts.'
+			);
+		}
+		$grouped = [];
+		foreach (pg_fetch_all($result) ?: [] as $row) {
+			$grouped[(int)$row['sales_company_id']][] = $row;
+		}
+		return $grouped;
+	}
+
+
 	public function findById(
 		int $salesContactId
 	): ?array {

@@ -51,6 +51,12 @@ class SalesCompanyRepository
 				"qualification_level",
 				"qualification_reason",
 				"qualified_at",
+				"qualification_snapshot",
+				"qualification_breakdown",
+				"contact_readiness_score",
+				"evidence_confidence_score",
+				"business_fit_score",
+				"qualification_model_version",
 				"contact_search_status",
 				"contact_searched_at",
 				"created_by",
@@ -111,6 +117,12 @@ class SalesCompanyRepository
 				"qualification_level",
 				"qualification_reason",
 				"qualified_at",
+				"qualification_snapshot",
+				"qualification_breakdown",
+				"contact_readiness_score",
+				"evidence_confidence_score",
+				"business_fit_score",
+				"qualification_model_version",
 				"contact_search_status",
 				"contact_searched_at",
 			],
@@ -355,41 +367,6 @@ class SalesCompanyRepository
 	}
 
 
-	public function updateQualification(
-		int $salesCompanyId,
-		array $data
-	): void {
-		if ($salesCompanyId <= 0) {
-			throw new \InvalidArgumentException(
-				"Invalid sales company ID."
-			);
-		}
-
-
-		$result =
-			\update_table(
-				"sales_companies",
-				$data,
-				[
-					"sales_company_id" =>
-						$salesCompanyId
-				],
-				[
-					"return_type" =>
-						"array"
-				]
-			);
-
-
-		if (
-			!is_array($result) ||
-			empty($result["success"])
-		) {
-			throw new \RuntimeException(
-				"Could not update company qualification."
-			);
-		}
-	}
 
 
 	public function updateContactSearch(

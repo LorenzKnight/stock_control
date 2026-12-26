@@ -22,16 +22,11 @@ from .schemas import (
     CompanyResearchResponse,
     SalesAgentRequest,
     SalesAgentResponse,
-    CompanyQualificationRequest,
-    CompanyQualificationResponse,
     CompanyContactSearchRequest,
     CompanyContactSearchResponse,
 )
 from .company_research_service import (
     CompanyResearchService,
-)
-from .company_qualification_service import (
-    CompanyQualificationService,
 )
 from .company_contact_service import (
     CompanyContactService,
@@ -280,33 +275,6 @@ async def research_company(
                 },
             )
         raise agent_failure("research-company", error) from None
-
-
-
-@app.post(
-    "/qualify-company",
-    response_model=CompanyQualificationResponse,
-)
-async def qualify_company(
-    request: CompanyQualificationRequest,
-    authorization: str | None = Header(
-        default=None
-    ),
-) -> CompanyQualificationResponse:
-
-    validate_agent_token(
-        authorization
-    )
-
-    try:
-        service = CompanyQualificationService()
-
-        return await service.qualify_company(
-            request
-        )
-
-    except Exception as error:
-        raise agent_failure("qualify-company", error) from None
 
 
 

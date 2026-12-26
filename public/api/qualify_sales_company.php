@@ -1,16 +1,8 @@
 <?php
 
-use App\AiSales\AiSalesAgentClient;
 use App\AiSales\SalesCompanyRepository;
-use App\AiSales\SalesCompanyService;
 use App\AiSales\SalesContactRepository;
-use App\AiSales\SalesContactService;
-use App\AiSales\SalesLeadRepository;
-use App\AiSales\SalesLeadService;
-use App\AiSales\SalesConversationRepository;
-use App\AiSales\SalesConversationService;
-use App\AiSales\SalesMessageRepository;
-use App\AiSales\SalesMessageService;
+use App\AiSales\SalesQualificationService;
 
 require_once('../inc/cors.php');
 require_once('../logic/stock_be.php');
@@ -87,287 +79,39 @@ try {
 	}
 
 
-	$repository = new SalesCompanyRepository();
-
-	$service = new SalesCompanyService($repository);
-
-	$company = $repository->findById(
-        $salesCompanyId
-    );
-
-	if ($company === null) {
-		throw new RuntimeException(
-			"Sales company not found."
-		);
-	}
-
-
-	if (
-		($company["research_status"] ?? null)
-		!== "COMPLETED"
-	) {
-		throw new RuntimeException(
-			"Company research must be completed before qualification."
-		);
-	}
-
-	$contactSearch = null;
-
-	$createdContacts = [];
-
-	$lead = null;
-
-	$conversation = null;
-
-	$outreach = null;
-
-
-	$service->markQualifying(
-		$salesCompanyId
+	// Explicit qualification only: deterministic PHP
+	// scorer, preliminary results allowed before research
+	// is fully verified, and no automatic contact search,
+	// lead creation, conversation or outreach. Those stay
+	// separate explicit actions.
+	$service = new SalesQualificationService(
+		new SalesCompanyRepository(),
+		new SalesContactRepository()
 	);
 
+	$qualification = $service->qualify(
+		$salesCompanyId,
+		$userId
+	);
 
-	try {
-		$client = new AiSalesAgentClient();
-
-		$qualification = $client->qualifyCompany(
-			$company
-		);
-
-		$service->completeQualification(
-			$salesCompanyId,
-			$qualification
-		);
-
-		$qualificationLevel = strtoupper(trim((string)($qualification["level"] ?? '')));
-
-		if (
-			in_array(
-				$qualificationLevel,
-				[
-					"MEDIUM",
-					"HIGH"
-				],
-				true
-			)
-		) {
-			try {
-				$contactRepository = new SalesContactRepository();
-
-				$contactService = new SalesContactService(
-					$contactRepository
-				);
-
-				$service->markContactSearching(
-					$salesCompanyId
-				);
-
-
-				$contactSearch = $client->findCompanyContacts(
-					$company
-				);
-
-				$contacts = $contactSearch["contacts"] ?? [];
-
-				if (!is_array($contacts)) {
-					throw new RuntimeException(
-						"Invalid contact search response."
-					);
-				}
-
-				$createdContacts = $contactService->saveFoundContacts(
-					$salesCompanyId,
-					$contacts,
-					$userId
-				);
-
-				$contactsFound =
-					!empty(
-						$contacts
-					);
-
-
-				$service->completeContactSearch(
-					$salesCompanyId,
-					$contactsFound
-				);
-
-
-				if ($contactsFound) {
-					try {
-						$primaryContact = $contactService->getPrimaryContactByCompany(
-							$salesCompanyId
-						);
-
-
-						if ($primaryContact === null) {
-							throw new RuntimeException(
-								"No primary contact was found for sales lead creation."
-							);
-						}
-
-
-						$leadCompany = $repository->findById(
-							$salesCompanyId
-						);
-
-
-						if ($leadCompany === null) {
-							throw new RuntimeException(
-								"Could not reload company for sales lead creation."
-							);
-						}
-
-
-						$leadRepository = new SalesLeadRepository();
-
-						$leadService = new SalesLeadService(
-							$leadRepository
-						);
-
-
-						$lead = $leadService->createFromQualifiedCompany(
-							$leadCompany,
-							$primaryContact,
-							$userId
-						);
-
-						$leadId = (int)($lead["sales_lead_id"] ?? 0);
-
-
-						if ($leadId <= 0) {
-							throw new RuntimeException(
-								"Invalid sales lead ID after lead creation."
-							);
-						}
-
-
-						$leadRecord = $leadRepository->findById(
-							$leadId
-						);
-
-
-						if ($leadRecord === null) {
-							throw new RuntimeException(
-								"Could not reload sales lead for initial outreach."
-							);
-						}
-
-
-						$conversationRepository = new SalesConversationRepository();
-
-						$conversationService = new SalesConversationService(
-							$conversationRepository
-						);
-
-
-						$conversation = $conversationService->getOrCreateInitialConversation(
-							$leadRecord,
-							$primaryContact
-						);
-
-
-						$conversationId = (int)($conversation["conversation_id"] ?? 0);
-
-
-						if ($conversationId <= 0) {
-							throw new RuntimeException(
-								"Invalid sales conversation ID."
-							);
-						}
-
-
-						$messageRepository = new SalesMessageRepository();
-
-						$messageService = new SalesMessageService(
-							$messageRepository,
-							$conversationRepository,
-							$leadRepository,
-							$repository,
-							$contactRepository,
-							$client
-						);
-
-
-						$outreach = $messageService->generateFirstOutreach(
-							$conversationId
-						);
-
-					} catch (Throwable $leadError) {
-						error_log(
-							"AI Sales automatic lead creation failed: " .
-								$leadError->getMessage()
-						);
-					}
-				}
-
-			} catch (Throwable $contactError) {
-				error_log(
-					"AI Sales automatic contact search failed: " .
-						$contactError->getMessage()
-				);
-
-
-				try {
-					$service->markContactSearchFailed(
-						$salesCompanyId
-					);
-
-				} catch (Throwable $statusError) {
-					error_log(
-						"Could not mark company contact search as failed: " .
-							$statusError->getMessage()
-					);
-				}
-			}
-		} else {
-			try {
-				$service->markContactSearchSkipped(
-					$salesCompanyId
-				);
-
-			} catch (Throwable $contactStatusError) {
-				error_log(
-					"Could not mark company contact search as skipped: " .
-						$contactStatusError->getMessage()
-				);
-			}
-		}
-
-	} catch (Throwable $e) {
-		error_log(
-			"AI Sales company qualification failed: " .
-				$e->getMessage()
-		);
-
-
-		try {
-			$service->markQualificationFailed(
-				$salesCompanyId
-			);
-
-		} catch (Throwable $statusError) {
-			error_log(
-				"Could not mark company qualification as failed: " .
-					$statusError->getMessage()
-			);
-		}
-
-		throw $e;
-	}
+	$insufficient =
+		($qualification["outcome"] ?? null)
+		=== SalesQualificationService::OUTCOME_INSUFFICIENT;
 
 	$response = [
 		"success" => true,
-		"message" => "Company qualified successfully.",
+		"message" => $insufficient
+			? "Insufficient evidence to qualify this company yet."
+			: "Company qualified successfully.",
 		"data" =>
 			[
 				"sales_company_id" => $salesCompanyId,
 				"qualification" => $qualification,
-				"contact_search" => $contactSearch, 
-				"contacts_created" => count($createdContacts),
-				"lead" => $lead,
-				"conversation" => $conversation,
-				"outreach" => $outreach
+				"contact_search" => null,
+				"contacts_created" => 0,
+				"lead" => null,
+				"conversation" => null,
+				"outreach" => null
 			]
 	];
 

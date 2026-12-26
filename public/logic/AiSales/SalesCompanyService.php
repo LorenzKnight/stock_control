@@ -5,13 +5,17 @@ namespace App\AiSales;
 class SalesCompanyService
 {
 	private SalesCompanyRepository $repository;
+	private ?SalesContactRepository $contactRepository;
 
 
 	public function __construct(
-		SalesCompanyRepository $repository
+		SalesCompanyRepository $repository,
+		?SalesContactRepository $contactRepository = null
 	) {
 		$this->repository =
 			$repository;
+		$this->contactRepository =
+			$contactRepository;
 	}
 
 
@@ -35,12 +39,28 @@ class SalesCompanyService
 			return [];
 		}
 
+		$companies = array_values($result["data"]);
+		// One batch contact query for the whole list:
+		// snapshot staleness needs contacts, never N+1.
+		$contactsByCompany = $this->contactRepository === null
+			? []
+			: $this->contactRepository->findByCompanyIds(
+				array_map(
+					static fn (array $company): int =>
+						(int)($company["sales_company_id"] ?? 0),
+					$companies
+				)
+			);
 		return array_map(
-			fn (array $company): array =>
-				$this->enrichCompany($company),
-			array_values(
-				$result["data"]
-			)
+			fn (array $company): array => $this->enrichCompany(
+				$company,
+				$this->contactRepository === null
+					? null
+					: ($contactsByCompany[
+						(int)($company["sales_company_id"] ?? 0)
+					] ?? [])
+			),
+			$companies
 		);
 	}
 
@@ -97,8 +117,15 @@ class SalesCompanyService
 	 * an insufficient/failed run) is flagged stale while its
 	 * score and time are preserved.
 	 */
-	private function enrichCompany(array $company): array
+	private function enrichCompany(array $company, ?array $contacts = null): array
 	{
+		// Canonical staleness is computed on the raw stored
+		// row (the snapshot inputs), before read-side evidence
+		// reconciliation changes its shape.
+		$canonical = SalesQualificationService::staleness(
+			$company,
+			$contacts
+		);
 		$evidence = $company["research_evidence"] ?? null;
 		$wasString = is_string($evidence);
 		$decoded = $this->storedResearchEvidence($company);
@@ -119,13 +146,28 @@ class SalesCompanyService
 		$staleness = SalesResearchIdentity::qualificationStaleness(
 			$company
 		);
-		$company["qualification_stale"] = $staleness["stale"];
+		// Canonical snapshot staleness is the only verdict:
+		// missing snapshot / model mismatch already cover
+		// legacy scores, and a preliminary qualification on
+		// non-completed research is not stale by that fact.
+		$company["qualification_stale"] = $canonical["stale"];
+		$company["qualification_stale_reason"] =
+			$canonical["reason_code"];
 		$company["latest_research_at"] =
 			$staleness["latest_research_at"];
 		// Canonical presentation contract (additive; legacy
 		// keys above keep their shape for existing consumers).
+		// Pass the single canonical verdict (computed above
+		// from the raw stored row) into the view model so
+		// legacy fields, the view model and JavaScript all
+		// display the same result; it must not be recomputed
+		// against the reconciled evidence shape.
 		$company["research_view_model"] =
-			SalesResearchViewModel::fromCompany($company);
+			SalesResearchViewModel::fromCompany(
+				$company,
+				$contacts,
+				$canonical
+			);
 		return $company;
 	}
 
@@ -996,53 +1038,7 @@ class SalesCompanyService
 	}
 
 
-	/**
-	 * Restore the qualification status a deferred stage had
-	 * before it was marked QUALIFYING, so running out of
-	 * workflow budget never reads as a failed qualification.
-	 * Scores/reason are left exactly as they were.
-	 */
-	public function deferQualification(
-		int $salesCompanyId,
-		?string $previousStatus
-	): void {
-		$status =
-			strtoupper(
-				trim(
-					(string)$previousStatus
-				)
-			);
-
-		if (
-			!in_array(
-				$status,
-				[
-					"PENDING",
-					"COMPLETED",
-					"FAILED"
-				],
-				true
-			)
-		) {
-			$status = "PENDING";
-		}
-
-		$this->repository->updateQualification(
-			$salesCompanyId,
-			[
-				"qualification_status" =>
-					$status,
-
-				"updated_at" =>
-					date(
-						"Y-m-d H:i:s"
-					)
-			]
-		);
-	}
-
-
-	/** Contact-search counterpart of deferQualification(). */
+		/** Restore contact-search status after a deferred stage. */
 	public function deferContactSearch(
 		int $salesCompanyId,
 		?string $previousStatus
@@ -2026,131 +2022,6 @@ class SalesCompanyService
 
 				"ai_researched" =>
 					false,
-
-				"updated_at" =>
-					date(
-						"Y-m-d H:i:s"
-					)
-			]
-		);
-	}
-
-
-	public function markQualifying(
-		int $salesCompanyId
-	): void {
-		$this->repository->updateQualification(
-			$salesCompanyId,
-			[
-				"qualification_status" =>
-					"QUALIFYING",
-
-				"updated_at" =>
-					date(
-						"Y-m-d H:i:s"
-					)
-			]
-		);
-	}
-
-
-	public function completeQualification(
-		int $salesCompanyId,
-		array $qualification
-	): void {
-		$score =
-			(int)(
-				$qualification["score"] ?? -1
-			);
-
-		$level =
-			strtoupper(
-				trim(
-					(string)(
-						$qualification["level"] ?? ''
-					)
-				)
-			);
-
-		$reason =
-			trim(
-				(string)(
-					$qualification["reason"] ?? ''
-				)
-			);
-
-
-		if (
-			$score < 0 ||
-			$score > 100
-		) {
-			throw new \InvalidArgumentException(
-				"Invalid qualification score."
-			);
-		}
-
-		if (
-			!in_array(
-				$level,
-				[
-					"LOW",
-					"MEDIUM",
-					"HIGH"
-				],
-				true
-			)
-		) {
-			throw new \InvalidArgumentException(
-				"Invalid qualification level."
-			);
-		}
-
-		if ($reason === '') {
-			throw new \InvalidArgumentException(
-				"Qualification reason is required."
-			);
-		}
-
-
-		$qualifiedAt =
-			date(
-				"Y-m-d H:i:s"
-			);
-
-
-		$this->repository->updateQualification(
-			$salesCompanyId,
-			[
-				"qualification_score" =>
-					$score,
-
-				"qualification_level" =>
-					$level,
-
-				"qualification_reason" =>
-					$reason,
-
-				"qualification_status" =>
-					"COMPLETED",
-
-				"qualified_at" =>
-					$qualifiedAt,
-
-				"updated_at" =>
-					$qualifiedAt
-			]
-		);
-	}
-
-
-	public function markQualificationFailed(
-		int $salesCompanyId
-	): void {
-		$this->repository->updateQualification(
-			$salesCompanyId,
-			[
-				"qualification_status" =>
-					"FAILED",
 
 				"updated_at" =>
 					date(
