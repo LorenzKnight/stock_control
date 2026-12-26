@@ -1,0 +1,931 @@
+<?php
+
+namespace App\AiSales;
+
+/**
+ * Explicit, deterministic, evidence-based qualification.
+ *
+ * Replaces the old endpoint behaviour (research must be
+ * COMPLETED, external AI score, then automatic contact
+ * search / lead / outreach) for the explicit qualify
+ * action:
+ *
+ * - Scoring is the pure PHP SalesQualificationScorer; no
+ *   external AI call is made here.
+ * - Research does not need to be COMPLETED: a company
+ *   with identity/activity evidence can receive a
+ *   preliminary qualification, and the scorer's
+ *   INSUFFICIENT_EVIDENCE outcome is a distinct, valid
+ *   result (qualification_status 'INSUFFICIENT', the
+ *   21-char outcome name does not fit VARCHAR(20)).
+ * - Qualification only: this service never triggers
+ *   contact search, lead creation, conversations,
+ *   outreach or email.
+ * - Every attempt appends a sales_qualification_history
+ *   row in the same transaction as the company update.
+ *   An insufficient-evidence attempt keeps the historical
+ *   score/level/reason/qualified_at/dimension columns and
+ *   the snapshot that produced them; only
+ *   qualification_status, qualification_breakdown and
+ *   updated_at change, so a previous score is never
+ *   erased by a weaker later attempt.
+ * - Concurrency: persistence runs in one short
+ *   transaction holding a per-company advisory xact lock
+ *   (namespace 6957; 6955/6956 are conversations/drafts)
+ *   and re-verifies, under SELECT ... FOR UPDATE, that
+ *   the input fingerprint and the base qualification
+ *   token still match what was scored. If a concurrent
+ *   research/contact/qualification write landed in
+ *   between, the attempt rolls back and reloads/rescores
+ *   once; a second mismatch is a conflict error instead
+ *   of an older result overwriting a newer one. The
+ *   final UPDATE is additionally conditional on the base
+ *   qualified_at.
+ *
+ * Persistence uses the existing pg_* connection helper
+ * (global $sql / get_pg_connection()), the same way the
+ * job repositories do: SalesCompanyRepository has no
+ * column whitelist in updateQualification(), but its
+ * findById()/findAll() column lists do not include the
+ * migration-006 columns, and a multi-statement
+ * transaction with advisory lock cannot go through the
+ * select_from/update_table helpers. The optional
+ * $executor callable (SQL + params => list of assoc
+ * rows) exists for unit tests; production uses pg_*.
+ *
+ * The service owns its transaction: callers must not
+ * invoke qualify() inside an ambient transaction.
+ */
+class SalesQualificationService
+{
+	public const ADVISORY_LOCK_NAMESPACE = 6957;
+	public const STATUS_INSUFFICIENT = 'INSUFFICIENT';
+	public const OUTCOME_INSUFFICIENT = 'INSUFFICIENT_EVIDENCE';
+
+	private const MAX_ATTEMPTS = 2;
+
+	private SalesCompanyRepository $companyRepository;
+	private SalesContactRepository $contactRepository;
+
+	/** @var mixed pg connection, resolved lazily */
+	private $connection;
+
+	/** @var null|callable(string, array): array */
+	private $executor;
+
+	/** @var callable(array, array): array */
+	private $scorer;
+
+	/** @var callable(): string */
+	private $clock;
+
+	/**
+	 * @param mixed $connection pg connection or null
+	 * @param null|callable(string, array): array $executor
+	 * @param null|callable(array, array): array $scorer
+	 * @param null|callable(): string $clock
+	 */
+	public function __construct(
+		SalesCompanyRepository $companyRepository,
+		SalesContactRepository $contactRepository,
+		$connection = null,
+		?callable $executor = null,
+		?callable $scorer = null,
+		?callable $clock = null
+	) {
+		$this->companyRepository = $companyRepository;
+		$this->contactRepository = $contactRepository;
+		$this->connection = $connection;
+		$this->executor = $executor;
+		$this->scorer = $scorer
+			?? static fn (array $company, array $contacts): array =>
+				SalesQualificationScorer::score($company, $contacts);
+		$this->clock = $clock
+			?? static fn (): string => date('Y-m-d H:i:s');
+	}
+
+	/**
+	 * Qualify one company explicitly. Returns the
+	 * qualification payload (legacy score/level/reason
+	 * plus the three dimensions and breakdown).
+	 *
+	 * @throws \InvalidArgumentException invalid ids
+	 * @throws \RuntimeException company not found,
+	 *         scorer contract violation, or a concurrent
+	 *         change that survived one reload/retry
+	 */
+	public function qualify(int $salesCompanyId, int $userId): array
+	{
+		if ($salesCompanyId <= 0) {
+			throw new \InvalidArgumentException(
+				'Invalid sales company ID.'
+			);
+		}
+		if ($userId <= 0) {
+			throw new \InvalidArgumentException(
+				'Invalid user ID.'
+			);
+		}
+
+		for ($attempt = 1; $attempt <= self::MAX_ATTEMPTS; $attempt++) {
+			$company = $this->companyRepository->findById(
+				$salesCompanyId
+			);
+			if ($company === null) {
+				throw new \RuntimeException(
+					'Sales company not found.'
+				);
+			}
+
+			$contacts = $this->loadContacts($salesCompanyId);
+			$snapshot = self::snapshotFor($company, $contacts);
+
+			$qualifiedAt = ($this->clock)();
+			// Pin the scorer's freshness reference to the
+			// qualification time so the result is a pure
+			// function of the snapshot inputs.
+			$scoringCompany = $company;
+			$scoringCompany['scored_at'] = $qualifiedAt;
+			$result = $this->validateScorerResult(
+				($this->scorer)($scoringCompany, $contacts)
+			);
+			$snapshot['model_version'] = $result['model_version'];
+
+			$insufficient =
+				$result['outcome'] === self::OUTCOME_INSUFFICIENT;
+			$preliminary =
+				strtoupper((string)($company['research_status'] ?? ''))
+				!== 'COMPLETED';
+			$historicalScore = isset($company['qualification_score'])
+				&& $company['qualification_score'] !== null
+				&& $company['qualification_score'] !== ''
+				? (int)$company['qualification_score']
+				: null;
+			$preserved = $insufficient && $historicalScore !== null;
+
+			$breakdown = [
+				'model_version' => $result['model_version'],
+				'outcome' => $result['outcome'],
+				'reason_code' => $result['reason_code'],
+				'preliminary' => $preliminary,
+				'research_status' =>
+					$company['research_status'] ?? null,
+				'dimensions' => [
+					'business_fit' => $result['business_fit'],
+					'evidence_confidence' =>
+						$result['evidence_confidence'],
+					'contact_readiness' =>
+						$result['contact_readiness'],
+				],
+				'level' => $result['level'],
+				'raw_business_fit' => $result['raw_business_fit'],
+				'contributions' => $result['contributions'],
+				'flags' => $result['flags'],
+				'caps' => $result['caps'],
+				'preserved_historical' => $preserved,
+			];
+			$reason = $this->buildReason(
+				$result,
+				$preliminary,
+				$preserved
+			);
+			$historyId = $this->persist(
+				$salesCompanyId,
+				$userId,
+				$company,
+				$snapshot,
+				$result,
+				$breakdown,
+				$reason,
+				$qualifiedAt,
+				$insufficient
+			);
+
+			if ($historyId === null) {
+				// Inputs or the base qualification changed
+				// under us; reload and rescore once rather
+				// than overwrite the newer state.
+				continue;
+			}
+
+			return [
+				'score' => $preserved
+					? $historicalScore
+					: $result['business_fit'],
+				'level' => $preserved
+					? ($company['qualification_level'] ?? null)
+					: $result['level'],
+				'reason' => $reason,
+				'status' => $insufficient
+					? self::STATUS_INSUFFICIENT
+					: 'COMPLETED',
+				'outcome' => $result['outcome'],
+				'model_version' => $result['model_version'],
+				'business_fit' => $result['business_fit'],
+				'evidence_confidence' =>
+					$result['evidence_confidence'],
+				'contact_readiness' =>
+					$result['contact_readiness'],
+				'reason_code' => $result['reason_code'],
+				'raw_business_fit' => $result['raw_business_fit'],
+				'contributions' => $result['contributions'],
+				'flags' => $result['flags'],
+				'caps' => $result['caps'],
+				'breakdown' => $breakdown,
+				'snapshot' => $snapshot,
+				'preliminary' => $preliminary,
+				'preserved_historical' => $preserved,
+				'qualified_at' => $preserved
+					? ($company['qualified_at'] ?? null)
+					: $qualifiedAt,
+				'history_id' => $historyId,
+			];
+		}
+
+		throw new \RuntimeException(
+			'Company changed during qualification; please retry.'
+		);
+	}
+
+	/**
+	 * Fingerprint of the exact inputs a qualification is
+	 * computed from: research evidence hash, researched_at,
+	 * research status, identity fields and contact
+	 * ids/markers. The hash covers only those inputs (not
+	 * the base qualification token), so isStale() can
+	 * compare it against the current inputs later.
+	 */
+	public static function snapshotFor(
+		array $company,
+		array $contacts
+	): array {
+		$identity = [];
+		foreach ([
+			'company_name',
+			'verified_name',
+			'website',
+			'domain',
+			'country',
+			'country_code',
+			'city',
+			'industry',
+			'business_activity',
+			'identity_source',
+		] as $field) {
+			$value = $company[$field] ?? null;
+			$identity[$field] = $value === null
+				? null
+				: trim((string)$value);
+		}
+
+		$markers = [];
+		foreach (self::normalizeContacts($contacts) as $contact) {
+			$markers[] = self::contactMarker($contact);
+		}
+		usort(
+			$markers,
+			static fn (array $a, array $b): int =>
+				$a['sales_contact_id'] <=> $b['sales_contact_id']
+		);
+
+		$fingerprint = [
+			'research_evidence_hash' => self::evidenceHash(
+				$company['research_evidence'] ?? null
+			),
+			'researched_at' => isset($company['researched_at'])
+				&& $company['researched_at'] !== null
+				&& $company['researched_at'] !== ''
+				? (string)$company['researched_at']
+				: null,
+			'research_status' =>
+				$company['research_status'] ?? null,
+			'identity' => $identity,
+			'contacts' => $markers,
+		];
+
+		return $fingerprint + [
+			'version' => 1,
+			'hash' => hash(
+				'sha256',
+				self::canonicalJson($fingerprint)
+			),
+			'base_qualification' => [
+				'status' =>
+					$company['qualification_status'] ?? null,
+				'score' => isset($company['qualification_score'])
+					&& $company['qualification_score'] !== null
+					&& $company['qualification_score'] !== ''
+					? (int)$company['qualification_score']
+					: null,
+				'qualified_at' =>
+					$company['qualified_at'] ?? null,
+			],
+		];
+	}
+
+	/**
+	 * Whether the stored qualification no longer matches
+	 * the current research/identity/contact inputs (or was
+	 * never recorded with a snapshot, e.g. a historical
+	 * AI score). $company must carry
+	 * qualification_snapshot (array or JSON string),
+	 * qualification_score and qualified_at; callers using
+	 * SalesCompanyRepository::findById() do not get the
+	 * snapshot column yet, so such rows read as stale.
+	 */
+	public static function isStale(
+		array $company,
+		array $contacts
+	): bool {
+		$stored = $company['qualification_snapshot'] ?? null;
+		if (is_string($stored)) {
+			$stored = json_decode($stored, true);
+		}
+		if (!is_array($stored) || empty($stored['hash'])) {
+			return true;
+		}
+		if (
+			empty($company['qualified_at'])
+			|| !isset($company['qualification_score'])
+			|| $company['qualification_score'] === null
+			|| $company['qualification_score'] === ''
+		) {
+			return true;
+		}
+		if (
+			!empty($stored['model_version'])
+			&& !empty($company['qualification_model_version'])
+			&& $stored['model_version']
+				!== $company['qualification_model_version']
+		) {
+			return true;
+		}
+
+		$current = self::snapshotFor($company, $contacts);
+
+		return !hash_equals(
+			(string)$stored['hash'],
+			$current['hash']
+		);
+	}
+
+	private function loadContacts(int $salesCompanyId): array
+	{
+		$result = $this->contactRepository->findByCompanyId(
+			$salesCompanyId
+		);
+
+		return self::normalizeContacts($result);
+	}
+
+	/**
+	 * Accept either a plain contact list or the
+	 * select_from envelope {success, data} that
+	 * SalesContactRepository::findByCompanyId() returns.
+	 */
+	private static function normalizeContacts(array $contacts): array
+	{
+		if (
+			array_key_exists('success', $contacts)
+			&& array_key_exists('data', $contacts)
+		) {
+			if (empty($contacts['success']) || !is_array($contacts['data'])) {
+				return [];
+			}
+			$contacts = $contacts['data'];
+		}
+
+		return array_values(array_filter(
+			$contacts,
+			static fn ($contact): bool => is_array($contact)
+		));
+	}
+
+	private static function contactMarker(array $contact): array
+	{
+		$relevant = [];
+		foreach ([
+			'email',
+			'phone',
+			'whatsapp',
+			'contact_form_url',
+			'contact_type',
+			'department',
+			'job_title',
+			'verification_status',
+			'channel_provenance',
+		] as $field) {
+			$value = $contact[$field] ?? null;
+			if ($field === 'channel_provenance' && is_string($value)) {
+				$decoded = json_decode($value, true);
+				$value = json_last_error() === JSON_ERROR_NONE
+					? $decoded
+					: trim($value);
+			}
+			$relevant[$field] = is_string($value)
+				? trim($value)
+				: $value;
+		}
+		foreach (['confidence_score', 'relevance_score'] as $field) {
+			$value = $contact[$field] ?? null;
+			$relevant[$field] = $value === null || $value === ''
+				? null
+				: (int)$value;
+		}
+
+		return [
+			'sales_contact_id' =>
+				(int)($contact['sales_contact_id'] ?? 0),
+			'updated_at' => isset($contact['updated_at'])
+				&& $contact['updated_at'] !== null
+				&& $contact['updated_at'] !== ''
+				? (string)$contact['updated_at']
+				: null,
+			'is_primary' => self::toBool(
+				$contact['is_primary'] ?? false
+			),
+			'do_not_contact' => self::toBool(
+				$contact['do_not_contact'] ?? false
+			),
+			// Hash of the scored fields, so an edit that
+			// forgets to bump updated_at still goes stale.
+			'fields_hash' => hash(
+				'sha256',
+				self::canonicalJson($relevant)
+			),
+		];
+	}
+
+	private static function toBool($value): bool
+	{
+		if (is_bool($value)) {
+			return $value;
+		}
+		if (is_int($value)) {
+			return $value !== 0;
+		}
+
+		return in_array(
+			strtolower(trim((string)$value)),
+			['t', 'true', '1', 'yes'],
+			true
+		);
+	}
+
+	private static function evidenceHash($evidence): ?string
+	{
+		if ($evidence === null || $evidence === '') {
+			return null;
+		}
+		if (is_string($evidence)) {
+			$decoded = json_decode($evidence, true);
+			$evidence = json_last_error() === JSON_ERROR_NONE
+				? $decoded
+				: trim($evidence);
+		}
+
+		return hash('sha256', self::canonicalJson($evidence));
+	}
+
+	private static function canonicalJson($value): string
+	{
+		$json = json_encode(
+			self::canonicalize($value),
+			JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+		);
+
+		return $json === false ? 'null' : $json;
+	}
+
+	private static function canonicalize($value)
+	{
+		if (!is_array($value)) {
+			return $value;
+		}
+		$isList = array_is_list($value);
+		foreach ($value as $key => $item) {
+			$value[$key] = self::canonicalize($item);
+		}
+		if (!$isList) {
+			ksort($value);
+		}
+
+		return $value;
+	}
+
+	private function validateScorerResult($result): array
+	{
+		if (!is_array($result)) {
+			throw new \RuntimeException(
+				'Invalid qualification scorer result.'
+			);
+		}
+
+		$modelVersion = trim((string)($result['model_version'] ?? ''));
+		$outcome = strtoupper(trim((string)($result['outcome'] ?? '')));
+		if ($modelVersion === '' || $outcome === '') {
+			throw new \RuntimeException(
+				'Invalid qualification scorer result.'
+			);
+		}
+		$insufficient = $outcome === self::OUTCOME_INSUFFICIENT;
+
+		$dimensions = [];
+		foreach ([
+			'business_fit',
+			'evidence_confidence',
+			'contact_readiness',
+		] as $field) {
+			$value = $result[$field] ?? null;
+			if ($value === null) {
+				if (!$insufficient) {
+					throw new \RuntimeException(
+						'Invalid qualification scorer result.'
+					);
+				}
+				$dimensions[$field] = null;
+				continue;
+			}
+			if (!is_numeric($value) || (int)$value != $value) {
+				throw new \RuntimeException(
+					'Invalid qualification scorer result.'
+				);
+			}
+			$value = (int)$value;
+			if ($value < 0 || $value > 100) {
+				throw new \RuntimeException(
+					'Invalid qualification scorer result.'
+				);
+			}
+			$dimensions[$field] = $value;
+		}
+
+		$level = $result['level'] ?? null;
+		$level = $level === null
+			? null
+			: strtoupper(trim((string)$level));
+		if ($level === '') {
+			$level = null;
+		}
+		if (
+			($level === null && !$insufficient)
+			|| ($level !== null && !in_array(
+				$level,
+				['LOW', 'MEDIUM', 'HIGH'],
+				true
+			))
+		) {
+			throw new \RuntimeException(
+				'Invalid qualification scorer result.'
+			);
+		}
+
+		foreach (['contributions', 'flags', 'caps'] as $field) {
+			if (
+				isset($result[$field])
+				&& !is_array($result[$field])
+			) {
+				throw new \RuntimeException(
+					'Invalid qualification scorer result.'
+				);
+			}
+		}
+
+		return [
+			'model_version' => $modelVersion,
+			'outcome' => $outcome,
+			'business_fit' => $dimensions['business_fit'],
+			'evidence_confidence' =>
+				$dimensions['evidence_confidence'],
+			'contact_readiness' =>
+				$dimensions['contact_readiness'],
+			'level' => $level,
+			'raw_business_fit' => isset($result['raw_business_fit'])
+				&& is_numeric($result['raw_business_fit'])
+				? (int)$result['raw_business_fit']
+				: null,
+			'reason_code' => trim(
+				(string)($result['reason_code'] ?? '')
+			),
+			'contributions' => $result['contributions'] ?? [],
+			'flags' => $result['flags'] ?? [],
+			'caps' => $result['caps'] ?? [],
+		];
+	}
+
+	private function buildReason(
+		array $result,
+		bool $preliminary,
+		bool $preserved
+	): string {
+		$code = $result['reason_code'] !== ''
+			? $result['reason_code']
+			: 'UNSPECIFIED';
+
+		if ($result['outcome'] === self::OUTCOME_INSUFFICIENT) {
+			$reason = 'Insufficient evidence to qualify this '
+				. 'company yet (reason code: ' . $code . ').';
+			if ($preserved) {
+				$reason .= ' The previous qualification is '
+					. 'preserved as historical.';
+			}
+
+			return $reason;
+		}
+
+		$reason = sprintf(
+			'Business fit %d/100, evidence confidence %d/100, '
+				. 'contact readiness %d/100; level %s '
+				. '(reason code: %s).',
+			$result['business_fit'],
+			$result['evidence_confidence'],
+			$result['contact_readiness'],
+			$result['level'],
+			$code
+		);
+		if ($preliminary) {
+			$reason .= ' Preliminary qualification: research '
+				. 'is not fully verified yet.';
+		}
+
+		return $reason;
+	}
+
+	/**
+	 * Persist history + company update in one transaction.
+	 * Returns the history id, or null when the locked row
+	 * no longer matches the scored inputs/base token and
+	 * the caller should reload and rescore.
+	 */
+	private function persist(
+		int $salesCompanyId,
+		int $userId,
+		array $company,
+		array $snapshot,
+		array $result,
+		array $breakdown,
+		string $reason,
+		string $qualifiedAt,
+		bool $insufficient
+	): ?int {
+		$inTransaction = false;
+		try {
+			$this->exec('BEGIN', []);
+			$inTransaction = true;
+
+			$this->exec(
+				'SELECT pg_advisory_xact_lock($1, $2)',
+				[self::ADVISORY_LOCK_NAMESPACE, $salesCompanyId]
+			);
+
+			$rows = $this->exec(
+				'SELECT sales_company_id, company_name, '
+				. 'verified_name, website, domain, country, '
+				. 'country_code, city, industry, '
+				. 'business_activity, identity_source, '
+				. 'research_status, research_evidence, '
+				. 'researched_at, qualification_status, '
+				. 'qualification_score, qualification_level, '
+				. 'qualified_at '
+				. 'FROM sales_companies '
+				. 'WHERE sales_company_id = $1 FOR UPDATE',
+				[$salesCompanyId]
+			);
+			if ($rows === []) {
+				$this->exec('ROLLBACK', []);
+				$inTransaction = false;
+				throw new \RuntimeException(
+					'Sales company not found.'
+				);
+			}
+			$current = $rows[0];
+
+			$contactRows = $this->exec(
+				'SELECT sales_contact_id, email, phone, '
+				. 'whatsapp, contact_form_url, contact_type, '
+				. 'department, job_title, verification_status, '
+				. 'channel_provenance, confidence_score, '
+				. 'relevance_score, is_primary, '
+				. 'do_not_contact, updated_at '
+				. 'FROM sales_contacts '
+				. 'WHERE sales_company_id = $1',
+				[$salesCompanyId]
+			);
+
+			$currentSnapshot = self::snapshotFor(
+				$current,
+				$contactRows
+			);
+			$base = $snapshot['base_qualification'];
+			$tokenMatches =
+				self::nullableString($current['qualified_at'] ?? null)
+					=== self::nullableString($base['qualified_at'])
+				&& self::nullableInt(
+					$current['qualification_score'] ?? null
+				) === $base['score']
+				&& self::nullableString(
+					$current['qualification_status'] ?? null
+				) === self::nullableString($base['status']);
+
+			if (
+				!$tokenMatches
+				|| !hash_equals(
+					$snapshot['hash'],
+					$currentSnapshot['hash']
+				)
+			) {
+				$this->exec('ROLLBACK', []);
+				$inTransaction = false;
+
+				return null;
+			}
+
+			$historyRows = $this->exec(
+				'INSERT INTO sales_qualification_history ('
+				. 'sales_company_id, qualified_by, '
+				. 'model_version, outcome, business_fit, '
+				. 'evidence_confidence, contact_readiness, '
+				. 'level, reason_code, reason, breakdown, '
+				. 'snapshot, qualified_at) VALUES ('
+				. '$1, $2, $3, $4, $5, $6, $7, $8, $9, '
+				. '$10, $11::jsonb, $12::jsonb, '
+				. '$13::timestamptz) '
+				. 'RETURNING sales_qualification_history_id',
+				[
+					$salesCompanyId,
+					$userId,
+					$result['model_version'],
+					$result['outcome'],
+					$result['business_fit'],
+					$result['evidence_confidence'],
+					$result['contact_readiness'],
+					$result['level'],
+					$result['reason_code'] !== ''
+						? $result['reason_code']
+						: null,
+					$reason,
+					self::canonicalJson($breakdown),
+					self::canonicalJson($snapshot),
+					$qualifiedAt,
+				]
+			);
+			if ($historyRows === []) {
+				throw new \RuntimeException(
+					'Could not record qualification history.'
+				);
+			}
+			$historyId = (int)(
+				$historyRows[0]['sales_qualification_history_id']
+				?? 0
+			);
+
+			if ($insufficient) {
+				// Preserve the historical score, level,
+				// reason, qualified_at, dimensions and
+				// snapshot; only the latest-attempt status
+				// and breakdown move.
+				$updated = $this->exec(
+					'UPDATE sales_companies SET '
+					. 'qualification_status = $2, '
+					. 'qualification_breakdown = $3::jsonb, '
+					. 'updated_at = $4::timestamp '
+					. 'WHERE sales_company_id = $1 '
+					. 'AND qualified_at IS NOT DISTINCT FROM '
+					. '$5::timestamp '
+					. 'RETURNING sales_company_id',
+					[
+						$salesCompanyId,
+						self::STATUS_INSUFFICIENT,
+						self::canonicalJson($breakdown),
+						$qualifiedAt,
+						$base['qualified_at'],
+					]
+				);
+			} else {
+				$updated = $this->exec(
+					'UPDATE sales_companies SET '
+					. 'qualification_status = $2, '
+					. 'qualification_score = $3, '
+					. 'qualification_level = $4, '
+					. 'qualification_reason = $5, '
+					. 'qualified_at = $6::timestamp, '
+					. 'qualification_model_version = $7, '
+					. 'business_fit_score = $8, '
+					. 'evidence_confidence_score = $9, '
+					. 'contact_readiness_score = $10, '
+					. 'qualification_breakdown = $11::jsonb, '
+					. 'qualification_snapshot = $12::jsonb, '
+					. 'updated_at = $13::timestamp '
+					. 'WHERE sales_company_id = $1 '
+					. 'AND qualified_at IS NOT DISTINCT FROM '
+					. '$14::timestamp '
+					. 'RETURNING sales_company_id',
+					[
+						$salesCompanyId,
+						'COMPLETED',
+						$result['business_fit'],
+						$result['level'],
+						$reason,
+						$qualifiedAt,
+						$result['model_version'],
+						$result['business_fit'],
+						$result['evidence_confidence'],
+						$result['contact_readiness'],
+						self::canonicalJson($breakdown),
+						self::canonicalJson($snapshot),
+						$qualifiedAt,
+						$base['qualified_at'],
+					]
+				);
+			}
+
+			if ($updated === []) {
+				$this->exec('ROLLBACK', []);
+				$inTransaction = false;
+
+				return null;
+			}
+
+			$this->exec('COMMIT', []);
+			$inTransaction = false;
+
+			return $historyId;
+		} catch (\Throwable $e) {
+			if ($inTransaction) {
+				try {
+					$this->exec('ROLLBACK', []);
+				} catch (\Throwable $rollbackError) {
+					error_log(
+						'AI Sales qualification rollback failed: '
+						. $rollbackError->getMessage()
+					);
+				}
+			}
+			throw $e;
+		}
+	}
+
+	private static function nullableString($value): ?string
+	{
+		return $value === null || $value === ''
+			? null
+			: (string)$value;
+	}
+
+	private static function nullableInt($value): ?int
+	{
+		return $value === null || $value === ''
+			? null
+			: (int)$value;
+	}
+
+	/**
+	 * Run one statement and return its rows as a list of
+	 * assoc arrays (empty for statements without a result
+	 * set). Throws on failure; the caller rolls back.
+	 */
+	private function exec(string $sql, array $params): array
+	{
+		if ($this->executor !== null) {
+			$rows = ($this->executor)($sql, $params);
+			if (!is_array($rows)) {
+				throw new \RuntimeException(
+					'Qualification query failed.'
+				);
+			}
+
+			return array_values($rows);
+		}
+
+		$connection = $this->connection();
+		$result = $params === []
+			? pg_query($connection, $sql)
+			: pg_query_params($connection, $sql, $params);
+		if ($result === false) {
+			throw new \RuntimeException(
+				'Qualification query failed: '
+				. pg_last_error($connection)
+			);
+		}
+		if (pg_num_fields($result) === 0) {
+			return [];
+		}
+		$rows = pg_fetch_all($result);
+
+		return $rows === false ? [] : $rows;
+	}
+
+	private function connection()
+	{
+		if ($this->connection !== null) {
+			return $this->connection;
+		}
+		global $sql;
+		if (!$sql) {
+			$sql = \get_pg_connection();
+		}
+		$this->connection = $sql;
+
+		return $this->connection;
+	}
+}

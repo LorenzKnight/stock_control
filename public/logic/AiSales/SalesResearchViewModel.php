@@ -235,6 +235,10 @@ final class SalesResearchViewModel
 				'qualified_at' => self::nullableString(
 					$company['qualified_at'] ?? null
 				),
+				'business_fit' => is_numeric($company['business_fit_score'] ?? null) ? $company['business_fit_score'] + 0 : null,
+				'evidence_confidence' => is_numeric($company['evidence_confidence_score'] ?? null) ? $company['evidence_confidence_score'] + 0 : null,
+				'contact_readiness' => is_numeric($company['contact_readiness_score'] ?? null) ? $company['contact_readiness_score'] + 0 : null,
+				'model_version' => self::nullableString($company['qualification_model_version'] ?? null),
 				'stale' => $staleness['stale'],
 				'latest_research_at' =>
 					$staleness['latest_research_at']

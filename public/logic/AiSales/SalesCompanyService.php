@@ -119,7 +119,18 @@ class SalesCompanyService
 		$staleness = SalesResearchIdentity::qualificationStaleness(
 			$company
 		);
-		$company["qualification_stale"] = $staleness["stale"];
+		$company["qualification_stale"] = $staleness["stale"]
+			|| (
+				!empty($company["qualified_at"])
+				&& !empty($company["contact_searched_at"])
+				&& strtotime((string)$company["contact_searched_at"])
+					> strtotime((string)$company["qualified_at"])
+			)
+			|| (
+				!empty($company["qualification_model_version"])
+				&& $company["qualification_model_version"]
+					!== SalesQualificationScorer::MODEL_VERSION
+			);
 		$company["latest_research_at"] =
 			$staleness["latest_research_at"];
 		// Canonical presentation contract (additive; legacy

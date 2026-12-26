@@ -1615,8 +1615,10 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 			researchViewModel(company).qualification || {};
 		return {
 			stale: qualification.stale === true
-				&& company.qualification_score !== null
-				&& company.qualification_score !== undefined,
+				&& ((company.qualification_score !== null
+					&& company.qualification_score !== undefined)
+					|| (company.business_fit_score !== null
+						&& company.business_fit_score !== undefined)),
 			latest: qualification.latest_research_at
 				|| company.latest_research_at
 				|| null
@@ -4004,7 +4006,8 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 	// the generic bubble-success/warning palette) so the
 	// screenshot contract holds in every state — COMPLETED
 	// green, STALE amber, PROCESSING blue, FAILED red,
-	// PENDING/WAITING neutral — with AA contrast in CSS.
+	// INSUFFICIENT purple, PENDING/WAITING neutral — with
+	// AA contrast in CSS.
 	function qualificationStatusBadge(state, label) {
 		return `<span class="bubble ai-sales-qualification-status ai-sales-qualification-status--${state}">${escapeHtml(label)}</span>`;
 	}
@@ -4036,6 +4039,292 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 			? normalized.toLowerCase()
 			: 'unknown';
 		return `<span class="bubble ai-sales-qualification-level-badge ai-sales-qualification-level-badge--${state}">${escapeHtml(qualificationLevelLabel(level) || '-')}</span>`;
+	}
+
+	// Evidence-based qualification payload: the primary
+	// Score is the business fit; evidence confidence and
+	// contact readiness are supplementary indicators, and
+	// qualification_breakdown carries the per-criterion
+	// contributions (array or JSON string) behind them.
+	// Missing values stay missing — never rendered as 0,
+	// so an unscored company cannot look like a poor fit.
+	function qualificationNumber(value) {
+		if (
+			value === null ||
+			value === undefined ||
+			value === ''
+		) {
+			return null;
+		}
+		const number = Number(value);
+		return Number.isFinite(number) ? number : null;
+	}
+
+	function qualificationScoreText(value) {
+		const number = qualificationNumber(value);
+		return number === null
+			? '-'
+			: String(Math.round(number * 100) / 100);
+	}
+
+	function qualificationBreakdown(company) {
+		let raw = company.qualification_breakdown;
+		if (typeof raw === 'string') {
+			try {
+				raw = JSON.parse(raw);
+			} catch (error) {
+				return [];
+			}
+		}
+		if (
+			raw &&
+			!Array.isArray(raw) &&
+			Array.isArray(raw.contributions)
+		) {
+			raw = raw.contributions;
+		}
+		if (!Array.isArray(raw)) {
+			return [];
+		}
+		return raw.filter(item =>
+			item &&
+			typeof item === 'object' &&
+			!Array.isArray(item)
+		);
+	}
+
+	// Compact supplementary indicators under the approved
+	// summary cards; only dimensions actually scored are
+	// shown, smaller than the primary Score/Qualification.
+	function renderQualificationIndicators(company, stale) {
+		const indicators = [
+			[
+				'evidence_confidence',
+				'Evidence confidence',
+				company.evidence_confidence_score
+			],
+			[
+				'contact_readiness',
+				'Contact readiness',
+				company.contact_readiness_score
+			]
+		].filter(([, , value]) =>
+			qualificationNumber(value) !== null
+		);
+		if (indicators.length === 0) {
+			return '';
+		}
+		return `
+			<div class="ai-sales-qualification-indicators${stale ? ' ai-sales-qualification-indicators--stale' : ''}">
+				${indicators.map(([key, label, value]) => `
+					<div class="ai-sales-qualification-indicator">
+						<span>${escapeHtml(researchTr(key, label))}</span>
+						<strong>${escapeHtml(qualificationScoreText(value))}<small> / 100</small></strong>
+					</div>`).join('')}
+			</div>`;
+	}
+
+	function qualificationContributionSources(item) {
+		let urls = item.source_urls;
+		if (typeof urls === 'string') {
+			try {
+				const parsed = JSON.parse(urls);
+				urls = Array.isArray(parsed)
+					? parsed
+					: [urls];
+			} catch (error) {
+				urls = [urls];
+			}
+		}
+		if (!Array.isArray(urls)) {
+			return '';
+		}
+		const items = urls
+			.map(url => String(url ?? '').trim())
+			.filter(Boolean)
+			.map(url => {
+				const safeUrl = safeResearchSourceUrl(url);
+				if (!safeUrl) {
+					// Never link an unsafe scheme; the raw
+					// value stays visible only as text.
+					return `<li><span class="ai-sales-qualification-source-text">${escapeHtml(url)}</span></li>`;
+				}
+				const label = researchSourceDomain(safeUrl) ||
+					researchTr('open_source', 'Open source');
+				return `<li><a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(url)}">${escapeHtml(label)}</a></li>`;
+			});
+		if (items.length === 0) {
+			return '';
+		}
+		return `
+			<div class="ai-sales-qualification-sources">
+				<span>${escapeHtml(researchTr('sources_evidence', 'Sources & evidence'))}</span>
+				<ul>${items.join('')}</ul>
+			</div>`;
+	}
+
+	// Localized enum label with a sentence-case fallback
+	// for backend codes without a translation yet.
+	function qualificationEnumLabel(prefix, value) {
+		const label = aiSalesEnumLabel(prefix, value);
+		return label.charAt(0).toUpperCase() + label.slice(1);
+	}
+
+	function renderQualificationContribution(item) {
+		const criterion = String(item.criterion || '').trim();
+		const points = qualificationNumber(item.points);
+		const rawMaxPoints =
+			qualificationNumber(item.max_points);
+		// Penalty/adjustment contributions carry no max;
+		// "-5 / 0" would misread as a failed criterion.
+		const maxPoints = rawMaxPoints !== null &&
+			rawMaxPoints > 0
+			? rawMaxPoints
+			: null;
+		const pointsText = points === null
+			? '-'
+			: qualificationScoreText(points);
+		const pointsLabel = maxPoints === null
+			? pointsText
+			: `${pointsText} / ${qualificationScoreText(maxPoints)}`;
+		const pointsAria = maxPoints === null
+			? pointsText
+			: researchTr(
+				'qualification_points_of',
+				'{points} of {max} points'
+			)
+				.replace('{points}', pointsText)
+				.replace(
+					'{max}',
+					qualificationScoreText(maxPoints)
+				);
+		const evidence = (Array.isArray(item.evidence)
+			? item.evidence
+			: [item.evidence])
+			.map(value =>
+				typeof value === 'string'
+					? value.trim()
+					: ''
+			)
+			.filter(Boolean);
+		const verification = String(
+			item.verification_status || ''
+		).trim();
+		const verificationClass = verification
+			.toLowerCase()
+			.replace(/[^a-z0-9_-]+/g, '_');
+		const reasonCode = String(
+			item.reason_code || ''
+		).trim();
+		return `
+			<li class="ai-sales-qualification-contribution">
+				<div class="ai-sales-qualification-contribution-head">
+					<span class="ai-sales-qualification-criterion">${escapeHtml(criterion ? qualificationEnumLabel('qualification_criterion_', criterion) : '-')}</span>
+					<span class="ai-sales-qualification-points" aria-label="${escapeHtml(pointsAria)}">${escapeHtml(pointsLabel)}</span>
+				</div>
+				${evidence.map(text => `<p class="ai-sales-qualification-evidence"><strong>${escapeHtml(researchTr('qualification_evidence', 'Evidence'))}</strong> ${escapeHtml(text)}</p>`).join('')}
+				${verification || reasonCode ? `
+					<div class="ai-sales-qualification-contribution-meta">
+						${verification ? `<span class="ai-sales-qualification-verification ai-sales-qualification-verification--${escapeHtml(verificationClass)}">${escapeHtml(qualificationEnumLabel('qualification_verification_', verification))}</span>` : ''}
+						${reasonCode ? `<span class="ai-sales-qualification-reason-code">${escapeHtml(qualificationEnumLabel('qualification_reason_code_', reasonCode))}</span>` : ''}
+					</div>` : ''}
+				${qualificationContributionSources(item)}
+			</li>`;
+	}
+
+	// Collapsible scoring breakdown grouped by dimension,
+	// in payload order, with per-dimension point totals.
+	function renderQualificationBreakdown(company) {
+		const contributions =
+			qualificationBreakdown(company);
+		if (contributions.length === 0) {
+			return '';
+		}
+		const groups = new Map();
+		for (const item of contributions) {
+			const dimension =
+				String(item.dimension || '').trim() ||
+				'general';
+			if (!groups.has(dimension)) {
+				groups.set(dimension, []);
+			}
+			groups.get(dimension).push(item);
+		}
+		const groupsHtml = [...groups.entries()]
+			.map(([dimension, items]) => {
+				let points = 0;
+				let maxPoints = 0;
+				let hasPoints = false;
+				let hasMax = false;
+				for (const item of items) {
+					const itemPoints =
+						qualificationNumber(item.points);
+					const itemMax =
+						qualificationNumber(item.max_points);
+					if (itemPoints !== null) {
+						points += itemPoints;
+						hasPoints = true;
+					}
+					if (itemMax !== null) {
+						maxPoints += itemMax;
+						hasMax = true;
+					}
+				}
+				const total = hasPoints
+					? qualificationScoreText(points) +
+						(hasMax
+							? ` / ${qualificationScoreText(maxPoints)}`
+							: '')
+					: '';
+				return `
+					<div class="ai-sales-qualification-dimension">
+						<div class="ai-sales-qualification-dimension-head">
+							<h4>${escapeHtml(qualificationEnumLabel('qualification_dimension_', dimension))}</h4>
+							${total ? `<span class="ai-sales-qualification-points">${escapeHtml(total)}</span>` : ''}
+						</div>
+						<ul class="ai-sales-qualification-contributions">
+							${items.map(renderQualificationContribution).join('')}
+						</ul>
+					</div>`;
+			})
+			.join('');
+		return `
+			<details class="ai-sales-qualification-breakdown">
+				<summary>${escapeHtml(researchTr('qualification_breakdown', 'Scoring breakdown'))}</summary>
+				<div class="ai-sales-qualification-breakdown-body">
+					${groupsHtml}
+				</div>
+			</details>`;
+	}
+
+	// Explicit qualify action; the existing details-view
+	// handler binds [data-qualify-company-id].
+	function renderQualifyButton(company, key, fallback) {
+		const companyId =
+			Number(company.sales_company_id);
+		if (
+			!Number.isFinite(companyId) ||
+			companyId <= 0
+		) {
+			return '';
+		}
+		return `
+			<div class="ai-sales-research-actions ai-sales-qualification-actions">
+				<button type="button" class="ai-sales-research-btn ai-sales-research-btn--primary button-style-agree" data-qualify-company-id="${companyId}">
+					${researchIcon('refresh')}
+					<span>${escapeHtml(researchTr(key, fallback))}</span>
+				</button>
+			</div>`;
+	}
+
+	function renderQualificationModelVersion(company) {
+		const version = String(
+			company.qualification_model_version ?? ''
+		).trim();
+		if (!version) {
+			return '';
+		}
+		return `<p class="ai-sales-qualification-date ai-sales-qualification-model">${escapeHtml(researchTr('qualification_model_version', 'Model version'))}: ${escapeHtml(version)}</p>`;
 	}
 
 	// Company Qualification card, per Lorenz's screenshot:
@@ -4072,12 +4361,16 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 			>
 				${body}
 			</section>`;
-		const scoreText = () => {
-			const score = Number(company.qualification_score);
-			return Number.isFinite(score)
-				? String(Math.round(score * 100) / 100)
-				: '-';
-		};
+		// Primary Score is the business fit; legacy rows
+		// without it fall back to qualification_score.
+		const scoreText = () =>
+			qualificationScoreText(
+				qualificationNumber(
+					company.business_fit_score
+				) !== null
+					? company.business_fit_score
+					: company.qualification_score
+			);
 		// The two equal soft-neutral summary cards.
 		const summaryCards = stale => `
 			<div class="ai-sales-qualification-summary${stale ? ' ai-sales-qualification-summary--stale' : ''}">
@@ -4115,15 +4408,43 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 			return shell('stale', `
 				${header(qualificationStatusBadge('stale', researchTr('qualification_stale_badge', 'STALE')))}
 				${summaryCards(true)}
+				${renderQualificationIndicators(company, true)}
 				${reasonPanel(
 					researchTr('qualification_reason', 'Reason'),
 					`${researchTr('qualification_stale', 'Historical score — stale, not current.')} ${reason}`
 				)}
-				${extra || ''}
+				${renderQualificationBreakdown(company)}
+				${extra || renderQualifyButton(company, 'requalify_company', 'Re-qualify')}
 				${dateLine()}
+				${renderQualificationModelVersion(company)}
 				${staleness.latest ? `<p class="ai-sales-qualification-date">${escapeHtml(researchTr('researched_at', 'Researched'))}: ${escapeHtml(staleness.latest)}</p>` : ''}
 			`);
 		};
+
+		// Insufficient evidence is its own outcome, never a
+		// poor fit: no Score/Qualification summary is shown,
+		// only the supplementary indicators and breakdown
+		// that explain what is missing.  A stale previous
+		// score still wins above, kept as historical.
+		if (
+			(status === 'INSUFFICIENT' ||
+				status === 'INSUFFICIENT_EVIDENCE') &&
+			!staleness.stale
+		) {
+			return shell('insufficient', `
+				${header(qualificationStatusBadge('insufficient', researchTr('status_insufficient', 'INSUFFICIENT')))}
+				<p class="ai-sales-qualification-message">${escapeHtml(researchTr('qualification_insufficient_message', 'Not enough verified evidence to score this company reliably yet. This does not mean it is a poor fit.'))}</p>
+				${renderQualificationIndicators(company, false)}
+				${company.qualification_reason ? reasonPanel(
+					researchTr('qualification_reason', 'Reason'),
+					company.qualification_reason
+				) : ''}
+				${renderQualificationBreakdown(company)}
+				${renderQualifyButton(company, 'requalify_company', 'Re-qualify')}
+				${dateLine()}
+				${renderQualificationModelVersion(company)}
+			`);
+		}
 
 		if (researchStatus !== 'COMPLETED') {
 			if (staleness.stale) {
@@ -4154,13 +4475,11 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 		}
 
 		if (status === 'FAILED') {
-			const retry = `
-				<div class="ai-sales-research-actions">
-					<button type="button" class="ai-sales-research-btn ai-sales-research-btn--primary button-style-agree" data-qualify-company-id="${Number(company.sales_company_id)}">
-						${researchIcon('refresh')}
-						<span>${escapeHtml(researchTr('retry_qualification', 'Retry qualification'))}</span>
-					</button>
-				</div>`;
+			const retry = renderQualifyButton(
+				company,
+				'retry_qualification',
+				'Retry qualification'
+			);
 			if (staleness.stale) {
 				return staleShell(retry);
 			}
@@ -4175,13 +4494,20 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 			`);
 		}
 
-		if (status === 'PENDING') {
+		if (status === 'PENDING' || status === 'WAITING') {
 			if (staleness.stale) {
 				return staleShell();
 			}
-			return shell('pending', `
-				${header(qualificationStatusBadge('pending', researchTr('status_pending', 'PENDING')))}
+			const waiting = status === 'WAITING';
+			return shell(waiting ? 'waiting' : 'pending', `
+				${header(qualificationStatusBadge(
+					waiting ? 'waiting' : 'pending',
+					waiting
+						? researchTr('status_waiting', 'WAITING')
+						: researchTr('status_pending', 'PENDING')
+				))}
 				<p class="ai-sales-qualification-message">${escapeHtml(researchTr('qualification_waiting', 'Waiting for automatic qualification.'))}</p>
+				${renderQualifyButton(company, 'qualify_company', 'Qualify')}
 			`);
 		}
 
@@ -4192,11 +4518,15 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 		return shell('completed', `
 			${header(qualificationStatusBadge('completed', researchTr('status_completed', 'COMPLETED')))}
 			${summaryCards(false)}
+			${renderQualificationIndicators(company, false)}
 			${company.qualification_reason ? reasonPanel(
 				researchTr('qualification_reason', 'Reason'),
 				company.qualification_reason
 			) : ''}
+			${renderQualificationBreakdown(company)}
+			${renderQualifyButton(company, 'requalify_company', 'Re-qualify')}
 			${dateLine()}
+			${renderQualificationModelVersion(company)}
 		`);
 	}
 
