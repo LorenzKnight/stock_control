@@ -207,6 +207,7 @@ final class SalesQualificationScorer
 			return [];
 		}
 		$entries = [];
+		$allVerified = [];
 		foreach ($raw as $key => $entry) {
 			if (is_string($entry)) {
 				$entry = ["value" => $entry];
@@ -231,6 +232,15 @@ final class SalesQualificationScorer
 			if ($value === "" || self::isUnknownStatement($value)) {
 				$status = "unknown";
 				$value = "";
+			}
+			if ($status === "verified" && $value !== "") {
+				// Keep every verified value (not only the
+				// winning entry) so genuine conflicts stay
+				// detectable with their own sources.
+				$allVerified[$field][] = [
+					"value" => $value,
+					"source_urls" => self::entrySourceUrls($entry, $evidence)
+				];
 			}
 			$candidate = [
 				"field" => $field,
@@ -260,6 +270,11 @@ final class SalesQualificationScorer
 						$candidate["source_indexes"]
 					)
 				));
+			}
+		}
+		foreach ($allVerified as $field => $values) {
+			if (isset($entries[$field])) {
+				$entries[$field]["verified_values"] = $values;
 			}
 		}
 		return $entries;
@@ -702,7 +717,9 @@ final class SalesQualificationScorer
 				"",
 				[],
 				"none",
-				"fit_capped"
+				"fit_capped",
+				[],
+				["kind" => "cap"]
 			);
 		}
 
@@ -1314,7 +1331,13 @@ final class SalesQualificationScorer
 		foreach ($identity as $field => $entry) {
 			$fieldStatus[$field] = $entry["status"];
 			if ($entry["status"] === "verified" && $entry["value"] !== "") {
-				$verifiedValues[$field][] = $entry["value"];
+				$verifiedValues[$field][] = [
+					"value" => $entry["value"],
+					"source_urls" => $entry["source_urls"] ?? []
+				];
+				foreach ($entry["verified_values"] ?? [] as $extra) {
+					$verifiedValues[$field][] = $extra;
+				}
 			}
 			if ($entry["status"] === "unknown") {
 				$unknownFields[$field] = true;
@@ -1332,7 +1355,10 @@ final class SalesQualificationScorer
 			if ($claim["status"] === "verified") {
 				$value = self::claimValue($claim["text"]);
 				if ($value !== "") {
-					$verifiedValues[$field][] = $value;
+					$verifiedValues[$field][] = [
+						"value" => $value,
+						"source_urls" => $claim["source_urls"] ?? []
+					];
 				}
 			}
 			if ($claim["status"] === "unknown") {
@@ -1377,7 +1403,7 @@ final class SalesQualificationScorer
 			if (
 				is_string($flat)
 				&& trim($flat) !== ""
-				&& self::normalizeText($flat) !== self::normalizeText($entry["value"])
+				&& !self::fieldValuesEquivalent($field, $flat, $entry["value"])
 			) {
 				$flatMismatchFields[] = $field;
 				$fieldStatus[$field] = "inferred";
@@ -1418,37 +1444,68 @@ final class SalesQualificationScorer
 		);
 
 		$sources = self::collectSources($company, $evidence, $identity, $claims);
-		$officialCount = count($sources["official"]);
+		$websiteCount = count($sources["official_website"]);
+		$socialCount = count($sources["official_social"]);
 		$externalCount = count($sources["external"]);
-		if ($officialCount >= 3) {
+		$unverifiedCount = count($sources["unverified"]);
+		// Corporate website pages carry the full source
+		// weight. A corroborated official social profile is
+		// real evidence but never a website page: it adds a
+		// small bonus and cannot by itself reach the tiers
+		// reserved for official website coverage.
+		if ($websiteCount >= 3) {
 			$sourcePoints = 20;
-		} elseif ($officialCount === 2) {
+		} elseif ($websiteCount === 2) {
 			$sourcePoints = 16;
-		} elseif ($officialCount === 1) {
+		} elseif ($websiteCount === 1) {
 			$sourcePoints = 10;
+		} elseif ($socialCount > 0) {
+			$sourcePoints = 6;
 		} elseif ($externalCount > 0) {
 			$sourcePoints = 6;
 		} else {
 			$sourcePoints = 0;
+		}
+		if ($websiteCount > 0 && $socialCount > 0) {
+			$sourcePoints = min(20, $sourcePoints + 3);
+		}
+		$classifiedSources = [];
+		foreach ($sources as $classification => $urls) {
+			foreach ($urls as $url) {
+				$classifiedSources[] = [
+					"url" => $url,
+					"classification" => $classification
+				];
+			}
 		}
 		$contributions[] = self::contribution(
 			"evidence_confidence",
 			"official_sources",
 			$sourcePoints,
 			20,
-			"Official sources: " . $officialCount
-				. ", external sources: " . $externalCount,
+			"Official website sources: " . $websiteCount
+				. ", official social sources: " . $socialCount
+				. ", external sources: " . $externalCount
+				. ", unverified sources: " . $unverifiedCount,
 			array_slice(
-				array_merge($sources["official"], $sources["external"]),
+				array_column($classifiedSources, "url"),
 				0,
 				10
 			),
-			$officialCount > 0 ? "verified" : ($externalCount > 0 ? "inferred" : "none"),
-			$officialCount > 0
+			$websiteCount > 0
+				? "verified"
+				: (($socialCount > 0 || $externalCount > 0)
+					? "inferred"
+					: "none"),
+			$websiteCount > 0
 				? "official_sources_present"
-				: ($externalCount > 0
-					? "external_sources_only"
-					: "no_sources")
+				: ($socialCount > 0
+					? "official_social_sources_only"
+					: ($externalCount > 0
+						? "external_sources_only"
+						: "no_sources")),
+			[],
+			["sources" => array_slice($classifiedSources, 0, 10)]
 		);
 
 		$coveragePoints = (int) round(
@@ -1481,7 +1538,11 @@ final class SalesQualificationScorer
 
 		$domains = [];
 		foreach (
-			array_merge($sources["official"], $sources["external"]) as $url
+			array_merge(
+				$sources["official_website"],
+				$sources["official_social"],
+				$sources["external"]
+			) as $url
 		) {
 			$host = self::urlHost($url);
 			if ($host !== "") {
@@ -1505,33 +1566,55 @@ final class SalesQualificationScorer
 				: "single_or_no_source"
 		);
 
-		// Conflicts: two different verified values for one field, or
-		// an unknown statement contradicting a verified field.
-		$conflictFields = [];
+		// Conflicts: two genuinely different verified values
+		// for one field, or a structured flat value that
+		// genuinely differs from the verified entry. Equivalent
+		// country names/codes (DO = Dominican Republic =
+		// Republica Dominicana) are the same value, unknown or
+		// absent information never contradicts a verified
+		// field, and historical values only conflict when they
+		// are themselves verified current claims.
+		$conflictDetails = [];
 		foreach ($verifiedValues as $field => $values) {
-			$distinct = [];
-			foreach ($values as $value) {
-				$norm = self::normalizeText($value);
-				if ($norm !== "" && strlen($norm) <= 80) {
-					$distinct[$norm] = true;
+			$byCanonical = [];
+			foreach ($values as $item) {
+				$value = is_array($item) ? (string)($item["value"] ?? "") : (string)$item;
+				$canonical = self::canonicalFieldValue($field, $value);
+				if ($canonical === "" || strlen($canonical) > 80) {
+					continue;
+				}
+				$byCanonical[$canonical]["value"] = $value;
+				foreach ((is_array($item) ? $item["source_urls"] ?? [] : []) as $url) {
+					$byCanonical[$canonical]["source_urls"][$url] = true;
 				}
 			}
-			$norms = array_keys($distinct);
-			for ($i = 0; $i < count($norms); $i++) {
-				for ($j = $i + 1; $j < count($norms); $j++) {
+			$canonicals = array_keys($byCanonical);
+			$conflicting = [];
+			for ($i = 0; $i < count($canonicals); $i++) {
+				for ($j = $i + 1; $j < count($canonicals); $j++) {
 					if (
-						strpos($norms[$i], $norms[$j]) === false
-						&& strpos($norms[$j], $norms[$i]) === false
+						strpos($canonicals[$i], $canonicals[$j]) === false
+						&& strpos($canonicals[$j], $canonicals[$i]) === false
 					) {
-						$conflictFields[$field] = true;
+						$conflicting[$canonicals[$i]] = true;
+						$conflicting[$canonicals[$j]] = true;
 					}
 				}
 			}
-		}
-		$contradictedFields = [];
-		foreach (array_keys($unknownFields) as $field) {
-			if (($fieldStatus[$field] ?? "unknown") === "verified") {
-				$contradictedFields[] = $field;
+			if ($conflicting !== []) {
+				$detailValues = [];
+				$detailUrls = [];
+				foreach (array_keys($conflicting) as $canonical) {
+					$detailValues[] = $byCanonical[$canonical]["value"];
+					foreach (array_keys($byCanonical[$canonical]["source_urls"] ?? []) as $url) {
+						$detailUrls[$url] = true;
+					}
+				}
+				$conflictDetails[] = [
+					"field" => $field,
+					"values" => $detailValues,
+					"source_urls" => array_keys($detailUrls)
+				];
 			}
 		}
 		// Free-text flat summaries (activity/industry/
@@ -1544,23 +1627,37 @@ final class SalesQualificationScorer
 			$flatMismatchFields,
 			["country", "city"]
 		));
-		$penalty = min(20, 10 * count($conflictFields))
-			+ min(10, 5 * count($contradictedFields))
-			+ min(20, 10 * count($structuredMismatches));
+		foreach ($structuredMismatches as $field) {
+			$entry = $identity[$field] ?? null;
+			$flat = $company[$field] ?? null;
+			$already = false;
+			foreach ($conflictDetails as $detail) {
+				if ($detail["field"] === $field) {
+					$already = true;
+				}
+			}
+			if (!$already && $entry !== null && is_string($flat)) {
+				$conflictDetails[] = [
+					"field" => $field,
+					"values" => [$entry["value"], trim($flat)],
+					"source_urls" => $entry["source_urls"] ?? []
+				];
+			}
+		}
+		$penalty = min(
+			20,
+			10 * count($conflictDetails)
+		);
 		if ($penalty > 0) {
 			$flags[] = "conflicting_evidence";
 			$parts = [];
-			if ($conflictFields !== []) {
-				$parts[] = "Conflicting verified values: "
-					. implode(", ", array_keys($conflictFields));
-			}
-			if ($contradictedFields !== []) {
-				$parts[] = "Unknown contradicts verified: "
-					. implode(", ", $contradictedFields);
-			}
-			if ($structuredMismatches !== []) {
-				$parts[] = "Flat value differs from verified: "
-					. implode(", ", $structuredMismatches);
+			$conflictUrls = [];
+			foreach ($conflictDetails as $detail) {
+				$parts[] = "Conflicting verified " . $detail["field"]
+					. " values: " . implode(" vs ", $detail["values"]);
+				foreach ($detail["source_urls"] as $url) {
+					$conflictUrls[$url] = true;
+				}
 			}
 			$contributions[] = self::contribution(
 				"evidence_confidence",
@@ -1568,9 +1665,11 @@ final class SalesQualificationScorer
 				-$penalty,
 				0,
 				implode("; ", $parts),
-				[],
+				array_keys($conflictUrls),
 				"verified",
-				"conflicting_evidence"
+				"conflicting_evidence",
+				[],
+				["conflicts" => $conflictDetails, "kind" => "penalty"]
 			);
 		}
 
@@ -1588,7 +1687,9 @@ final class SalesQualificationScorer
 				"No business activity or industry evidence",
 				[],
 				"none",
-				"missing_activity_evidence"
+				"missing_activity_evidence",
+				[],
+				["kind" => "penalty"]
 			);
 		}
 
@@ -1606,7 +1707,9 @@ final class SalesQualificationScorer
 				"",
 				[],
 				"none",
-				"score_clamped"
+				"score_clamped",
+				[],
+				["kind" => "adjustment"]
 			);
 		}
 		return ["score" => $score, "contributions" => $contributions];
@@ -1649,9 +1752,20 @@ final class SalesQualificationScorer
 	}
 
 	/**
-	 * Distinct source URLs split official/external. Official means
-	 * declared official (source_type/strength) or on the company's
-	 * own website host. www/non-www duplicates collapse.
+	 * Distinct source URLs by classification:
+	 * - official_website: on the company's own website host;
+	 * - official_social: a social profile (Instagram,
+	 *   Facebook, LinkedIn, ...) with demonstrated company
+	 *   association (declared official by research evidence);
+	 * - external: an independent source, including external
+	 *   domains merely declared official and social profiles
+	 *   without demonstrated association;
+	 * - unverified: a source explicitly marked unverified /
+	 *   unsupported.
+	 * A declared-official flag alone never turns an external
+	 * domain or a social profile into a corporate website
+	 * page. www/non-www duplicates collapse and the strongest
+	 * classification wins per URL.
 	 */
 	private static function collectSources(
 		array $company,
@@ -1662,25 +1776,48 @@ final class SalesQualificationScorer
 		$websiteHost = self::urlHost(
 			(string) ($company["website"] ?? $company["url"] ?? "")
 		);
-		$official = [];
-		$external = [];
-		$add = function (string $url, bool $declaredOfficial) use (
-			&$official,
-			&$external,
-			$websiteHost
-		): void {
+		$rank = [
+			"unverified" => 0,
+			"external" => 1,
+			"official_social" => 2,
+			"official_website" => 3
+		];
+		$byKey = [];
+		$add = function (
+			string $url,
+			bool $declaredOfficial,
+			bool $declaredUnverified = false
+		) use (&$byKey, $websiteHost, $rank): void {
 			$url = trim($url);
 			if ($url === "") {
 				return;
 			}
+			$host = self::urlHost($url);
+			if (
+				$websiteHost !== ""
+				&& $host === $websiteHost
+			) {
+				$classification = "official_website";
+			} elseif (self::isSocialHost($host)) {
+				$classification = $declaredOfficial
+					? "official_social"
+					: "external";
+			} elseif ($declaredUnverified) {
+				$classification = "unverified";
+			} else {
+				$classification = "external";
+			}
 			$key = self::normalizeUrl($url);
-			$isOfficial = $declaredOfficial
-				|| ($websiteHost !== "" && self::urlHost($url) === $websiteHost);
-			if ($isOfficial) {
-				$official[$key] = $url;
-				unset($external[$key]);
-			} elseif (!isset($official[$key])) {
-				$external[$key] = $url;
+			$existing = $byKey[$key] ?? null;
+			if (
+				$existing === null
+				|| $rank[$classification]
+					> $rank[$existing["classification"]]
+			) {
+				$byKey[$key] = [
+					"url" => $url,
+					"classification" => $classification
+				];
 			}
 		};
 
@@ -1696,9 +1833,16 @@ final class SalesQualificationScorer
 					$type = strtolower(
 						(string) ($item["source_type"] ?? $item["type"] ?? "")
 					);
+					$strength = strtolower(
+						(string) ($item["strength"] ?? "")
+					);
 					$add(
-						(string) ($item["url"] ?? ""),
+						(string) ($item["url"] ?? $item["source_url"] ?? ""),
 						strpos($type, "official") !== false
+							|| $strength === "official",
+						strpos($type, "unverified") !== false
+							|| strpos($type, "unsupported") !== false
+							|| $strength === "unverified"
 					);
 				}
 			}
@@ -1711,6 +1855,14 @@ final class SalesQualificationScorer
 			foreach ($researchSources as $url) {
 				if (is_string($url)) {
 					$add($url, false);
+				} elseif (is_array($url)) {
+					$type = strtolower(
+						(string) ($url["source_type"] ?? $url["type"] ?? "")
+					);
+					$add(
+						(string) ($url["url"] ?? $url["source_url"] ?? ""),
+						strpos($type, "official") !== false
+					);
 				}
 			}
 		}
@@ -1724,10 +1876,39 @@ final class SalesQualificationScorer
 				$add($url, $claim["strength"] === "official");
 			}
 		}
-		return [
-			"official" => array_values($official),
-			"external" => array_values($external)
+		$result = [
+			"official_website" => [],
+			"official_social" => [],
+			"external" => [],
+			"unverified" => []
 		];
+		foreach ($byKey as $item) {
+			$result[$item["classification"]][] = $item["url"];
+		}
+		return $result;
+	}
+
+	private static function isSocialHost(string $host): bool
+	{
+		foreach ([
+			"instagram.com",
+			"facebook.com",
+			"fb.com",
+			"linkedin.com",
+			"twitter.com",
+			"x.com",
+			"youtube.com",
+			"tiktok.com"
+		] as $social) {
+			if (
+				$host === $social
+				|| substr($host, -strlen("." . $social))
+					=== "." . $social
+			) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/** Value part of a claim like "Verified city: Santo Domingo". */
@@ -2211,6 +2392,14 @@ final class SalesQualificationScorer
 	// Helpers
 	// ---------------------------------------------------------------
 
+	/**
+	 * One scoring contribution. Normal contributions always
+	 * satisfy 0 <= points <= max_points; penalties, caps and
+	 * clamp adjustments are separate kinds with max_points 0
+	 * and non-positive points, never a normal criterion
+	 * exceeding its maximum. A violation is a scorer defect
+	 * and throws instead of being silently clamped.
+	 */
 	private static function contribution(
 		string $dimension,
 		string $criterion,
@@ -2220,11 +2409,39 @@ final class SalesQualificationScorer
 		array $sourceUrls,
 		string $verificationStatus,
 		string $reasonCode,
-		array $sourceIndexes = []
+		array $sourceIndexes = [],
+		array $extra = []
 	): array {
-		return [
+		$kind = (string)($extra["kind"] ?? "");
+		if ($kind === "") {
+			$kind = $maxPoints > 0 ? "normal" : "adjustment";
+		}
+		if (
+			$kind === "normal"
+			&& ($points < 0 || $points > $maxPoints)
+		) {
+			throw new \InvalidArgumentException(
+				"Scoring contribution exceeds its maximum: "
+				. $dimension . "/" . $criterion
+			);
+		}
+		if (
+			$kind !== "normal"
+			&& ($maxPoints !== 0
+				|| (($kind === "penalty" || $kind === "cap")
+					&& $points > 0))
+		) {
+			throw new \InvalidArgumentException(
+				"Scoring penalty/cap must be non-positive "
+				. "with no maximum: "
+				. $dimension . "/" . $criterion
+			);
+		}
+		unset($extra["kind"]);
+		return array_merge([
 			"dimension" => $dimension,
 			"criterion" => $criterion,
+			"kind" => $kind,
 			"points" => $points,
 			"max_points" => $maxPoints,
 			"evidence" => strlen($evidence) > 300
@@ -2234,7 +2451,7 @@ final class SalesQualificationScorer
 			"source_indexes" => array_values(array_unique($sourceIndexes)),
 			"verification_status" => $verificationStatus,
 			"reason_code" => $reasonCode
-		];
+		], $extra);
 	}
 
 	private static function decodeArray($value): array
@@ -2348,6 +2565,88 @@ final class SalesQualificationScorer
 	}
 
 	/** Lowercase, accent-stripped, punctuation collapsed to spaces. */
+	/**
+	 * Canonical comparison value for a structured field.
+	 * Country values fold to their ISO 3166 alpha-2 code
+	 * across EN/ES/SV names and alpha-2/alpha-3 codes, so
+	 * spelling/language/formatting variants of one country
+	 * never read as conflicting countries. Unknown country
+	 * names keep their normalized text (still comparable).
+	 */
+	private static function canonicalFieldValue(
+		string $field,
+		string $value
+	): string {
+		$norm = self::normalizeText($value);
+		if ($field !== "country" || $norm === "") {
+			return $norm;
+		}
+		return self::countryCode($norm) ?? $norm;
+	}
+
+	private static function fieldValuesEquivalent(
+		string $field,
+		string $a,
+		string $b
+	): bool {
+		return self::canonicalFieldValue($field, $a)
+			=== self::canonicalFieldValue($field, $b);
+	}
+
+	private static function countryCode(string $norm): ?string
+	{
+		static $map = null;
+		if ($map === null) {
+			$countries = [
+				"DO" => ["dominican republic", "republica dominicana", "dominikanska republiken", "dom", "do"],
+				"ES" => ["spain", "espana", "spanien", "esp", "es"],
+				"SE" => ["sweden", "suecia", "sverige", "swe", "se"],
+				"MX" => ["mexico", "mejico", "mex", "mx"],
+				"CO" => ["colombia", "col", "co"],
+				"CL" => ["chile", "chl", "cl"],
+				"PE" => ["peru", "per", "pe"],
+				"PA" => ["panama", "pan", "pa"],
+				"EC" => ["ecuador", "ecu", "ec"],
+				"BR" => ["brazil", "brasil", "bra", "br"],
+				"HN" => ["honduras", "hnd", "hn"],
+				"GT" => ["guatemala", "gtm", "gt"],
+				"CR" => ["costa rica", "cri", "cr"],
+				"AR" => ["argentina", "arg", "ar"],
+				"UY" => ["uruguay", "ury", "uy"],
+				"PY" => ["paraguay", "pry", "py"],
+				"BO" => ["bolivia", "bol", "bo"],
+				"VE" => ["venezuela", "ven", "ve"],
+				"PR" => ["puerto rico", "pri", "pr"],
+				"CU" => ["cuba", "cub", "cu"],
+				"NI" => ["nicaragua", "nic", "ni"],
+				"SV" => ["el salvador", "slv", "sv"],
+				"US" => ["united states", "united states of america", "estados unidos", "usa", "eeuu", "forenta staterna", "us"],
+				"CA" => ["canada", "can", "ca"],
+				"GB" => ["united kingdom", "reino unido", "storbritannien", "gbr", "gb", "uk"],
+				"DE" => ["germany", "alemania", "tyskland", "deu", "de"],
+				"FR" => ["france", "francia", "frankrike", "fra", "fr"],
+				"IT" => ["italy", "italia", "italien", "ita", "it"],
+				"PT" => ["portugal", "prt", "pt"],
+				"NL" => ["netherlands", "paises bajos", "holland", "nederlanderna", "nld", "nl"],
+				"NO" => ["norway", "noruega", "norge", "nor", "no"],
+				"DK" => ["denmark", "dinamarca", "danmark", "dnk", "dk"],
+				"FI" => ["finland", "finlandia", "fin", "fi"],
+				"PL" => ["poland", "polonia", "polen", "pol", "pl"],
+				"CN" => ["china", "chn", "cn"],
+				"JP" => ["japan", "japon", "jpn", "jp"],
+				"IN" => ["india", "ind", "in"],
+				"AU" => ["australia", "aus", "au"]
+			];
+			$map = [];
+			foreach ($countries as $code => $names) {
+				foreach ($names as $name) {
+					$map[$name] = $code;
+				}
+			}
+		}
+		return $map[$norm] ?? null;
+	}
+
 	private static function normalizeText(string $text): string
 	{
 		$text = function_exists("mb_strtolower")

@@ -9429,4 +9429,75 @@ WORKER
 		}
 	}
 
+	public function testLegacyQualificationArchivedAndHistoryReadable(): void
+	{
+		$userId = $this->insertReturningId(
+			"INSERT INTO users (name) VALUES ('Historian') RETURNING user_id"
+		);
+		$evidence = json_encode([
+			'identity_fields' => [[
+				'field' => 'business_activity',
+				'value' => 'Distribuidora mayorista de repuestos con inventario propio y almacén central, amplio catálogo',
+				'state' => 'verified', 'strength' => 'official',
+				'source_urls' => ['https://hist.example.com/'],
+			]],
+			'claims' => [],
+			'evidence' => [[
+				'url' => 'https://hist.example.com/',
+				'source_type' => 'official_website',
+			]],
+		]);
+		$insert = pg_query_params(
+			self::$connection,
+			"INSERT INTO sales_companies (company_name, website, "
+			. "industry, business_activity, research_status, "
+			. "research_evidence, researched_at, "
+			. "qualification_status, qualification_score, "
+			. "qualification_level, qualification_reason, "
+			. "qualified_at) VALUES ('Hist Co', "
+			. "'https://hist.example.com', "
+			. "'Automotive Parts Wholesale', "
+			. "'distribution of auto parts', 'COMPLETED', "
+			. "$1::jsonb, CURRENT_TIMESTAMP, 'COMPLETED', 73, "
+			. "'HIGH', 'Legacy AI reason.', "
+			. "'2026-12-21 12:04:26') "
+			. "RETURNING sales_company_id",
+			[$evidence]
+		);
+		$this->assertNotFalse($insert, pg_last_error(self::$connection));
+		$companyId = (int)pg_fetch_result($insert, 0, 0);
+
+		$service = new \App\AiSales\SalesQualificationService(
+			new SalesCompanyRepository(),
+			new SalesContactRepository()
+		);
+		$service->qualify($companyId, $userId);
+		// Re-qualifying must not duplicate the archived
+		// legacy score or the current evidence-v1 score.
+		$service->qualify($companyId, $userId);
+
+		$history = $service->history($companyId, 20);
+		$legacy = array_values(array_filter(
+			$history,
+			static fn (array $entry): bool => $entry['legacy']
+		));
+		$this->assertCount(1, $legacy);
+		$this->assertSame(73, $legacy[0]['business_fit']);
+		$this->assertSame('HIGH', $legacy[0]['level']);
+		$this->assertSame('Legacy AI reason.', $legacy[0]['reason']);
+		$this->assertNull($legacy[0]['model_version']);
+		$this->assertFalse($legacy[0]['is_current']);
+		$current = array_values(array_filter(
+			$history,
+			static fn (array $entry): bool => $entry['is_current']
+		));
+		$this->assertCount(1, $current);
+		$this->assertSame('evidence-v1', $current[0]['model_version']);
+		// Isolation: another company has no history here.
+		$otherId = $this->insertReturningId(
+			"INSERT INTO sales_companies (company_name) "
+			. "VALUES ('Other Co') RETURNING sales_company_id"
+		);
+		$this->assertSame([], $service->history($otherId, 20));
+	}
 }

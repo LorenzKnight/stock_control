@@ -168,6 +168,17 @@ class SalesCompanyService
 				$contacts,
 				$canonical
 			);
+		// Persisted preliminary state, verbatim from the
+		// canonical contract (never inferred from research
+		// status), so it survives refresh/navigation.
+		$qualification = $company["research_view_model"]["qualification"]
+			?? [];
+		$company["qualification_preliminary"] =
+			$qualification["preliminary"] ?? null;
+		$company["qualification_evidence_sufficiency"] =
+			$qualification["evidence_sufficiency"] ?? null;
+		$company["qualification_breakdown_integrity"] =
+			$qualification["breakdown_integrity"] ?? null;
 		return $company;
 	}
 

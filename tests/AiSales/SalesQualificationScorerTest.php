@@ -1120,4 +1120,234 @@ final class SalesQualificationScorerTest extends TestCase
 		$own = $this->contribution($result, 'business_fit', 'own_inventory');
 		$this->assertContains('https://rodasi.example.com/almacen', $own['source_urls']);
 	}
+	public function testEquivalentCountryNamesAndCodesDoNotConflict(): void
+	{
+		// Production shape: flat country_code-style value
+		// "DO" against verified "Dominican Republic" was
+		// penalized as a country conflict.
+		foreach ([
+			'DO', 'DOM', 'Dominican Republic',
+			'República Dominicana', 'Dominikanska republiken',
+		] as $flat) {
+			$company = $this->rodasiLike();
+			$company['country'] = $flat;
+			$result = SalesQualificationScorer::score($company, []);
+			$this->assertNotContains(
+				'conflicting_evidence',
+				$result['flags'],
+				$flat
+			);
+		}
+		foreach (['ES', 'España', 'Spanien'] as $flat) {
+			$company = $this->rodasiLike();
+			$company['country'] = $flat;
+			$company['research_evidence']['identity_fields'][1]['value']
+				= 'Spain';
+			$result = SalesQualificationScorer::score($company, []);
+			$this->assertNotContains(
+				'conflicting_evidence',
+				$result['flags'],
+				$flat
+			);
+		}
+	}
+
+	public function testGenuineCountryConflictKeepsPenaltyWithValuesAndSources(): void
+	{
+		$company = $this->rodasiLike();
+		$company['country'] = 'DO';
+		$company['research_evidence']['claims'][] = [
+			'field' => 'country',
+			'text' => 'Verified country: Spain',
+			'status' => 'verified',
+			'source_urls' => ['https://directory.example.net/rodasi']
+		];
+		$result = SalesQualificationScorer::score($company, []);
+		$this->assertContains('conflicting_evidence', $result['flags']);
+		$penalty = $this->contribution(
+			$result,
+			'evidence_confidence',
+			'conflict_penalty'
+		);
+		$this->assertSame('penalty', $penalty['kind']);
+		$this->assertLessThan(0, $penalty['points']);
+		$this->assertSame(0, $penalty['max_points']);
+		$this->assertNotEmpty($penalty['conflicts']);
+		$values = $penalty['conflicts'][0]['values'];
+		$this->assertContains('Dominican Republic', $values);
+		$this->assertContains('Spain', $values);
+		$this->assertContains(
+			'https://directory.example.net/rodasi',
+			$penalty['conflicts'][0]['source_urls']
+		);
+	}
+
+	public function testUnknownEvidenceDoesNotContradictVerifiedCountry(): void
+	{
+		$company = $this->rodasiLike();
+		$company['country'] = 'DO';
+		$company['research_evidence']['claims'][] = [
+			'field' => 'country',
+			'text' => 'Country unknown',
+			'status' => 'unknown',
+			'source_urls' => []
+		];
+		$result = SalesQualificationScorer::score($company, []);
+		$this->assertNotContains(
+			'conflicting_evidence',
+			$result['flags']
+		);
+	}
+
+	public function testSocialProfilesAreNotOfficialWebsiteSources(): void
+	{
+		// Production shape: Instagram/Facebook counted among
+		// the "official" website sources.
+		$company = $this->oneluxLike();
+		$company['research_evidence']['evidence'] = [
+			[
+				'url' => 'https://onelux.example.com/contactos',
+				'source_type' => 'official_website'
+			],
+			[
+				'url' => 'https://www.facebook.com/onelux',
+				'source_type' => 'official_social'
+			],
+			[
+				'url' => 'https://www.instagram.com/onelux',
+				'source_type' => 'official'
+			],
+			[
+				'url' => 'https://www.linkedin.com/company/onelux',
+				'source_type' => 'external'
+			],
+			[
+				'url' => 'https://partner.example.net/onelux',
+				'source_type' => 'official'
+			],
+			[
+				'url' => 'https://spam.example.net/onelux',
+				'source_type' => 'unverified'
+			],
+		];
+		$result = SalesQualificationScorer::score($company, []);
+		$sources = $this->contribution(
+			$result,
+			'evidence_confidence',
+			'official_sources'
+		);
+		$byUrl = [];
+		foreach ($sources['sources'] as $source) {
+			$byUrl[$source['url']] = $source['classification'];
+		}
+		$this->assertSame(
+			'official_website',
+			$byUrl['https://onelux.example.com/contactos']
+		);
+		$this->assertSame(
+			'official_social',
+			$byUrl['https://www.facebook.com/onelux']
+		);
+		$this->assertSame(
+			'official_social',
+			$byUrl['https://www.instagram.com/onelux']
+		);
+		// No demonstrated association: independent external.
+		$this->assertSame(
+			'external',
+			$byUrl['https://www.linkedin.com/company/onelux']
+		);
+		// Declared official never promotes an external domain
+		// to a corporate website page.
+		$this->assertSame(
+			'external',
+			$byUrl['https://partner.example.net/onelux']
+		);
+		$this->assertSame(
+			'unverified',
+			$byUrl['https://spam.example.net/onelux']
+		);
+		// The fixture identity evidence adds a second
+		// official website page; social profiles never
+		// inflate the website count.
+		$this->assertStringContainsString(
+			'Official website sources: 2',
+			$sources['evidence']
+		);
+		$this->assertStringContainsString(
+			'official social sources: 2',
+			$sources['evidence']
+		);
+		// 2 website (16) + corroborated social bonus (3).
+		$this->assertSame(19, $sources['points']);
+	}
+
+	public function testContributionInvariantsAndDimensionTotals(): void
+	{
+		$contacts = [[
+			'email' => 'ventas@rodasi.example.com',
+			'phone' => '8095550100',
+			'whatsapp' => '8095550100',
+			'contact_form_url' => 'https://rodasi.example.com/contacto',
+			'is_primary' => true,
+			'channel_provenance' => [
+				'email' => ['status' => 'OFFICIAL_PUBLISHED'],
+				'phone' => ['status' => 'OFFICIAL_PUBLISHED'],
+				'whatsapp' => ['status' => 'OFFICIAL_PUBLISHED'],
+				'contact_form_url' => [
+					'status' => 'OFFICIAL_PUBLISHED'
+				],
+			],
+		]];
+		foreach ([
+			$this->rodasiLike(),
+			$this->proAmericanLike(),
+			$this->oneluxLike(),
+		] as $company) {
+			$result = SalesQualificationScorer::score(
+				$company,
+				$contacts
+			);
+			$totals = [];
+			foreach ($result['contributions'] as $item) {
+				if ($item['kind'] === 'normal') {
+					$this->assertGreaterThanOrEqual(
+						0,
+						$item['points']
+					);
+					$this->assertLessThanOrEqual(
+						$item['max_points'],
+						$item['points'],
+						$item['dimension'] . '/' . $item['criterion']
+					);
+				} else {
+					$this->assertSame(0, $item['max_points']);
+					if (
+						$item['kind'] === 'penalty'
+						|| $item['kind'] === 'cap'
+					) {
+						$this->assertLessThanOrEqual(
+							0,
+							$item['points']
+						);
+					}
+				}
+				$totals[$item['dimension']] =
+					($totals[$item['dimension']] ?? 0)
+					+ $item['points'];
+			}
+			$this->assertSame(
+				$result['business_fit'],
+				$totals['business_fit']
+			);
+			$this->assertSame(
+				$result['evidence_confidence'],
+				$totals['evidence_confidence']
+			);
+			$this->assertSame(
+				$result['contact_readiness'],
+				$totals['contact_readiness']
+			);
+		}
+	}
 }

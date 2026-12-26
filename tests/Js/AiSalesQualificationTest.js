@@ -507,6 +507,90 @@ const breakdown = [
 	assert(!waiting.includes('ai-sales-qualification-summary'));
 	assert(waiting.includes('>Qualify<'));
 
+	// ---- Preliminary persisted state survives refresh ----
+	// Onelux production shape: COMPLETED + preliminary in
+	// the canonical contract; banner renders from the
+	// persisted flag, independent from status/stale.
+	const preliminary = render({
+		...baseCompany,
+		research_status: 'INSUFFICIENT_EVIDENCE',
+		business_fit_score: 51,
+		qualification_score: 51,
+		qualification_level: 'MEDIUM',
+		evidence_confidence_score: 71,
+		contact_readiness_score: 75,
+		qualification_preliminary: true,
+		research_view_model: {
+			qualification: {
+				score: 51,
+				stale: false,
+				preliminary: true,
+				evidence_sufficiency: { preliminary: true },
+				latest_research_at: null
+			}
+		}
+	});
+	assert(preliminary.includes('ai-sales-qualification-preliminary'));
+	assert(preliminary.includes('Preliminary qualification'));
+	assert(preliminary.includes('COMPLETED'));
+	// History section below the breakdown, lazy-loaded.
+	assert(preliminary.includes('data-qualification-history="91"'));
+	assert(preliminary.includes('Qualification history'));
+	// Not inferred: research insufficient but persisted
+	// preliminary false renders no banner.
+	const notPreliminary = render({
+		...baseCompany,
+		research_status: 'INSUFFICIENT_EVIDENCE',
+		qualification_preliminary: false,
+		research_view_model: {
+			qualification: {
+				score: 55,
+				stale: false,
+				preliminary: false,
+				latest_research_at: null
+			}
+		}
+	});
+	assert(!notPreliminary.includes('ai-sales-qualification-preliminary'));
+
+	// ---- Breakdown integrity: never render 25 / 15 ----
+	const inconsistent = render({
+		...baseCompany,
+		business_fit_score: 51,
+		qualification_breakdown: [{
+			dimension: 'contact_readiness',
+			criterion: 'contact_form',
+			kind: 'normal',
+			points: 25,
+			max_points: 15,
+			evidence: 'Form',
+			source_urls: [],
+			verification_status: 'verified',
+			reason_code: 'contact_form_available'
+		}],
+		research_view_model: {
+			qualification: {
+				score: 51,
+				stale: false,
+				preliminary: false,
+				breakdown_integrity: {
+					valid: false,
+					violations: [{
+						dimension: 'contact_readiness',
+						criterion: 'contact_form',
+						points: 25,
+						max_points: 15,
+						violation: 'points_exceed_maximum'
+					}]
+				},
+				latest_research_at: null
+			}
+		}
+	});
+	assert(!inconsistent.includes('25 / 15'));
+	assert(inconsistent.includes('exceeds maximum'));
+	assert(inconsistent.includes('ai-sales-qualification-integrity'));
+
 	// ---- Localized labels via researchTr translations ----
 	context.__aiSalesResearchTranslations = {
 		evidence_confidence: 'Confianza de la evidencia',

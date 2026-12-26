@@ -30,6 +30,20 @@ window.__aiSalesRefresh = (conversationId) => { if (conversationId) document.dis
 window.loadAiSales = async function () {
 	if (!window.__aiSalesRefreshBound) {
 		window.__aiSalesRefreshBound = true;
+		// Qualification history lazy load: one delegated
+		// capture listener (toggle does not reliably
+		// bubble), so re-rendered cards keep working.
+		document.addEventListener('toggle', (event) => {
+			const details = event.target;
+			if (
+				details
+				&& details.matches
+				&& details.matches('[data-qualification-history]')
+				&& details.open
+			) {
+				loadQualificationHistory(details);
+			}
+		}, true);
 		document.addEventListener(
 			'ai-sales-refresh-conversation', (event) => {
 				const conversationId = Number(event.detail?.conversation_id);
@@ -4224,9 +4238,22 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 		const pointsText = points === null
 			? '-'
 			: qualificationScoreText(points);
-		const pointsLabel = maxPoints === null
-			? pointsText
-			: `${pointsText} / ${qualificationScoreText(maxPoints)}`;
+		// A persisted normal contribution above its maximum
+		// is an integrity defect: surface it as such instead
+		// of rendering an impossible "25 / 15" or silently
+		// clamping the stored value.
+		const kind = String(item.kind || (maxPoints === null
+			? 'adjustment'
+			: 'normal'));
+		const exceedsMaximum = kind === 'normal'
+			&& points !== null
+			&& maxPoints !== null
+			&& (points < 0 || points > maxPoints);
+		const pointsLabel = exceedsMaximum
+			? `${pointsText} (${researchTr('qualification_points_exceed_maximum', 'exceeds maximum')} ${qualificationScoreText(maxPoints)})`
+			: maxPoints === null
+				? pointsText
+				: `${pointsText} / ${qualificationScoreText(maxPoints)}`;
 		const pointsAria = maxPoints === null
 			? pointsText
 			: researchTr(
@@ -4310,11 +4337,25 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 						hasMax = true;
 					}
 				}
+				const hasInvalid = items.some(item => {
+					const itemPoints = qualificationNumber(item.points);
+					const itemMax = qualificationNumber(item.max_points);
+					const itemKind = String(item.kind || (itemMax > 0
+						? 'normal'
+						: 'adjustment'));
+					return itemKind === 'normal'
+						&& itemPoints !== null
+						&& itemMax !== null
+						&& itemMax > 0
+						&& (itemPoints < 0 || itemPoints > itemMax);
+				});
 				const total = hasPoints
 					? qualificationScoreText(points) +
-						(hasMax
-							? ` / ${qualificationScoreText(maxPoints)}`
-							: '')
+						(hasInvalid
+							? ` (${researchTr('qualification_points_exceed_maximum', 'exceeds maximum')} ${qualificationScoreText(maxPoints)})`
+							: hasMax
+								? ` / ${qualificationScoreText(maxPoints)}`
+								: '')
 					: '';
 				return `
 					<div class="ai-sales-qualification-dimension">
@@ -4335,6 +4376,130 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 					${groupsHtml}
 				</div>
 			</details>`;
+	}
+
+	// Persisted preliminary state from the canonical
+	// contract, rendered verbatim after refresh/navigation.
+	// Never inferred from research status in JavaScript.
+	function qualificationPreliminary(company, which) {
+		const qualification =
+			researchViewModel(company).qualification || {};
+		if (which === 'latest_attempt') {
+			return qualification.latest_attempt?.preliminary
+				?? null;
+		}
+		return qualification.preliminary
+			?? company.qualification_preliminary
+			?? null;
+	}
+
+	function renderQualificationPreliminary(company, which) {
+		if (qualificationPreliminary(company, which) !== true) {
+			return '';
+		}
+		return `
+			<p class="ai-sales-qualification-preliminary" role="status">
+				<strong>${escapeHtml(researchTr('qualification_preliminary', 'Preliminary qualification'))}</strong>
+				${escapeHtml(researchTr('qualification_preliminary_message', 'This assessment is preliminary: the available evidence is limited and the score may change after new research.'))}
+			</p>`;
+	}
+
+	function renderQualificationIntegrity(company, which) {
+		const qualification =
+			researchViewModel(company).qualification || {};
+		const integrity = which === 'latest_attempt'
+			? qualification.latest_attempt?.breakdown_integrity
+			: qualification.breakdown_integrity
+				?? company.qualification_breakdown_integrity;
+		if (!integrity || integrity.valid !== false) {
+			return '';
+		}
+		return `
+			<p class="ai-sales-qualification-integrity" role="alert">
+				${escapeHtml(researchTr('qualification_breakdown_integrity_warning', 'The stored scoring breakdown contains inconsistent contributions; re-qualify to regenerate it.'))}
+			</p>`;
+	}
+
+	// Compact collapsible qualification history below the
+	// scoring breakdown, lazy-loaded from the bounded
+	// read-only history endpoint on first open.
+	function renderQualificationHistory(company) {
+		const companyId = Number(company.sales_company_id);
+		if (!Number.isFinite(companyId) || companyId <= 0) {
+			return '';
+		}
+		return `
+			<details class="ai-sales-qualification-history" data-qualification-history="${companyId}">
+				<summary>${escapeHtml(researchTr('qualification_history', 'Qualification history'))}</summary>
+				<div class="ai-sales-qualification-history-body" data-qualification-history-body>
+					<p class="ai-sales-qualification-history-empty">${escapeHtml(researchTr('qualification_history_loading', 'Loading history...'))}</p>
+				</div>
+			</details>`;
+	}
+
+	function renderQualificationHistoryEntries(entries) {
+		if (!Array.isArray(entries) || entries.length === 0) {
+			return `<p class="ai-sales-qualification-history-empty">${escapeHtml(researchTr('qualification_history_empty', 'No qualification history recorded yet.'))}</p>`;
+		}
+		return `<ul class="ai-sales-qualification-history-list">${entries.map(entry => {
+			const badges = [];
+			if (entry.is_current) {
+				badges.push(researchTr('qualification_history_current', 'Current'));
+			} else {
+				badges.push(researchTr('qualification_history_historical', 'Historical'));
+			}
+			if (entry.preliminary === true) {
+				badges.push(researchTr('qualification_preliminary', 'Preliminary qualification'));
+			}
+			if (String(entry.outcome || '').toUpperCase() === 'INSUFFICIENT_EVIDENCE') {
+				badges.push(researchTr('status_insufficient', 'INSUFFICIENT'));
+			}
+			const score = qualificationNumber(entry.business_fit);
+			return `
+				<li class="ai-sales-qualification-history-entry">
+					<div class="ai-sales-qualification-history-head">
+						<strong>${score === null ? '-' : escapeHtml(qualificationScoreText(score))}<small> / 100</small></strong>
+						<span>${escapeHtml(qualificationLevelLabel(entry.level) || '-')}</span>
+						${badges.map(badge => `<span class="bubble ai-sales-qualification-history-badge">${escapeHtml(badge)}</span>`).join('')}
+					</div>
+					<p class="ai-sales-qualification-history-meta">
+						${escapeHtml(entry.qualified_at || '')}
+						${entry.model_version ? ` · ${escapeHtml(entry.model_version)}` : ''}
+						${entry.evidence_confidence !== null && entry.evidence_confidence !== undefined ? ` · ${escapeHtml(researchTr('evidence_confidence', 'Evidence confidence'))} ${escapeHtml(qualificationScoreText(entry.evidence_confidence))}` : ''}
+						${entry.contact_readiness !== null && entry.contact_readiness !== undefined ? ` · ${escapeHtml(researchTr('contact_readiness', 'Contact readiness'))} ${escapeHtml(qualificationScoreText(entry.contact_readiness))}` : ''}
+					</p>
+					${entry.reason ? `<p class="ai-sales-qualification-history-reason">${escapeHtml(entry.reason)}</p>` : ''}
+				</li>`;
+		}).join('')}</ul>`;
+	}
+
+	async function loadQualificationHistory(details) {
+		if (!details || details.dataset.historyLoaded === '1') {
+			return;
+		}
+		details.dataset.historyLoaded = '1';
+		const companyId = Number(details.dataset.qualificationHistory);
+		const body = details.querySelector('[data-qualification-history-body]');
+		try {
+			const response = await fetch(
+				`api/get_sales_qualification_history.php?sales_company_id=${companyId}&limit=20`,
+				{ headers: { 'Accept': 'application/json' } }
+			);
+			const data = await response.json();
+			if (!response.ok || !data.success) {
+				throw new Error(data.message || 'history');
+			}
+			if (body && details.isConnected) {
+				body.innerHTML = renderQualificationHistoryEntries(
+					data.data?.history
+				);
+			}
+		} catch (error) {
+			details.dataset.historyLoaded = '';
+			if (body && details.isConnected) {
+				body.innerHTML = `<p class="ai-sales-qualification-history-empty">${escapeHtml(researchTr('qualification_history_failed', 'Could not load qualification history.'))}</p>`;
+			}
+		}
 	}
 
 	// Explicit qualify action; the existing details-view
@@ -4457,8 +4622,11 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 					researchTr('qualification_reason', 'Reason'),
 					`${researchTr('qualification_stale', 'Historical score — stale, not current.')} ${reason}`
 				)}
+				${renderQualificationPreliminary(company)}
+				${renderQualificationIntegrity(company)}
 				${renderQualificationBreakdown(company, 'historical')}
 				${renderQualificationBreakdown(company, 'latest_attempt')}
+				${renderQualificationHistory(company)}
 				${extra || renderQualifyButton(company, 'requalify_company', 'Re-qualify')}
 				${dateLine()}
 				${renderQualificationModelVersion(company)}
@@ -4489,7 +4657,10 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 					researchTr('qualification_reason', 'Reason'),
 					latestReason
 				) : ''}
+				${renderQualificationPreliminary(company, 'latest_attempt')}
+				${renderQualificationIntegrity(company, 'latest_attempt')}
 				${renderQualificationBreakdown(company, 'latest_attempt')}
+				${renderQualificationHistory(company)}
 				${renderQualifyButton(company, 'requalify_company', 'Re-qualify')}
 				${dateLine()}
 				${renderQualificationModelVersion(company)}
@@ -4573,7 +4744,10 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 				researchTr('qualification_reason', 'Reason'),
 				company.qualification_reason
 			) : ''}
+			${renderQualificationPreliminary(company)}
+			${renderQualificationIntegrity(company)}
 			${renderQualificationBreakdown(company)}
+			${renderQualificationHistory(company)}
 			${renderQualifyButton(company, 'requalify_company', 'Re-qualify')}
 			${dateLine()}
 			${renderQualificationModelVersion(company)}
@@ -5083,6 +5257,13 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 		// Resume an async research job after refresh /
 		// reopening; best-effort and user-scoped.
 		recoverResearchJob(company);
+
+		const historyDetails = document.querySelector('[data-qualification-history]');
+		historyDetails?.addEventListener('toggle', () => {
+			if (historyDetails.open) {
+				loadQualificationHistory(historyDetails);
+			}
+		});
 
 		const qualificationButton = document.querySelector('[data-qualify-company-id]');
 
