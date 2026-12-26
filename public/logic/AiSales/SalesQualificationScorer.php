@@ -138,10 +138,12 @@ final class SalesQualificationScorer
 		if (
 			strtoupper((string) ($company["research_status"] ?? ""))
 				=== "INSUFFICIENT_EVIDENCE"
-			&& !$insufficient
+			&& $sufficiency["has_activity_evidence"]
 		) {
-			// Historical verified evidence exists even though the
-			// latest research attempt was insufficient (Onelux shape).
+			// Historical activity evidence exists even though
+			// the latest research attempt was insufficient
+			// (Onelux shape), whether or not it is enough for
+			// a definitive qualification level.
 			$flags[] = "research_status_insufficient";
 		}
 
