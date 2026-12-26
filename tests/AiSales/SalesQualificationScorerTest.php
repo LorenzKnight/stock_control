@@ -277,19 +277,160 @@ final class SalesQualificationScorerTest extends TestCase
 		);
 	}
 
-	public function testOneluxLikeThinEvidenceIsCompletedLowNotInsufficient(): void
+	public function testOneluxLikeThinEvidenceIsPreliminaryNotPoorFit(): void
 	{
 		$result = SalesQualificationScorer::score($this->oneluxLike(), []);
 
-		// Verified activity evidence exists, so this is a poor fit,
-		// not insufficient evidence, despite the research status.
-		$this->assertSame('COMPLETED', $result['outcome']);
-		$this->assertSame('LOW', $result['level']);
-		$this->assertLessThan(40, $result['business_fit']);
+		// One verified activity snippet ("automotive LED
+		// lighting distribution") plus an inferred industry
+		// label is limited knowledge, not affirmative evidence
+		// of poor fit: the provisional fit stays reported, but
+		// no definitive LOW level is assigned.
+		$this->assertSame(18, $result['business_fit']);
+		$this->assertSame('INSUFFICIENT_EVIDENCE', $result['outcome']);
+		$this->assertNull($result['level']);
+		$this->assertTrue($result['preliminary']);
+		$this->assertContains('preliminary_assessment', $result['flags']);
+		$this->assertContains(
+			'limited_evidence_not_poor_fit',
+			$result['flags']
+		);
 		$this->assertContains(
 			'research_status_insufficient',
 			$result['flags']
 		);
+		$sufficiency = $result['evidence_sufficiency'];
+		$this->assertTrue($sufficiency['has_activity_evidence']);
+		$this->assertFalse($sufficiency['affirmative_poor_fit']);
+		$this->assertFalse($sufficiency['broad_coverage']);
+		$this->assertFalse(
+			$sufficiency['sufficient_for_definitive_low']
+		);
+		$this->assertContains('limited_evidence', $sufficiency['basis']);
+	}
+
+	public function testSparseDescriptionIsInsufficientPreliminary(): void
+	{
+		$result = SalesQualificationScorer::score([
+			'name' => 'Sparse Co',
+			'description' => 'Empresa familiar en Santo Domingo',
+			'research_status' => 'COMPLETED',
+			'researched_at' => '2026-12-20 09:00:00',
+			'scored_at' => '2026-12-26 09:00:00',
+			'research_evidence' => [],
+		], []);
+
+		$this->assertSame('INSUFFICIENT_EVIDENCE', $result['outcome']);
+		$this->assertNull($result['level']);
+		$this->assertTrue($result['preliminary']);
+		$this->assertSame(
+			1,
+			$result['evidence_sufficiency']['informative_snippets']
+		);
+	}
+
+	public function testBroadDocumentedLowFitIsDefinitiveLow(): void
+	{
+		// Three verified snippets across three fields document
+		// the business model well; scoring low on that broad
+		// coverage is a genuine poor fit, not uncertainty.
+		$result = SalesQualificationScorer::score([
+			'name' => 'Hotel Brisa',
+			'research_status' => 'COMPLETED',
+			'researched_at' => '2026-12-20 09:00:00',
+			'scored_at' => '2026-12-26 09:00:00',
+			'research_evidence' => [
+				'identity_fields' => [
+					[
+						'field' => 'industry',
+						'value' => 'Hospitality and tourism',
+						'state' => 'verified',
+						'source_urls' => ['https://brisa.example.com/'],
+					],
+					[
+						'field' => 'business_activity',
+						'value' => 'Operates a hotel with restaurant '
+							. 'and guided tours for visitors',
+						'state' => 'verified',
+						'source_urls' => ['https://brisa.example.com/'],
+					],
+					[
+						'field' => 'description',
+						'value' => 'Family hotel offering rooms, '
+							. 'breakfast and local excursions',
+						'state' => 'verified',
+						'source_urls' => ['https://brisa.example.com/'],
+					],
+				],
+			],
+		], []);
+
+		$this->assertSame('COMPLETED', $result['outcome']);
+		$this->assertSame('LOW', $result['level']);
+		$this->assertFalse($result['preliminary']);
+		$this->assertTrue(
+			$result['evidence_sufficiency']['broad_coverage']
+		);
+		$this->assertSame('poor_business_fit', $result['reason_code']);
+	}
+
+	public function testAffirmativeIncompatibleEvidenceIsDefinitiveLow(): void
+	{
+		// A single verified snippet can still prove poor fit
+		// when it affirmatively states an incompatible model.
+		$result = SalesQualificationScorer::score([
+			'name' => 'Carga Express',
+			'research_status' => 'COMPLETED',
+			'researched_at' => '2026-12-20 09:00:00',
+			'scored_at' => '2026-12-26 09:00:00',
+			'research_evidence' => [
+				'identity_fields' => [
+					[
+						'field' => 'business_activity',
+						'value' => 'Freight forwarding only; '
+							. 'does not hold inventory',
+						'state' => 'verified',
+						'source_urls' => ['https://carga.example.com/'],
+					],
+				],
+			],
+		], []);
+
+		$this->assertSame('COMPLETED', $result['outcome']);
+		$this->assertSame('LOW', $result['level']);
+		$this->assertFalse($result['preliminary']);
+		$this->assertTrue(
+			$result['evidence_sufficiency']['affirmative_poor_fit']
+		);
+	}
+
+	public function testSparsePositiveEvidenceIsPreliminaryAssessment(): void
+	{
+		$result = SalesQualificationScorer::score([
+			'name' => 'Ferretería Sol',
+			'research_status' => 'COMPLETED',
+			'researched_at' => '2026-12-20 09:00:00',
+			'scored_at' => '2026-12-26 09:00:00',
+			'research_evidence' => [
+				'identity_fields' => [
+					[
+						'field' => 'business_activity',
+						'value' => 'Ferretería pyme con almacén '
+							. 'propio y amplio catálogo de productos',
+						'state' => 'verified',
+						'source_urls' => ['https://sol.example.com/'],
+					],
+				],
+			],
+		], []);
+
+		// Positive evidence may indicate fit preliminarily;
+		// uncertainty is never presented as a definitive
+		// negative qualification.
+		$this->assertSame('COMPLETED', $result['outcome']);
+		$this->assertContains($result['level'], ['MEDIUM', 'HIGH']);
+		$this->assertTrue($result['preliminary']);
+		$this->assertContains('preliminary_assessment', $result['flags']);
 	}
 
 	public function testHighFitWithNoContactsKeepsFitAndZeroReadiness(): void
@@ -581,6 +722,7 @@ final class SalesQualificationScorerTest extends TestCase
 		$this->assertSame('INSUFFICIENT_EVIDENCE', $result['outcome']);
 		$this->assertNull($result['level']);
 		$this->assertSame('insufficient_evidence', $result['reason_code']);
+		$this->assertFalse($result['preliminary']);
 		$this->assertArrayHasKey('business_fit', $result);
 	}
 
@@ -646,7 +788,11 @@ final class SalesQualificationScorerTest extends TestCase
 		// Moderate indicator (18) halved for inferred evidence.
 		$this->assertSame(9, $own['points']);
 		$this->assertSame('inferred', $own['verification_status']);
-		$this->assertSame('COMPLETED', $result['outcome']);
+		// One inferred snippet is limited evidence: the
+		// provisional points stand, but no definitive level.
+		$this->assertSame('INSUFFICIENT_EVIDENCE', $result['outcome']);
+		$this->assertNull($result['level']);
+		$this->assertTrue($result['preliminary']);
 	}
 
 	public function testConflictingEvidenceLowersConfidence(): void

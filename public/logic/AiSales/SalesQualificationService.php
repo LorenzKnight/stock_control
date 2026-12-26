@@ -158,9 +158,15 @@ class SalesQualificationService
 
 			$insufficient =
 				$result['outcome'] === self::OUTCOME_INSUFFICIENT;
+			// Preliminary either because research is not
+			// completed or because the scorer's evidence
+			// coverage is too limited for a definitive
+			// verdict (sparse low evidence never becomes a
+			// definitive LOW; it is insufficient instead).
 			$preliminary =
 				strtoupper((string)($company['research_status'] ?? ''))
-				!== 'COMPLETED';
+				!== 'COMPLETED'
+				|| !empty($result['preliminary']);
 			$historicalScore = isset($company['qualification_score'])
 				&& $company['qualification_score'] !== ''
 				? (int)$company['qualification_score']
@@ -186,6 +192,8 @@ class SalesQualificationService
 				'contributions' => $result['contributions'],
 				'flags' => $result['flags'],
 				'caps' => $result['caps'],
+				'evidence_sufficiency' =>
+					$result['evidence_sufficiency'] ?? null,
 				'preserved_historical' => $preserved,
 				'attempted_at' => $qualifiedAt,
 			];
@@ -255,6 +263,8 @@ class SalesQualificationService
 				'contributions' => $result['contributions'],
 				'flags' => $result['flags'],
 				'caps' => $result['caps'],
+				'evidence_sufficiency' =>
+					$result['evidence_sufficiency'] ?? null,
 				'breakdown' => $breakdown,
 				'snapshot' => $snapshot,
 				'preliminary' => $preliminary,
@@ -744,6 +754,12 @@ class SalesQualificationService
 			'contributions' => $result['contributions'] ?? [],
 			'flags' => $result['flags'] ?? [],
 			'caps' => $result['caps'] ?? [],
+			'preliminary' => !empty($result['preliminary']),
+			'evidence_sufficiency' => is_array(
+				$result['evidence_sufficiency'] ?? null
+			)
+				? $result['evidence_sufficiency']
+				: null,
 		];
 	}
 
@@ -757,8 +773,13 @@ class SalesQualificationService
 			: 'UNSPECIFIED';
 
 		if ($result['outcome'] === self::OUTCOME_INSUFFICIENT) {
-			$reason = 'Insufficient evidence to qualify this '
-				. 'company yet (reason code: ' . $code . ').';
+			$reason = $preliminary
+				? 'Preliminary assessment only: the available '
+					. 'evidence is too limited to conclude this '
+					. 'company is a poor fit (reason code: '
+					. $code . ').'
+				: 'Insufficient evidence to qualify this '
+					. 'company yet (reason code: ' . $code . ').';
 			if ($preserved) {
 				$reason .= ' The previous qualification is '
 					. 'preserved as historical.';

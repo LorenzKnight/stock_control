@@ -37,8 +37,22 @@ final class SalesResearchViewModel
 		'verified' => 2
 	];
 
-	public static function fromCompany(array $company, ?array $contacts = null): array
-	{
+	/**
+	 * $canonicalStaleness is the verdict computed
+	 *        once from the original persisted inputs by the
+	 *        caller (enrichCompany). When provided it is used
+	 *        verbatim: the verdict is never recomputed against
+	 *        presentation-reconciled evidence, whose shape
+	 *        differs from the stored snapshot inputs and would
+	 *        produce false STALE results. Direct callers that
+	 *        pass a raw stored row may omit it.
+	 * @param array{stale: bool, reason_code: ?string}|null $canonicalStaleness
+	 */
+	public static function fromCompany(
+		array $company,
+		?array $contacts = null,
+		?array $canonicalStaleness = null
+	): array {
 		$evidence = self::decodeEvidence(
 			$company['research_evidence'] ?? null
 		);
@@ -191,12 +205,14 @@ final class SalesResearchViewModel
 		$staleness = SalesResearchIdentity::qualificationStaleness(
 			$company
 		);
-		// Canonical snapshot staleness is the only verdict.
+		// Canonical snapshot staleness is the only verdict,
+		// calculated once from the original persisted inputs.
 		// JavaScript renders stale/stale_reason_code verbatim.
-		$canonical = SalesQualificationService::staleness(
-			$company,
-			$contacts
-		);
+		$canonical = $canonicalStaleness
+			?? SalesQualificationService::staleness(
+				$company,
+				$contacts
+			);
 		$qualificationStale = $canonical['stale'];
 		$score = $company['qualification_score'] ?? null;
 		$breakdown = $company['qualification_breakdown'] ?? null;

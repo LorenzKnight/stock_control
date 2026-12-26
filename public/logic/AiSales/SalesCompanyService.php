@@ -157,10 +157,16 @@ class SalesCompanyService
 			$staleness["latest_research_at"];
 		// Canonical presentation contract (additive; legacy
 		// keys above keep their shape for existing consumers).
+		// Pass the single canonical verdict (computed above
+		// from the raw stored row) into the view model so
+		// legacy fields, the view model and JavaScript all
+		// display the same result; it must not be recomputed
+		// against the reconciled evidence shape.
 		$company["research_view_model"] =
 			SalesResearchViewModel::fromCompany(
 				$company,
-				$contacts
+				$contacts,
+				$canonical
 			);
 		return $company;
 	}

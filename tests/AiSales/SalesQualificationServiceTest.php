@@ -306,6 +306,64 @@ final class SalesQualificationServiceTest extends TestCase
 		$this->assertContains('INSUFFICIENT_EVIDENCE', $insert[1]);
 	}
 
+	public function testSparsePreliminaryAttemptPreservesHistoricalScore(): void
+	{
+		// Research completed, but the scorer found only
+		// limited evidence: preliminary comes from evidence
+		// sufficiency, and the historical score survives.
+		$company = $this->company([
+			'qualification_status' => 'COMPLETED',
+			'qualification_score' => 82,
+			'qualification_level' => 'HIGH',
+			'qualified_at' => '2026-12-01 10:00:00',
+		]);
+		$contacts = [$this->contact()];
+		$state = $this->stateFor($company, $contacts);
+		$service = $this->makeService(
+			[$company],
+			$contacts,
+			$state,
+			fn (): array => $this->scorerResult([
+				'outcome' => 'INSUFFICIENT_EVIDENCE',
+				'business_fit' => 18,
+				'level' => null,
+				'reason_code' => 'insufficient_evidence',
+				'preliminary' => true,
+				'flags' => [
+					'insufficient_evidence',
+					'limited_evidence_not_poor_fit',
+					'preliminary_assessment',
+				],
+				'evidence_sufficiency' => [
+					'has_activity_evidence' => true,
+					'sufficient_for_definitive_low' => false,
+					'preliminary' => true,
+					'basis' => ['limited_evidence'],
+				],
+			])
+		);
+
+		$result = $service->qualify(7, 3);
+
+		$this->assertSame('INSUFFICIENT', $result['status']);
+		$this->assertTrue($result['preliminary']);
+		$this->assertTrue($result['preserved_historical']);
+		$this->assertSame(82, $result['score']);
+		$this->assertSame('HIGH', $result['level']);
+		$this->assertSame(18, $result['business_fit']);
+		$this->assertTrue(
+			$result['breakdown']['evidence_sufficiency']['preliminary']
+		);
+		$this->assertStringContainsString(
+			'too limited to conclude',
+			$result['reason']
+		);
+		$this->assertStringContainsString(
+			'preserved as historical',
+			$result['reason']
+		);
+	}
+
 	public function testInsufficientEvidenceWithoutHistory(): void
 	{
 		$company = $this->company([

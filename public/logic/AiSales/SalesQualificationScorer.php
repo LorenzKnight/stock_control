@@ -27,11 +27,18 @@ namespace App\AiSales;
  *   a relevant person? Missing contacts never reduce business_fit.
  *   A published email is not a deliverability verification.
  *
- * Unknown stays unknown: with no verified/inferred business
- * activity or industry evidence at all the outcome is
- * INSUFFICIENT_EVIDENCE and level is null (business_fit is still
- * reported as the provisional computed value). Evidence present but
- * weak is a poor fit: COMPLETED with level LOW.
+ * Unknown stays unknown. A definitive LOW requires affirmative
+ * poor-fit evidence (an explicit cap: no own inventory, 3PL,
+ * freight-only or service-only) or broad documented coverage
+ * (at least three informative business snippets, at least two
+ * verified, across at least two distinct fields) that still
+ * scores below 40. Sparse evidence that merely fails to match
+ * fit keywords is limited knowledge, not poor fit: the outcome
+ * is INSUFFICIENT_EVIDENCE, level is null, business_fit is the
+ * provisional computed value and the assessment is preliminary,
+ * so a historical score is preserved instead of overwritten by
+ * uncertainty. Positive evidence may still produce a preliminary
+ * MEDIUM/HIGH assessment before coverage is broad.
  *
  * Pure function of its inputs, except freshness, which compares
  * researched_at against $company['scored_at'] when provided and
@@ -112,9 +119,21 @@ final class SalesQualificationScorer
 		);
 		$readiness = self::scoreContactReadiness($contacts, $flags);
 
-		$insufficient = !self::hasActivityEvidence($snippets);
+		$sufficiency = self::evidenceSufficiency($snippets, $fit);
+		$insufficient = !$sufficiency["has_activity_evidence"]
+			|| (
+				$fit["business_fit"] < 40
+				&& !$sufficiency["sufficient_for_definitive_low"]
+			);
+		$preliminary = $sufficiency["preliminary"];
 		if ($insufficient) {
 			$flags[] = "insufficient_evidence";
+			if ($sufficiency["has_activity_evidence"]) {
+				$flags[] = "limited_evidence_not_poor_fit";
+			}
+		}
+		if ($preliminary) {
+			$flags[] = "preliminary_assessment";
 		}
 		if (
 			strtoupper((string) ($company["research_status"] ?? ""))
@@ -162,7 +181,9 @@ final class SalesQualificationScorer
 				$readiness["contributions"]
 			),
 			"flags" => array_values(array_unique($flags)),
-			"caps" => $fit["caps"]
+			"caps" => $fit["caps"],
+			"preliminary" => $preliminary,
+			"evidence_sufficiency" => $sufficiency
 		];
 	}
 
@@ -462,6 +483,83 @@ final class SalesQualificationScorer
 			}
 		}
 		return false;
+	}
+
+	/**
+	 * Deterministic minimum-evidence sufficiency. Absence of
+	 * fit keywords in sparse text proves nothing about the
+	 * company, so a definitive LOW needs either affirmative
+	 * poor-fit evidence (an explicit incompatibility cap) or
+	 * broad documented coverage that still scores low.
+	 * Anything thinner is a preliminary assessment: positive
+	 * evidence may indicate MEDIUM/HIGH, but a low provisional
+	 * value stays INSUFFICIENT_EVIDENCE with a null level.
+	 */
+	private static function evidenceSufficiency(
+		array $snippets,
+		array $fit
+	): array {
+		$informative = 0;
+		$verifiedInformative = 0;
+		$fields = [];
+		foreach ($snippets as $snippet) {
+			// The AI summary is inference about the evidence,
+			// never an independent documented fact.
+			if ($snippet["field"] === "summary") {
+				continue;
+			}
+			$informative++;
+			$fields[$snippet["field"]] = true;
+			if ($snippet["status"] === "verified") {
+				$verifiedInformative++;
+			}
+		}
+		$affirmativePoorFit = false;
+		foreach ($fit["caps"] as $cap) {
+			if (in_array($cap["code"], [
+				"no_own_inventory",
+				"third_party_logistics",
+				"freight_only",
+				"service_only"
+			], true)) {
+				$affirmativePoorFit = true;
+			}
+		}
+		$broadCoverage = $informative >= 3
+			&& $verifiedInformative >= 2
+			&& count($fields) >= 2;
+		$hasActivity = self::hasActivityEvidence($snippets);
+		$basis = [];
+		if (!$hasActivity) {
+			$basis[] = "no_activity_evidence";
+		}
+		if ($affirmativePoorFit) {
+			$basis[] = "affirmative_poor_fit_evidence";
+		}
+		if ($broadCoverage) {
+			$basis[] = "broad_documented_coverage";
+		}
+		if (
+			$hasActivity
+			&& !$affirmativePoorFit
+			&& !$broadCoverage
+		) {
+			$basis[] = "limited_evidence";
+		}
+		return [
+			"has_activity_evidence" => $hasActivity,
+			"informative_snippets" => $informative,
+			"verified_informative_snippets" => $verifiedInformative,
+			"distinct_fields" => count($fields),
+			"affirmative_poor_fit" => $affirmativePoorFit,
+			"broad_coverage" => $broadCoverage,
+			"sufficient_for_definitive_low" =>
+				$affirmativePoorFit || $broadCoverage,
+			"preliminary" => $hasActivity
+				&& !$affirmativePoorFit
+				&& !$broadCoverage,
+			"basis" => $basis
+		];
 	}
 
 	// ---------------------------------------------------------------
