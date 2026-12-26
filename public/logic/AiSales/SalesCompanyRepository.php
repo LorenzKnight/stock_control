@@ -367,41 +367,6 @@ class SalesCompanyRepository
 	}
 
 
-	public function updateQualification(
-		int $salesCompanyId,
-		array $data
-	): void {
-		if ($salesCompanyId <= 0) {
-			throw new \InvalidArgumentException(
-				"Invalid sales company ID."
-			);
-		}
-
-
-		$result =
-			\update_table(
-				"sales_companies",
-				$data,
-				[
-					"sales_company_id" =>
-						$salesCompanyId
-				],
-				[
-					"return_type" =>
-						"array"
-				]
-			);
-
-
-		if (
-			!is_array($result) ||
-			empty($result["success"])
-		) {
-			throw new \RuntimeException(
-				"Could not update company qualification."
-			);
-		}
-	}
 
 
 	public function updateContactSearch(

@@ -69,9 +69,15 @@ final class SalesQualificationScorer
 		"description"
 	];
 
+	// Phase 2 channel_provenance statuses that independently
+	// verify the channel they are attached to. MANUAL and
+	// VERIFIED are the persisted provenance values written by
+	// SalesContactService::normalizeProvenance().
 	private const VERIFIED_CHANNEL_STATUSES = [
 		"OFFICIAL_PUBLISHED",
 		"EXTERNALLY_CORROBORATED",
+		"MANUAL",
+		"VERIFIED",
 		"MANUALLY_VERIFIED",
 		"MANUAL_VERIFIED"
 	];
@@ -207,7 +213,8 @@ final class SalesQualificationScorer
 				"field" => $field,
 				"value" => $value,
 				"status" => $status,
-				"source_urls" => self::urlList($entry["source_urls"] ?? []),
+				"source_urls" => self::entrySourceUrls($entry, $evidence),
+				"source_indexes" => self::indexList($entry["source_indexes"] ?? []),
 				"strength" => strtolower((string) ($entry["strength"] ?? ""))
 			];
 			$existing = $entries[$field] ?? null;
@@ -222,6 +229,12 @@ final class SalesQualificationScorer
 					array_merge(
 						$existing["source_urls"],
 						$candidate["source_urls"]
+					)
+				));
+				$entries[$field]["source_indexes"] = array_values(array_unique(
+					array_merge(
+						$existing["source_indexes"],
+						$candidate["source_indexes"]
 					)
 				));
 			}
@@ -241,7 +254,7 @@ final class SalesQualificationScorer
 			return [];
 		}
 		$claims = [];
-		$push = function ($entry, string $groupStatus) use (&$claims): void {
+		$push = function ($entry, string $groupStatus) use (&$claims, $evidence): void {
 			if (is_string($entry)) {
 				$entry = ["text" => $entry];
 			}
@@ -265,7 +278,8 @@ final class SalesQualificationScorer
 				),
 				"text" => $text,
 				"status" => $status,
-				"source_urls" => self::urlList($entry["source_urls"] ?? []),
+				"source_urls" => self::entrySourceUrls($entry, $evidence),
+				"source_indexes" => self::indexList($entry["source_indexes"] ?? []),
 				"strength" => strtolower((string) ($entry["strength"] ?? ""))
 			];
 		};
@@ -306,7 +320,8 @@ final class SalesQualificationScorer
 			string $text,
 			string $status,
 			string $field,
-			array $sourceUrls
+			array $sourceUrls,
+			array $sourceIndexes = []
 		) use (&$snippets): void {
 			$text = trim($text);
 			if (
@@ -327,7 +342,8 @@ final class SalesQualificationScorer
 					"norm" => $norm,
 					"status" => $status,
 					"field" => $field,
-					"source_urls" => $sourceUrls
+					"source_urls" => $sourceUrls,
+					"source_indexes" => $sourceIndexes
 				];
 				return;
 			}
@@ -344,6 +360,9 @@ final class SalesQualificationScorer
 			$snippets[$norm]["source_urls"] = array_values(array_unique(
 				array_merge($existing["source_urls"], $sourceUrls)
 			));
+			$snippets[$norm]["source_indexes"] = array_values(array_unique(
+				array_merge($existing["source_indexes"], $sourceIndexes)
+			));
 		};
 
 		$fitFields = [
@@ -358,7 +377,8 @@ final class SalesQualificationScorer
 					$entry["value"],
 					$entry["status"],
 					$field,
-					$entry["source_urls"]
+					$entry["source_urls"],
+					$entry["source_indexes"] ?? []
 				);
 			}
 		}
@@ -371,25 +391,42 @@ final class SalesQualificationScorer
 				$claim["text"],
 				$claim["status"],
 				$claim["field"] === "" ? "claim" : $claim["field"],
-				$claim["source_urls"]
+				$claim["source_urls"],
+				$claim["source_indexes"] ?? []
 			);
 		}
-		$summary = $evidence["summary"] ?? $company["summary"] ?? null;
+		$summary = $evidence["summary"] ?? $company["summary"] ?? $company["research_summary"] ?? null;
 		if (is_string($summary)) {
 			// An AI summary is inference, never verified evidence.
 			$add($summary, "inferred", "summary", []);
 		}
+		$flatAliases = [
+			"inventory_context" => ["inventory_context", "research_inventory_context"]
+		];
 		foreach ($fitFields as $field) {
-			$value = $company[$field] ?? null;
-			if (!is_string($value) || trim($value) === "") {
+			$value = null;
+			foreach ($flatAliases[$field] ?? [$field] as $alias) {
+				if (is_string($company[$alias] ?? null) && trim($company[$alias]) !== "") {
+					$value = $company[$alias];
+					break;
+				}
+			}
+			if ($value === null) {
 				continue;
 			}
-			// A stored flat value alone is inferred; the identity
-			// entry (or manual verification) decides otherwise.
-			$status = $identity[$field]["status"] ?? "inferred";
+			// A verified identity entry verifies only its own
+			// matching value. A different flat database value
+			// is never promoted by unrelated historical
+			// provenance: it stays inferred, without the
+			// entry's source references. Manual verification
+			// of the field itself still verifies the flat value.
+			$entry = $identity[$field] ?? null;
+			$matches = $entry !== null
+				&& $entry["value"] !== ""
+				&& self::normalizeText($entry["value"])
+					=== self::normalizeText($value);
+			$status = $matches ? $entry["status"] : "inferred";
 			if ($status === "unknown") {
-				// A present flat value is inferred evidence even
-				// when the stored identity entry still says unknown.
 				$status = "inferred";
 			}
 			if (in_array($field, $manualFields, true)) {
@@ -399,7 +436,8 @@ final class SalesQualificationScorer
 				$value,
 				$status,
 				$field,
-				$identity[$field]["source_urls"] ?? []
+				$matches ? $entry["source_urls"] : [],
+				$matches ? ($entry["source_indexes"] ?? []) : []
 			);
 		}
 		return array_values($snippets);
@@ -433,7 +471,11 @@ final class SalesQualificationScorer
 	private static function scoreBusinessFit(array $snippets, array &$flags): array
 	{
 		$config = self::fitKeywordConfig();
-		$claimed = []; // snippet norm => [matched keyword text => true]
+		$claimed = ["terms" => [], "concepts" => []];
+		// terms: snippet norm => [keyword text => true];
+		// concepts: semantic fact => true, claimed globally so
+		// the same fact in differently worded claims (EN/ES/SV
+		// synonyms) never counts for two criteria.
 		$byCriterion = [];
 
 		foreach (self::FIT_ORDER as $criterion) {
@@ -451,7 +493,8 @@ final class SalesQualificationScorer
 				$match = self::matchSnippet(
 					$snippet,
 					$config[$criterion],
-					$claimed[$snippet["norm"]] ?? []
+					$claimed["terms"][$snippet["norm"]] ?? [],
+					$claimed["concepts"]
 				);
 				if ($match === null) {
 					continue;
@@ -461,6 +504,14 @@ final class SalesQualificationScorer
 					$match["tier"],
 					$snippet["status"]
 				);
+				// Deterministic, order-independent choice:
+				// points, verified status, distinct matched
+				// concepts, then lexical norm.
+				$concepts = count(array_unique(array_map(
+					static fn (string $term): string =>
+						self::conceptOf($term),
+					$match["matched"]
+				)));
 				if (
 					$best === null
 					|| $points > $best["points"]
@@ -469,11 +520,23 @@ final class SalesQualificationScorer
 						&& $snippet["status"] === "verified"
 						&& $best["snippet"]["status"] !== "verified"
 					)
+					|| (
+						$points === $best["points"]
+						&& $snippet["status"] === $best["snippet"]["status"]
+						&& $concepts > $best["concepts"]
+					)
+					|| (
+						$points === $best["points"]
+						&& $snippet["status"] === $best["snippet"]["status"]
+						&& $concepts === $best["concepts"]
+						&& strcmp($snippet["norm"], $best["snippet"]["norm"]) < 0
+					)
 				) {
 					$best = [
 						"points" => $points,
 						"tier" => $match["tier"],
 						"matched" => $match["matched"],
+						"concepts" => $concepts,
 						"snippet" => $snippet
 					];
 				}
@@ -491,10 +554,9 @@ final class SalesQualificationScorer
 				);
 				continue;
 			}
-			// Claim only the keyword text that earned the points:
-			// a distinct keyword group in the same snippet may
-			// still serve another criterion, the same text may not.
-			$claimed[$best["snippet"]["norm"]][$best["matched"][0]] = true;
+			foreach ($best["matched"] as $matchedTerm) {
+				self::claimTerm($claimed, $best["snippet"]["norm"], $matchedTerm);
+			}
 			$byCriterion[$criterion] = self::contribution(
 				"business_fit",
 				$criterion,
@@ -505,7 +567,8 @@ final class SalesQualificationScorer
 				$best["snippet"]["status"],
 				$best["snippet"]["status"] === "inferred"
 					? "inferred_evidence"
-					: "matched_" . $best["tier"] . "_evidence"
+					: "matched_" . $best["tier"] . "_evidence",
+				$best["snippet"]["source_indexes"] ?? []
 			);
 		}
 
@@ -563,29 +626,35 @@ final class SalesQualificationScorer
 		int $max
 	): array {
 		$explicit = [
-			"manual (stock|inventory|inventario|lager)",
-			"(stock|inventory|inventario) (control|management|gestion|hantering)",
-			"control de (inventario|stock|existencias)",
-			"gestion de (inventario|stock|existencias)",
-			"lagerhantering|inventariehantering",
-			"spreadsheet|hoja de calculo|kalkylblad",
-			"\bexcel\b",
-			"stockouts?|out of stock|falta de stock|sin stock|agotad\w*|slutsalt",
+			// Confirmed pain only. Generic inventory
+			// management/control/system/ERP terminology
+			// describes a function or an existing system,
+			// never a confirmed operational problem.
+\t\t\t"manual (stock|inventory|inventario|lager)",
+\t\t\t"(inventario|stock|lager) manual",
+\t\t\t"(stock|inventory|inventario|lager) (is |es )?(managed|controlled|tracked|gestionado|controlado) manually",
+\t\t\t"(inventario|stock) (gestionado|controlado) manualmente",
+\t\t\t"manuell (lagerhantering|inventariehantering)",
+\t\t\t"(spreadsheet|hoja de calculo|kalkylblad|excel) (for|para|de) (inventory|stock|inventario|lager)",
+\t\t\t"(inventory|stock|inventario|lager) (in|en) (excel|spreadsheet|hoja de calculo|kalkylblad)",
+\t\t\t"stockouts?|out of stock|falta de stock|sin stock|slutsalt",
+\t\t\t"(frequent|recurrent|frecuentes|recurrentes) (stockouts|faltas de stock|agotamientos)",
 			"(inventory|stock|inventario) (problems?|issues?|errors?|problemas|errores)",
 			"problemas de (inventario|stock)",
 			"needs? (an? )?(inventory|stock) (system|control|software)",
 			"necesita (un )?(sistema|control) de inventario",
 			"behover (ett )?(lager|inventarie)system",
-			"inventory (tracking|software|system)",
-			"sistema de inventario",
-			"lagersystem"
+			"(difficulty|difficult|dificultad|problemas) (tracking|controlando|gestionando) (inventory|stock|inventario)",
+			"inventory discrepancies|discrepancias de inventario|lagerdifferenser",
+			"overstock|exceso de inventario|overlager"
 		];
 		$best = null;
 		foreach ($snippets as $snippet) {
 			$matched = self::matchPatterns(
 				$snippet["norm"],
 				$explicit,
-				$claimed[$snippet["norm"]] ?? []
+				$claimed["terms"][$snippet["norm"]] ?? [],
+				$claimed["concepts"]
 			);
 			if ($matched === []) {
 				continue;
@@ -602,10 +671,9 @@ final class SalesQualificationScorer
 			}
 		}
 		if ($best !== null) {
-			// Claim only the keyword text that earned the points:
-			// a distinct keyword group in the same snippet may
-			// still serve another criterion, the same text may not.
-			$claimed[$best["snippet"]["norm"]][$best["matched"][0]] = true;
+			foreach ($best["matched"] as $matchedTerm) {
+				self::claimTerm($claimed, $best["snippet"]["norm"], $matchedTerm);
+			}
 			return self::contribution(
 				"business_fit",
 				"operational_needs",
@@ -614,20 +682,22 @@ final class SalesQualificationScorer
 				$best["snippet"]["text"],
 				$best["snippet"]["source_urls"],
 				$best["snippet"]["status"],
-				"explicit_operational_need"
+				"explicit_operational_need",
+				$best["snippet"]["source_indexes"] ?? []
 			);
 		}
 
 		$potential = [
 			"catalog\w*|katalog\w*",
-			"sucursal\w*|branch\w*|filial\w*",
+			"sucursales|branches|filiales",
 			"puntos de venta|points of sale"
 		];
 		foreach ($snippets as $snippet) {
 			$matched = self::matchPatterns(
 				$snippet["norm"],
 				$potential,
-				$claimed[$snippet["norm"]] ?? []
+				$claimed["terms"][$snippet["norm"]] ?? [],
+				$claimed["concepts"]
 			);
 			if ($matched === []) {
 				continue;
@@ -656,10 +726,9 @@ final class SalesQualificationScorer
 				"no_evidence"
 			);
 		}
-		// Claim only the keyword text that earned the points:
-		// a distinct keyword group in the same snippet may
-		// still serve another criterion, the same text may not.
-		$claimed[$best["snippet"]["norm"]][$best["matched"][0]] = true;
+		foreach ($best["matched"] as $matchedTerm) {
+				self::claimTerm($claimed, $best["snippet"]["norm"], $matchedTerm);
+			}
 		return self::contribution(
 			"business_fit",
 			"operational_needs",
@@ -668,7 +737,8 @@ final class SalesQualificationScorer
 			$best["snippet"]["text"],
 			$best["snippet"]["source_urls"],
 			$best["snippet"]["status"],
-			"potential_opportunity"
+			"potential_opportunity",
+			$best["snippet"]["source_indexes"] ?? []
 		);
 	}
 
@@ -681,24 +751,33 @@ final class SalesQualificationScorer
 	{
 		return [
 			"own_inventory" => [
+				// Full points only for explicit own-stock
+				// evidence. Wholesale/distribution/retail/
+				// importing are commercial indicators, not
+				// proof of own physical inventory: they earn
+				// conservative partial (moderate) points.
 				"strong" => [
-					"distribuidor\w*|distributor\w*|distribuye|distribuyen|distributes|distributing",
-					"wholesale|mayorista\w*|al por mayor|grossist\w*|partihandel",
-					"retailer\w*|minorista\w*|detaljhandel|detaljist\w*",
-					"manufacturer\w*|fabricante\w*|fabrica\b|tillverkare|tillverkar",
-					"importador\w*|importer\w*|importor\w*|importerar|importa\b",
-					"own inventory|inventario propio|stock propio|eget lager|propio inventario",
-					"(we|they) sell|vende\w*|sells|selling|saljer|forsaljning",
-					"venta de|ventas de|sale of|sales of",
-					"tienda (online|virtual)|online store|webbutik|e commerce|comercio electronico"
+					"own inventory|inventario propio|stock propio|eget lager|propio inventario|existencias propias",
+					"(maintains|holds|keeps|mantiene|tiene|posee|hallar|har) (its own |su propio |eget )?(inventory|inventario|stock|lager)",
+					"inventory (in|at) (our|its|their) warehouse|inventario en (nuestro|su) almacen|produkter i (vart|eget) lager",
+					"in stock|en stock|stock disponible|disponibilidad inmediata|i lager|lagerbestand",
+					"almacena (sus )?productos|lagrar egna produkter|stores its own products"
 				],
 				"moderate" => [
+					"distribuidor\w*|distributor\w*|distribuye|distribuyen|distributes|distributing|distribucion|distribution",
+					"wholesale\w*|mayorista\w*|al por mayor|grossist\w*|partihandel|comercializadora\w*|comercializa\w*",
+					"retailer\w*|retail|minorista\w*|detaljhandel|detaljist\w*|detaljhandlare|aterforsaljare",
+					"manufacturer\w*|fabricante\w*|fabrica\b|tillverkare|tillverkar",
+					"importador\w*|importer\w*|importor\w*|importerar|importa\b",
+\t\t\t\t\t"(we|they) sell (products|goods|parts)|vende\\w* (productos|mercancia|repuestos|articulos)|sells (products|goods|parts)|saljer (produkter|varor|reservdelar)",
+\t\t\t\t\t"venta de (productos|mercancia|repuestos|articulos)|ventas de (productos|mercancia)|sale of (products|goods)|sales of (products|goods)",
+					"tienda (online|virtual)|online store|webbutik|e commerce|comercio electronico"
+				],
+				"weak" => [
 					"distribucion|distribution|distribu\w*",
 					"tienda\w*|store\w*|butik\w*|shop\w*",
 					"productos|products|produkter|mercancia|merchandise",
-					"comercio|commercial|comercial"
-				],
-				"weak" => [
+					"comercio|commercial|comercial",
 					"marca\w*|brand\w*|varumarke",
 					"clientes|customers|kunder"
 				]
@@ -750,8 +829,8 @@ final class SalesQualificationScorer
 					"electronica|electronics|elektronik"
 				],
 				"moderate" => [
-					"wholesale|mayorista\w*|grossist\w*",
-					"retail|minorista\w*|detaljhandel",
+					"wholesale\w*|mayorista\w*|grossist\w*|comercializadora\w*",
+					"retail|minorista\w*|detaljhandel|detaljhandlare|aterforsaljare",
 					"distribuidor\w*|distributor\w*",
 					"muebles|furniture|mobler",
 					"ropa|clothing|klader|textil\w*",
@@ -766,19 +845,21 @@ final class SalesQualificationScorer
 				]
 			],
 			"multi_location" => [
+				// Plural, numeric or explicitly multiple
+				// locations only: a singular branch/store
+				// never proves multiple locations.
 				"strong" => [
-					"sucursal\w*|branch\w*|filial\w*",
-					"multiple (locations|stores|branches)|varias (tiendas|ubicaciones)|flera butiker",
+					"sucursales|branches|filiales|filialer",
+					"([2-9]|[0-9]{2,}) (sucursales|branches|tiendas|stores|butiker|filiales|locations|ubicaciones)",
+					"(dos|tres|cuatro|cinco|two|three|four|five|tva|tre|fyra|fem) (sucursales|branches|tiendas|stores|butiker|filiales)",
+					"multiple (locations|stores|branches|warehouses)|multiples (sucursales|tiendas|ubicaciones)|varias (tiendas|ubicaciones|sucursales)|flera (butiker|filialer|lager)",
 					"cadena de tiendas|store chain|butikskedja",
-					"puntos de venta|points of sale"
+					"puntos de venta|points of sale|flera forsaljningsstallen"
 				],
 				"moderate" => [
-					"tiendas en|stores in|butiker i",
-					"a nivel nacional|nationwide|rikstackande|en todo el pais"
+					"tiendas en|stores in|butiker i"
 				],
-				"weak" => [
-					"presencia en|presence in|narvaro i"
-				]
+				"weak" => []
 			]
 		];
 	}
@@ -868,6 +949,7 @@ final class SalesQualificationScorer
 					"applied" => false,
 					"evidence" => $snippet["text"],
 					"source_urls" => $snippet["source_urls"],
+					"source_indexes" => $snippet["source_indexes"] ?? [],
 					"verification_status" => $snippet["status"],
 					"reason_code" => $rule["code"]
 				];
@@ -906,6 +988,7 @@ final class SalesQualificationScorer
 					"applied" => false,
 					"evidence" => $snippet["text"],
 					"source_urls" => $snippet["source_urls"],
+					"source_indexes" => $snippet["source_indexes"] ?? [],
 					"verification_status" => $snippet["status"],
 					"reason_code" => "service_only_no_own_inventory_evidence"
 				];
@@ -916,6 +999,63 @@ final class SalesQualificationScorer
 		return $caps;
 	}
 
+	/** Claim the earning term and its semantic concept. */
+	private static function claimTerm(array &$claimed, string $norm, string $term): void
+	{
+		$claimed["terms"][$norm][$term] = true;
+		$concept = self::conceptOf($term);
+		// Sector/catalog facts may legitimately inform a
+		// distinct dimension (ICP sector vs SKU complexity,
+		// catalog vs potential opportunity); commercial-model
+		// facts are claimed globally so synonyms never count
+		// twice for overlapping criteria.
+		if (!in_array($concept, ["auto_parts", "sector", "smb", "catalog"], true)) {
+			$claimed["concepts"][$concept] = true;
+		}
+	}
+
+	/**
+	 * Semantic fact a matched term evidences, across EN/ES/SV
+	 * synonyms and differently worded claims. Distinct facts
+	 * (warehouse vs distribution, catalog vs branches) keep
+	 * distinct concepts and may each earn their criterion.
+	 */
+	private static function conceptOf(string $term): string
+	{
+		$map = [
+			"warehouse" => "/distribution cent|centro de distribucion|distributionscenter|logistics cent|centro logistico|logistikcenter|warehouse|almacen|bodega|lager|fulfillment|almacenamiento/",
+			"sku" => "/sku|referencias|articulos|artiklar|variantes|variants|tallas|storlekar|sizes|thousands|miles|tusentals|hundreds|cientos/",
+			"distribution" => "/distribu|distribution/",
+			"wholesale" => "/wholesale|mayorista|por mayor|grossist|partihandel/",
+			"retail" => "/retail|minorista|detalj/",
+			"import" => "/import/",
+			"manufacturing" => "/manufacturer|fabricante|fabrica|tillverk/",
+			"own_inventory" => "/own inventory|inventario propio|stock propio|eget lager|propio inventario|in stock|en stock|existencias propias|lagerbestand/",
+			"catalog" => "/catalog|katalog/",
+			"branches" => "/sucursal|branch|filial|puntos de venta|points of sale|butiker|tiendas|stores|locations|ubicaciones|kedja|cadena|chain/",
+			"auto_parts" => "/autopartes|auto parts|repuestos|reservdelar|spare parts/",
+			"products" => "/productos|products|produkter|mercancia|merchandise/",
+			"store" => "/tienda|store|butik|shop|webbutik|e commerce|comercio electronico/",
+			"selling" => "/sell|vende|venta|saljer|forsaljning|sale/",
+			"logistics" => "/logist/",
+			"shipping" => "/envios|shipping|deliver|leverans|despacho|entrega|flota|fleet|transporte|transport/",
+			"range" => "/gama|range|sortiment|variedad|variety|urval|linea de productos|product line/",
+			"parts" => "/partes|piezas|parts|delar|componentes|components|komponenter|modelos|models|modeller/",
+			"smb" => "/pyme|pequena|small|smaforetag|medelstort|familiar|family|familje/",
+			"sector" => "/ferreteria|hardware|farmacia|pharmacy|apotek|supermercado|supermarket|livsmedel|construccion|building|bygg|electronica|electronics|elektronik|muebles|furniture|mobler|ropa|clothing|klader|textil|cosmeticos|cosmetics|kosmetika|belleza|beauty|juguetes|toys|leksaker|alimentos|food|bebidas|beverages|drycker/",
+			"brand" => "/marca|brand|varumarke/",
+			"customers" => "/clientes|customers|kunder/",
+			"commerce" => "/comercio|commercial|comercial|negocio|business|foretag/",
+			"operational_pain" => "/manual|spreadsheet|hoja de calculo|kalkylblad|excel|stockout|out of stock|falta de stock|sin stock|agotad|slutsalt|problem|issue|error|necesita|needs|behover/"
+		];
+		foreach ($map as $concept => $pattern) {
+			if (preg_match($pattern, $term) === 1) {
+				return $concept;
+			}
+		}
+		return $term;
+	}
+
 	/**
 	 * Best tier match in one snippet whose matched keyword text has
 	 * not already been claimed by another criterion.
@@ -923,13 +1063,15 @@ final class SalesQualificationScorer
 	private static function matchSnippet(
 		array $snippet,
 		array $tiers,
-		array $claimedTerms
+		array $claimedTerms,
+		array $claimedConcepts = []
 	): ?array {
 		foreach (["strong", "moderate", "weak"] as $tier) {
 			$matched = self::matchPatterns(
 				$snippet["norm"],
 				$tiers[$tier] ?? [],
-				$claimedTerms
+				$claimedTerms,
+				$claimedConcepts
 			);
 			if ($matched !== []) {
 				return ["tier" => $tier, "matched" => $matched];
@@ -947,7 +1089,8 @@ final class SalesQualificationScorer
 	private static function matchPatterns(
 		string $norm,
 		array $patterns,
-		array $claimedTerms
+		array $claimedTerms,
+		array $claimedConcepts = []
 	): array {
 		$matched = [];
 		foreach ($patterns as $pattern) {
@@ -962,7 +1105,11 @@ final class SalesQualificationScorer
 			}
 			foreach ($matches[0] as $match) {
 				$term = trim($match[0]);
-				if ($term === "" || isset($claimedTerms[$term])) {
+				if (
+					$term === ""
+					|| isset($claimedTerms[$term])
+					|| isset($claimedConcepts[self::conceptOf($term)])
+				) {
 					continue;
 				}
 				$overlaps = false;
@@ -978,6 +1125,25 @@ final class SalesQualificationScorer
 					}
 				}
 				if ($overlaps || self::isNegated($norm, $match[1])) {
+					continue;
+				}
+				// Inventory held for clients/third parties is
+				// not own inventory.
+				if (
+					preg_match(
+						"/(inventario|inventory|stock|productos|products) (de|for|of) (clientes|terceros|clients|customers|third parties)|almacena productos de clientes|holds inventory for clients|sin inventario propio|no own inventory/",
+						$norm
+					) === 1
+					&& preg_match(
+						"/own inventory|inventario propio|stock propio|eget lager|existencias propias/",
+						$term
+					) !== 1
+					&& in_array(
+						self::conceptOf($term),
+						["own_inventory", "warehouse", "products"],
+						true
+					)
+				) {
 					continue;
 				}
 				$matched[] = $term;
@@ -1085,6 +1251,33 @@ final class SalesQualificationScorer
 			}
 			if (in_array($field, $manualFields, true)) {
 				$fieldStatus[$field] = "verified";
+			}
+		}
+
+		// A verified identity entry verifies only its own
+		// value: a different flat value is a conflict, not
+		// a verified field (manual verification excepted).
+		$flatMismatchFields = [];
+		foreach (self::CORE_FIELDS as $field) {
+			$entry = $identity[$field] ?? null;
+			if (
+				$entry === null
+				|| $entry["status"] !== "verified"
+				|| $entry["value"] === ""
+				|| in_array($field, $manualFields, true)
+			) {
+				continue;
+			}
+			$flat = $field === "name"
+				? ($company["verified_name"] ?? $company["company_name"] ?? $company["name"] ?? null)
+				: ($company[$field] ?? null);
+			if (
+				is_string($flat)
+				&& trim($flat) !== ""
+				&& self::normalizeText($flat) !== self::normalizeText($entry["value"])
+			) {
+				$flatMismatchFields[] = $field;
+				$fieldStatus[$field] = "inferred";
 			}
 		}
 
@@ -1238,8 +1431,19 @@ final class SalesQualificationScorer
 				$contradictedFields[] = $field;
 			}
 		}
+		// Free-text flat summaries (activity/industry/
+		// description, company vs verified name) routinely
+		// differ in wording from the verified entry: they
+		// are downgraded to inferred above, never promoted,
+		// but only structured-field mismatches (country/
+		// city) are conflicts.
+		$structuredMismatches = array_values(array_intersect(
+			$flatMismatchFields,
+			["country", "city"]
+		));
 		$penalty = min(20, 10 * count($conflictFields))
-			+ min(10, 5 * count($contradictedFields));
+			+ min(10, 5 * count($contradictedFields))
+			+ min(20, 10 * count($structuredMismatches));
 		if ($penalty > 0) {
 			$flags[] = "conflicting_evidence";
 			$parts = [];
@@ -1250,6 +1454,10 @@ final class SalesQualificationScorer
 			if ($contradictedFields !== []) {
 				$parts[] = "Unknown contradicts verified: "
 					. implode(", ", $contradictedFields);
+			}
+			if ($structuredMismatches !== []) {
+				$parts[] = "Flat value differs from verified: "
+					. implode(", ", $structuredMismatches);
 			}
 			$contributions[] = self::contribution(
 				"evidence_confidence",
@@ -1449,16 +1657,26 @@ final class SalesQualificationScorer
 			if (!is_array($contact)) {
 				continue;
 			}
-			if (self::truthy($contact["do_not_contact"] ?? $contact["opted_out"] ?? false)) {
+			if (
+				self::truthy($contact["do_not_contact"] ?? false)
+				|| self::truthy($contact["opted_out"] ?? false)
+			) {
 				$doNotContact++;
+				continue;
+			}
+			if (
+				strtoupper(trim((string) ($contact["verification_status"] ?? "")))
+					=== "REJECTED"
+			) {
+				$flags[] = "rejected_contacts_excluded";
 				continue;
 			}
 			$usable[] = $contact;
 		}
-		if ($contacts === [] || ($usable === [] && $doNotContact === 0)) {
+		if ($contacts === []) {
 			$flags[] = "no_contacts";
 		}
-		if ($usable === [] && $doNotContact > 0) {
+		if ($doNotContact > 0) {
 			$flags[] = "do_not_contact";
 		}
 
@@ -1569,7 +1787,11 @@ final class SalesQualificationScorer
 				$contact["name"]
 				?? $contact["full_name"]
 				?? $contact["contact_name"]
-				?? ""
+				?? trim(
+					(string) ($contact["first_name"] ?? "")
+					. " "
+					. (string) ($contact["last_name"] ?? "")
+				)
 			));
 			$named = $name !== ""
 				&& strpos($name, "@") === false
@@ -1592,16 +1814,20 @@ final class SalesQualificationScorer
 			if (!$named && !$relevant) {
 				continue;
 			}
-			$verified = self::channelStatus($contact, "name")["verified"]
-				|| self::channelStatus($contact, "department")["verified"]
-				|| self::hasVerifiedChannel($contact);
-			if ($named && $relevant) {
-				$points = $verified ? 25 : 12;
-				$reason = $verified
-					? "relevant_named_contact"
-					: "relevant_named_contact_unverified";
-			} elseif ($relevant) {
-				$points = $verified ? 12 : 6;
+			// A verified actionable channel never verifies
+			// the person's name or role: only name/department
+			// provenance does.
+			$nameVerified = self::channelStatus($contact, "name")["verified"];
+				$roleVerified = self::channelStatus($contact, "department")["verified"];
+				$verified = $nameVerified && $roleVerified;
+				if ($named && $relevant) {
+					$points = $verified ? 25 : (($nameVerified || $roleVerified) ? 18 : 12);
+					$reason = $verified
+						? "relevant_named_contact"
+						: "relevant_named_contact_unverified";
+				} elseif ($relevant) {
+					$verified = $roleVerified;
+					$points = $verified ? 12 : 6;
 				$reason = "relevant_department_only";
 			} else {
 				$points = 8;
@@ -1686,6 +1912,7 @@ final class SalesQualificationScorer
 
 	private static function scoreContactForm(array $contacts): array
 	{
+		$unverifiedForm = null;
 		foreach ($contacts as $contact) {
 			$url = trim((string) (
 				$contact["contact_form_url"]
@@ -1696,7 +1923,10 @@ final class SalesQualificationScorer
 				continue;
 			}
 			$channel = self::channelStatus($contact, "contact_form_url");
-			if (!$channel["verified"] && $channel["status"] !== "none") {
+			if (!$channel["verified"]) {
+				// An unverified or provenance-less form earns
+				// no verified-channel points.
+				$unverifiedForm = $channel["status"];
 				continue;
 			}
 			return self::contribution(
@@ -1706,7 +1936,7 @@ final class SalesQualificationScorer
 				10,
 				"Contact form: " . $url,
 				[$url],
-				$channel["present"] ? $channel["status"] : "published",
+				$channel["status"],
 				"contact_form_available"
 			);
 		}
@@ -1715,15 +1945,18 @@ final class SalesQualificationScorer
 			"contact_form",
 			0,
 			10,
-			"",
+			$unverifiedForm === null ? "" : "Unverified contact form",
 			[],
-			"none",
-			"no_contact_form"
+			$unverifiedForm ?? "none",
+			$unverifiedForm === null
+				? "no_contact_form"
+				: "unverified_contact_form"
 		);
 	}
 
 	private static function scorePrimaryActionable(array $contacts): array
 	{
+		$hasPrimary = false;
 		foreach ($contacts as $contact) {
 			$isPrimary = self::truthy(
 				$contact["is_primary"] ?? $contact["primary"] ?? false
@@ -1731,6 +1964,7 @@ final class SalesQualificationScorer
 			if (!$isPrimary) {
 				continue;
 			}
+			$hasPrimary = true;
 			if (self::hasVerifiedChannel($contact)) {
 				return self::contribution(
 					"contact_readiness",
@@ -1743,6 +1977,8 @@ final class SalesQualificationScorer
 					"primary_actionable"
 				);
 			}
+		}
+		if ($hasPrimary) {
 			return self::contribution(
 				"contact_readiness",
 				"primary_actionable_contact",
@@ -1767,11 +2003,14 @@ final class SalesQualificationScorer
 	}
 
 	/**
-	 * Per-channel verification from channel_provenance (array or JSON
-	 * string). Provenance wins over the headline verification_status;
-	 * the headline is only a fallback for rows predating provenance.
-	 * Only OFFICIAL_PUBLISHED / EXTERNALLY_CORROBORATED (or manual
-	 * verification) count; UNVERIFIED earns nothing.
+	 * Per-channel verification from channel_provenance (array or
+	 * JSON string) only. The headline verification_status never
+	 * verifies an independently unsupported channel, and missing
+	 * provenance (legacy rows) never implies verification. The
+	 * one genuine legacy exception is a manually entered contact
+	 * (source_type MANUAL, or headline MANUAL with manual source):
+	 * a human entered those exact channel values. REJECTED
+	 * contacts are excluded before scoring.
 	 */
 	private static function channelStatus(array $contact, string $channel): array
 	{
@@ -1781,7 +2020,7 @@ final class SalesQualificationScorer
 		}
 		$aliases = [
 			"contact_form_url" => ["contact_form_url", "form_url", "form", "contact_form"],
-			"name" => ["name", "full_name", "contact_name"],
+			"name" => ["name", "full_name", "contact_name", "first_name", "last_name"],
 			"department" => ["department", "job_title", "title", "role"]
 		];
 		$keys = $aliases[$channel] ?? [$channel];
@@ -1811,19 +2050,28 @@ final class SalesQualificationScorer
 				];
 			}
 		}
+		$sourceType = strtoupper(trim((string) (
+			$contact["source_type"] ?? ""
+		)));
 		$headline = strtoupper(trim((string) (
 			$contact["verification_status"] ?? ""
 		)));
-		if ($headline !== "") {
+		$hasProvenance = is_array($provenance) && $provenance !== [];
+		if ($sourceType === "MANUAL" && !$hasProvenance) {
 			return [
 				"present" => false,
-				"verified" => in_array(
-					$headline,
-					self::VERIFIED_CHANNEL_STATUSES,
-					true
-				),
-				"status" => $headline,
+				"verified" => true,
+				"status" => "MANUAL",
 				"source_url" => trim((string) ($contact["source_url"] ?? ""))
+			];
+		}
+		if ($headline !== "") {
+			// Reported for explanation, never as verification.
+			return [
+				"present" => false,
+				"verified" => false,
+				"status" => $headline,
+				"source_url" => ""
 			];
 		}
 		return [
@@ -1849,7 +2097,7 @@ final class SalesQualificationScorer
 		));
 		if ($form !== "") {
 			$channel = self::channelStatus($contact, "contact_form_url");
-			if ($channel["verified"] || $channel["status"] === "none") {
+			if ($channel["verified"]) {
 				return true;
 			}
 		}
@@ -1868,7 +2116,8 @@ final class SalesQualificationScorer
 		string $evidence,
 		array $sourceUrls,
 		string $verificationStatus,
-		string $reasonCode
+		string $reasonCode,
+		array $sourceIndexes = []
 	): array {
 		return [
 			"dimension" => $dimension,
@@ -1879,6 +2128,7 @@ final class SalesQualificationScorer
 				? substr($evidence, 0, 300)
 				: $evidence,
 			"source_urls" => array_values(array_unique($sourceUrls)),
+			"source_indexes" => array_values(array_unique($sourceIndexes)),
 			"verification_status" => $verificationStatus,
 			"reason_code" => $reasonCode
 		];
@@ -2010,6 +2260,54 @@ final class SalesQualificationScorer
 		]);
 		$text = preg_replace("/[^a-z0-9]+/u", " ", $text);
 		return trim(preg_replace("/\s+/u", " ", (string) $text));
+	}
+
+	/**
+	 * Source URLs of an identity/claim entry: its own
+	 * source_urls plus URLs resolved from positional
+	 * source_indexes against this attempt's evidence list
+	 * (evidence[] entries with url/source_url), preserving
+	 * claim-to-source references that carry indexes only.
+	 */
+	private static function entrySourceUrls(array $entry, array $evidence): array
+	{
+		$urls = self::urlList($entry["source_urls"] ?? []);
+		$list = $evidence["evidence"] ?? [];
+		if (is_array($list)) {
+			$byIndex = [];
+			foreach (array_values($list) as $position => $item) {
+				$key = is_array($item) && isset($item["index"]) && is_numeric($item["index"])
+					? (int)$item["index"]
+					: $position;
+				$byIndex[$key] = $item;
+			}
+			foreach (self::indexList($entry["source_indexes"] ?? []) as $index) {
+				$item = $byIndex[$index] ?? null;
+				if (is_string($item)) {
+					$urls[] = $item;
+				} elseif (is_array($item)) {
+					$url = trim((string) ($item["url"] ?? $item["source_url"] ?? ""));
+					if ($url !== "") {
+						$urls[] = $url;
+					}
+				}
+			}
+		}
+		return array_values(array_unique($urls));
+	}
+
+	private static function indexList($value): array
+	{
+		if (!is_array($value)) {
+			return [];
+		}
+		$indexes = [];
+		foreach ($value as $index) {
+			if (is_numeric($index) && (int) $index >= 0) {
+				$indexes[] = (int) $index;
+			}
+		}
+		return array_values(array_unique($indexes));
 	}
 
 	private static function urlList($value): array

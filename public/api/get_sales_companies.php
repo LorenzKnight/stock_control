@@ -1,6 +1,7 @@
 <?php
 use App\AiSales\SalesCompanyRepository;
 use App\AiSales\SalesCompanyService;
+use App\AiSales\SalesContactRepository;
 
 require_once('../logic/stock_be.php');
 require_once('../logic/mini_language_switcher.php');
@@ -19,7 +20,8 @@ try {
 	$repository = new SalesCompanyRepository();
 
 	$service = new SalesCompanyService(
-		$repository
+		$repository,
+		new SalesContactRepository()
 	);
 
 	$companies = $service->getCompanies(
@@ -155,6 +157,11 @@ try {
 		"qualification_not_rerun" => tr("ai_sales_qualification_not_rerun", "qualification_not_rerun"),
 		"qualification_stale_failed" => tr("ai_sales_qualification_stale_failed", "qualification_stale_failed"),
 		"qualification_stale_newer" => tr("ai_sales_qualification_stale_newer", "qualification_stale_newer"),
+		"qualification_stale_contacts" => tr("ai_sales_qualification_stale_contacts", "qualification_stale_contacts"),
+		"qualification_stale_identity" => tr("ai_sales_qualification_stale_identity", "qualification_stale_identity"),
+		"qualification_stale_model" => tr("ai_sales_qualification_stale_model", "qualification_stale_model"),
+		"qualification_stale_legacy" => tr("ai_sales_qualification_stale_legacy", "qualification_stale_legacy"),
+		"qualification_stale_inputs" => tr("ai_sales_qualification_stale_inputs", "qualification_stale_inputs"),
 		"qualification_waiting_insufficient" => tr("ai_sales_qualification_waiting_insufficient", "qualification_waiting_insufficient"),
 		"qualification_waiting_research" => tr("ai_sales_qualification_waiting_research", "qualification_waiting_research"),
 		"qualification_waiting" => tr("ai_sales_qualification_waiting", "qualification_waiting"),

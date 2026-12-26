@@ -545,4 +545,67 @@ final class SalesResearchViewModelTest extends TestCase
 			$vm['latest_attempt']['unknowns']
 		);
 	}
+
+	public function testCanonicalStalenessAndHistoricalLatestBreakdown(): void
+	{
+		$historical = ['outcome' => 'COMPLETED', 'contributions' => []];
+		$latest = ['outcome' => 'INSUFFICIENT_EVIDENCE', 'contributions' => []];
+		$vm = SalesResearchViewModel::fromCompany([
+			'company_name' => 'Canon Co',
+			'research_status' => 'COMPLETED',
+			'qualification_status' => 'INSUFFICIENT',
+			'qualification_score' => 55,
+			'qualification_level' => 'MEDIUM',
+			'business_fit_score' => 55,
+			'qualified_at' => '2026-12-01 10:00:00',
+			'qualification_model_version' => 'evidence-v0',
+			'qualification_breakdown' => json_encode([
+				'historical' => $historical,
+				'latest_attempt' => $latest,
+			]),
+		], []);
+		$this->assertTrue($vm['qualification']['stale']);
+		$this->assertSame(
+			'model_version_mismatch',
+			$vm['qualification']['stale_reason_code']
+		);
+		$this->assertSame($historical, $vm['qualification']['historical']['breakdown']);
+		$this->assertSame($latest, $vm['qualification']['latest_attempt']['breakdown']);
+		$this->assertSame(
+			'INSUFFICIENT_EVIDENCE',
+			$vm['qualification']['latest_attempt']['outcome']
+		);
+	}
+
+	public function testLegacyEngineRemovedAndResearchIsResearchOnly(): void
+	{
+		$this->assertFalse(method_exists(
+			\App\AiSales\AiSalesAgentClient::class,
+			'qualifyCompany'
+		));
+		foreach ([
+			'completeQualification', 'markQualifying',
+			'deferQualification', 'markQualificationFailed'
+		] as $method) {
+			$this->assertFalse(method_exists(
+				\App\AiSales\SalesCompanyService::class,
+				$method
+			), $method);
+		}
+		$this->assertFalse(method_exists(
+			\App\AiSales\SalesCompanyRepository::class,
+			'updateQualification'
+		));
+		$endpoint = (string)file_get_contents(
+			__DIR__ . '/../../public/api/research_sales_company.php'
+		);
+		foreach ([
+			'qualifyCompany', 'completeQualification',
+			'SalesLeadService', 'SalesConversationService',
+			'createOutreach', 'discoverContacts'
+		] as $forbidden) {
+			$this->assertStringNotContainsString($forbidden, $endpoint);
+		}
+		$this->assertStringContainsString('$researchOnly = true;', $endpoint);
+	}
 }

@@ -26,8 +26,10 @@ namespace App\AiSales;
  *   An insufficient-evidence attempt keeps the historical
  *   score/level/reason/qualified_at/dimension columns and
  *   the snapshot that produced them; only
- *   qualification_status, qualification_breakdown and
- *   updated_at change, so a previous score is never
+ *   qualification_status and updated_at change, and
+ *   qualification_breakdown stores the historical and
+ *   latest-attempt breakdowns separately, so a previous
+ *   score is never
  *   erased by a weaker later attempt.
  * - Concurrency: persistence runs in one short
  *   transaction holding a per-company advisory xact lock
@@ -44,10 +46,7 @@ namespace App\AiSales;
  *
  * Persistence uses the existing pg_* connection helper
  * (global $sql / get_pg_connection()), the same way the
- * job repositories do: SalesCompanyRepository has no
- * column whitelist in updateQualification(), but its
- * findById()/findAll() column lists do not include the
- * migration-006 columns, and a multi-statement
+ * job repositories do: a multi-statement
  * transaction with advisory lock cannot go through the
  * select_from/update_table helpers. The optional
  * $executor callable (SQL + params => list of assoc
@@ -188,12 +187,31 @@ class SalesQualificationService
 				'flags' => $result['flags'],
 				'caps' => $result['caps'],
 				'preserved_historical' => $preserved,
+				'attempted_at' => $qualifiedAt,
 			];
 			$reason = $this->buildReason(
 				$result,
 				$preliminary,
 				$preserved
 			);
+			$breakdown['reason'] = $reason;
+			// Stored breakdown keeps the preserved historical
+			// score's breakdown separate from the latest
+			// insufficient attempt and its breakdown.
+			$storedBreakdown = $breakdown;
+			if ($preserved) {
+				$previous = $company['qualification_breakdown'] ?? null;
+				if (is_string($previous)) {
+					$previous = json_decode($previous, true);
+				}
+				$historicalBreakdown = is_array($previous)
+					? ($previous['historical'] ?? $previous)
+					: null;
+				$storedBreakdown = [
+					'historical' => $historicalBreakdown,
+					'latest_attempt' => $breakdown,
+				];
+			}
 			$historyId = $this->persist(
 				$salesCompanyId,
 				$userId,
@@ -201,6 +219,7 @@ class SalesQualificationService
 				$snapshot,
 				$result,
 				$breakdown,
+				$storedBreakdown,
 				$reason,
 				$qualifiedAt,
 				$insufficient
@@ -265,16 +284,24 @@ class SalesQualificationService
 		array $contacts
 	): array {
 		$identity = [];
+		// Every scorer input: identity, description,
+		// summary, inventory context, sources and manual
+		// verification state (aliases folded to the
+		// canonical scorer keys).
 		foreach ([
 			'company_name',
 			'verified_name',
+			'name',
 			'website',
+			'url',
 			'domain',
 			'country',
 			'country_code',
 			'city',
 			'industry',
 			'business_activity',
+			'description',
+			'language',
 			'identity_source',
 		] as $field) {
 			$value = $company[$field] ?? null;
@@ -282,6 +309,20 @@ class SalesQualificationService
 				? null
 				: trim((string)$value);
 		}
+		$identity['summary'] = self::nullableString(
+			$company['summary'] ?? $company['research_summary'] ?? null
+		);
+		$identity['inventory_context'] = self::nullableString(
+			$company['inventory_context']
+				?? $company['research_inventory_context']
+				?? null
+		);
+		$identity['research_sources'] = self::canonicalValue(
+			$company['research_sources'] ?? null
+		);
+		$identity['manually_verified_fields'] = self::canonicalValue(
+			$company['manually_verified_fields'] ?? null
+		);
 
 		$markers = [];
 		foreach (self::normalizeContacts($contacts) as $contact) {
@@ -327,48 +368,114 @@ class SalesQualificationService
 	}
 
 	/**
-	 * Whether the stored qualification no longer matches
-	 * the current research/identity/contact inputs (or was
-	 * never recorded with a snapshot, e.g. a historical
-	 * AI score). $company must carry
-	 * qualification_snapshot (array or JSON string),
-	 * qualification_score and qualified_at; callers using
-	 * SalesCompanyRepository::findById() do not get the
-	 * snapshot column yet, so such rows read as stale.
+	 * Canonical staleness: whether the stored qualification
+	 * no longer matches the active model or the current
+	 * research/identity/contact inputs, with a stable reason
+	 * code. Historical scores without a snapshot (legacy AI
+	 * scores) and scores from another model version are
+	 * stale, never current. The UI renders this verdict; it
+	 * does not reinterpret staleness itself.
+	 *
+	 * @return array{stale: bool, reason_code: ?string}
 	 */
-	public static function isStale(
+	public static function staleness(
 		array $company,
-		array $contacts
-	): bool {
-		$stored = $company['qualification_snapshot'] ?? null;
-		if (is_string($stored)) {
-			$stored = json_decode($stored, true);
-		}
-		if (!is_array($stored) || empty($stored['hash'])) {
-			return true;
-		}
+		?array $contacts
+	): array {
 		if (
 			empty($company['qualified_at'])
 			|| !isset($company['qualification_score'])
 			|| $company['qualification_score'] === ''
 		) {
-			return true;
+			return ['stale' => false, 'reason_code' => null];
 		}
 		if (
-			!empty($stored['model_version'])
-			&& !empty($company['qualification_model_version'])
-			&& $stored['model_version']
-				!== $company['qualification_model_version']
+			!empty($company['qualification_model_version'])
+			&& $company['qualification_model_version']
+				!== SalesQualificationScorer::MODEL_VERSION
 		) {
-			return true;
+			return [
+				'stale' => true,
+				'reason_code' => 'model_version_mismatch',
+			];
 		}
+		$stored = $company['qualification_snapshot'] ?? null;
+		if (is_string($stored)) {
+			$stored = json_decode($stored, true);
+		}
+		if (!is_array($stored) || empty($stored['hash'])) {
+			return [
+				'stale' => true,
+				'reason_code' => 'missing_snapshot',
+			];
+		}
+		$storedModel = $stored['model_version'] ?? null;
+		if (
+			$storedModel !== null
+			&& $storedModel !== SalesQualificationScorer::MODEL_VERSION
+		) {
+			return [
+				'stale' => true,
+				'reason_code' => 'model_version_mismatch',
+			];
+		}
+		// Contacts null means unknown, not zero: compare
+		// every other input and keep stored contact markers.
+		$current = self::snapshotFor($company, $contacts ?? []);
+		if ($contacts === null) {
+			$current['contacts'] = $stored['contacts'] ?? [];
+			$fingerprint = $current;
+			unset($fingerprint['version'], $fingerprint['hash'], $fingerprint['base_qualification'], $fingerprint['model_version']);
+			$current['hash'] = hash('sha256', self::canonicalJson($fingerprint));
+		}
+		if (hash_equals((string)$stored['hash'], $current['hash'])) {
+			return ['stale' => false, 'reason_code' => null];
+		}
+		$reason = 'inputs_changed';
+		if (
+			($stored['contacts'] ?? null) !== $current['contacts']
+			&& ($stored['identity'] ?? null) === $current['identity']
+			&& ($stored['research_evidence_hash'] ?? null)
+				=== $current['research_evidence_hash']
+		) {
+			$reason = 'contacts_changed';
+		} elseif (
+			($stored['identity'] ?? null) !== $current['identity']
+			&& ($stored['research_evidence_hash'] ?? null)
+				=== $current['research_evidence_hash']
+		) {
+			$reason = 'identity_changed';
+		} elseif (
+			($stored['research_evidence_hash'] ?? null)
+				!== $current['research_evidence_hash']
+			|| ($stored['researched_at'] ?? null)
+				!== $current['researched_at']
+			|| ($stored['research_status'] ?? null)
+				!== $current['research_status']
+		) {
+			$reason = 'research_changed';
+		}
+		return ['stale' => true, 'reason_code' => $reason];
+	}
 
-		$current = self::snapshotFor($company, $contacts);
-
-		return !hash_equals(
-			(string)$stored['hash'],
-			$current['hash']
-		);
+	public static function isStale(
+		array $company,
+		?array $contacts
+	): bool {
+		// No stored score: nothing to be stale (callers that
+		// need the historical-score verdict use staleness()).
+		if (
+			empty($company['qualified_at'])
+			|| !isset($company['qualification_score'])
+			|| $company['qualification_score'] === ''
+		) {
+			$stored = $company['qualification_snapshot'] ?? null;
+			if (is_string($stored)) {
+				$stored = json_decode($stored, true);
+			}
+			return !is_array($stored) || empty($stored['hash']);
+		}
+		return self::staleness($company, $contacts)['stale'];
 	}
 
 	private function loadContacts(int $salesCompanyId): array
@@ -411,10 +518,21 @@ class SalesQualificationService
 			'phone',
 			'whatsapp',
 			'contact_form_url',
+			'form_url',
 			'contact_type',
 			'department',
+			'area',
 			'job_title',
+			'title',
+			'role',
+			'name',
+			'full_name',
+			'contact_name',
+			'first_name',
+			'last_name',
 			'verification_status',
+			'source_type',
+			'source_url',
 			'channel_provenance',
 		] as $field) {
 			$value = $contact[$field] ?? null;
@@ -446,7 +564,9 @@ class SalesQualificationService
 				$contact['is_primary'] ?? false
 			),
 			'do_not_contact' => self::toBool(
-				$contact['do_not_contact'] ?? false
+				$contact['do_not_contact']
+					?? $contact['opted_out']
+					?? false
 			),
 			// Hash of the scored fields, so an edit that
 			// forgets to bump updated_at still goes stale.
@@ -455,6 +575,19 @@ class SalesQualificationService
 				self::canonicalJson($relevant)
 			),
 		];
+	}
+
+	/** JSON-or-value input in canonical comparable form. */
+	private static function canonicalValue($value)
+	{
+		if (is_string($value)) {
+			$decoded = json_decode($value, true);
+			if (json_last_error() === JSON_ERROR_NONE) {
+				return $decoded;
+			}
+			return trim($value) === '' ? null : trim($value);
+		}
+		return $value;
 	}
 
 	private static function toBool($value): bool
@@ -665,6 +798,7 @@ class SalesQualificationService
 		array $snapshot,
 		array $result,
 		array $breakdown,
+		array $storedBreakdown,
 		string $reason,
 		string $qualifiedAt,
 		bool $insufficient
@@ -682,12 +816,18 @@ class SalesQualificationService
 			$rows = $this->exec(
 				'SELECT sales_company_id, company_name, '
 				. 'verified_name, website, domain, country, '
-				. 'country_code, city, industry, '
-				. 'business_activity, identity_source, '
+				. 'country_code, city, industry, language, '
+				. 'description, business_activity, '
+				. 'identity_source, manually_verified_fields, '
 				. 'research_status, research_evidence, '
-				. 'researched_at, qualification_status, '
+				. 'research_summary, '
+				. 'research_inventory_context, '
+				. 'research_sources, researched_at, '
+				. 'qualification_status, '
 				. 'qualification_score, qualification_level, '
-				. 'qualified_at '
+				. 'qualification_model_version, '
+				. 'qualification_breakdown, '
+				. 'qualification_snapshot, qualified_at '
 				. 'FROM sales_companies '
 				. 'WHERE sales_company_id = $1 FOR UPDATE',
 				[$salesCompanyId]
@@ -702,9 +842,11 @@ class SalesQualificationService
 			$current = $rows[0];
 
 			$contactRows = $this->exec(
-				'SELECT sales_contact_id, email, phone, '
-				. 'whatsapp, contact_form_url, contact_type, '
+				'SELECT sales_contact_id, first_name, '
+				. 'last_name, email, phone, whatsapp, '
+				. 'contact_form_url, contact_type, '
 				. 'department, job_title, verification_status, '
+				. 'source_type, source_url, '
 				. 'channel_provenance, confidence_score, '
 				. 'relevance_score, is_primary, '
 				. 'do_not_contact, updated_at '
@@ -797,7 +939,7 @@ class SalesQualificationService
 					[
 						$salesCompanyId,
 						self::STATUS_INSUFFICIENT,
-						self::canonicalJson($breakdown),
+						self::canonicalJson($storedBreakdown),
 						$qualifiedAt,
 						$base['qualified_at'],
 					]
@@ -832,7 +974,7 @@ class SalesQualificationService
 						$result['business_fit'],
 						$result['evidence_confidence'],
 						$result['contact_readiness'],
-						self::canonicalJson($breakdown),
+						self::canonicalJson($storedBreakdown),
 						self::canonicalJson($snapshot),
 						$qualifiedAt,
 						$base['qualified_at'],

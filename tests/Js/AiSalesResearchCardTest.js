@@ -477,7 +477,16 @@ const baseCompany = {
 	const waitingQualification = renderQualification({
 		...insufficientCompany,
 		qualification_score: null,
-		qualification_level: null
+		qualification_level: null,
+		research_view_model: {
+			...insufficientCompany.research_view_model,
+			qualification: {
+				score: null, stale: false,
+				stale_reason_code: null, historical: null,
+				latest_attempt: null,
+				latest_research_at: '2026-12-22 07:30:00'
+			}
+		}
 	});
 	assert(waitingQualification.includes('WAITING'));
 	assert(

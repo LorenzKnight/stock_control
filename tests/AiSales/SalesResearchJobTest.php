@@ -881,10 +881,6 @@ final class SalesResearchJobTest extends TestCase
 			->method('completeResearch');
 		// No downstream stage may be started.
 		$service->expects($this->never())
-			->method('markQualifying');
-		$service->expects($this->never())
-			->method('completeQualification');
-		$service->expects($this->never())
 			->method('markContactSearching');
 
 		$client = $this->createMock(
@@ -902,8 +898,6 @@ final class SalesResearchJobTest extends TestCase
 				'summary' => null,
 				'diagnostics' => null,
 			]);
-		$client->expects($this->never())
-			->method('qualifyCompany');
 		$client->expects($this->never())
 			->method('findCompanyContacts');
 
@@ -985,8 +979,6 @@ final class SalesResearchJobTest extends TestCase
 		// no downstream stage is started.
 		$service->expects($this->never())
 			->method('completeResearch');
-		$service->expects($this->never())
-			->method('markQualifying');
 		$service->expects($this->never())
 			->method('markContactSearching');
 

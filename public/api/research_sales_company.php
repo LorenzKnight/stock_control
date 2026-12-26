@@ -5,14 +5,6 @@ use App\AiSales\AiSalesAgentTimeoutException;
 use App\AiSales\AiSalesWorkflowBudget;
 use App\AiSales\SalesCompanyRepository;
 use App\AiSales\SalesCompanyService;
-use App\AiSales\SalesContactRepository;
-use App\AiSales\SalesContactService;
-use App\AiSales\SalesLeadRepository;
-use App\AiSales\SalesLeadService;
-use App\AiSales\SalesConversationRepository;
-use App\AiSales\SalesConversationService;
-use App\AiSales\SalesMessageRepository;
-use App\AiSales\SalesMessageService;
 
 require_once('../inc/cors.php');
 require_once('../logic/stock_be.php');
@@ -26,13 +18,12 @@ $response = [
 ];
 
 
-// One global budget for the whole synchronous workflow:
-// research (Python <= 28s, client 32s) plus qualification,
-// contacts and outreach must answer inside 52s, well under
-// the 60s browser/proxy window. Downstream stages only get
-// the time actually left; a stage whose minimum slice no
-// longer fits is deferred with its status untouched, never
-// marked failed for running out of budget.
+// Research only (Phase 3): this endpoint never starts
+// qualification, contact discovery, lead creation,
+// conversation or outreach. Those are explicit separate
+// actions; qualification is the deterministic
+// SalesQualificationService via qualify_sales_company.php.
+// The budget covers the synchronous research call only.
 $budget = new AiSalesWorkflowBudget();
 
 $deferredStages = [];
@@ -94,14 +85,16 @@ try {
 
 	$salesCompanyId = (int)($input["sales_company_id"] ?? 0);
 
-	// Research-only mode re-runs the verified research
-	// for an existing prospect without automatically
-	// starting qualification, contact search, lead
-	// creation or outreach, so existing scores,
-	// contacts, leads, conversations and messages are
-	// preserved untouched. Absent means the legacy
-	// full workflow (new prospect); a present value
-	// must be a real boolean.
+	// Research is always research-only, for new and
+	// existing prospects alike: qualification, contact
+	// discovery, leads, conversations and outreach are
+	// explicit separate actions and are never chained
+	// here, so existing scores, contacts, leads,
+	// conversations and messages are preserved
+	// untouched. The legacy research_only flag is still
+	// accepted (and must be a real boolean when present)
+	// so old clients keep working, but false no longer
+	// re-enables any downstream chain.
 	if (
 		array_key_exists("research_only", $input) &&
 		!is_bool($input["research_only"])
@@ -111,8 +104,7 @@ try {
 		);
 	}
 
-	$researchOnly =
-		($input["research_only"] ?? false) === true;
+	$researchOnly = true;
 
 	if ($salesCompanyId <= 0) {
 		throw new InvalidArgumentException(
@@ -195,18 +187,12 @@ try {
 			$research
 		);
 
-        $qualification = null;
-
+		$qualification = null;
 		$contactSearch = null;
-
 		$createdContacts = [];
-
 		$lead = null;
-
 		$conversation = null;
-
 		$outreach = null;
-
 		$researchOutcome = strtoupper(
 			trim(
 				(string)(
@@ -216,365 +202,6 @@ try {
 				)
 			)
 		);
-
-
-		// Insufficient evidence never starts the
-		// qualification, contact, lead or outreach chain;
-		// prior scores and contacts stay untouched.
-		// Research-only re-runs skip the chain for every
-		// outcome, including COMPLETED.
-		if (
-			!$researchOnly &&
-			$researchOutcome !==
-				"INSUFFICIENT_EVIDENCE"
-		) {
-			$previousQualificationStatus = null;
-
-			$previousContactSearchStatus = null;
-
-			$qualificationStarted = false;
-
-			$contactSearchStarted = false;
-
-        try {
-            $researchedCompany = $repository->findById(
-				$salesCompanyId
-			);
-
-            if ($researchedCompany === null) {
-                throw new RuntimeException(
-                    "Could not reload researched company."
-                );
-            }
-
-			$previousQualificationStatus =
-				$researchedCompany[
-					"qualification_status"
-				] ?? null;
-
-			$previousContactSearchStatus =
-				$researchedCompany[
-					"contact_search_status"
-				] ?? null;
-
-			$qualificationTimeout =
-				$budget->timeoutFor(
-					"qualification"
-				);
-
-			if ($qualificationTimeout === null) {
-				// Deferred, not failed: qualification
-				// status stays as it was and the stage
-				// can be retried on its own endpoint.
-				throw new AiSalesAgentTimeoutException(
-					"Qualification deferred: workflow budget exhausted."
-				);
-			}
-
-            $service->markQualifying(
-                $salesCompanyId
-            );
-
-			$qualificationStarted = true;
-
-            $qualification = $client->qualifyCompany(
-				$researchedCompany,
-				$qualificationTimeout
-			);
-
-            $service->completeQualification(
-                $salesCompanyId,
-                $qualification
-            );
-
-			$qualificationLevel = strtoupper(trim((string)($qualification["level"] ?? '')));
-
-			if (
-				in_array(
-					$qualificationLevel,
-					[
-						"MEDIUM",
-						"HIGH"
-					],
-					true
-				)
-			) {
-				try {
-					$contactRepository = new SalesContactRepository();
-
-					$contactService = new SalesContactService(
-						$contactRepository
-					);
-
-					$contactTimeout =
-						$budget->timeoutFor(
-							"contacts"
-						);
-
-					if ($contactTimeout === null) {
-						throw new AiSalesAgentTimeoutException(
-							"Contact search deferred: workflow budget exhausted."
-						);
-					}
-
-					$service->markContactSearching(
-						$salesCompanyId
-					);
-
-					$contactSearchStarted = true;
-
-					$contactSearch = $client->findCompanyContacts(
-						$researchedCompany,
-						$contactTimeout
-					);
-
-					$contacts = $contactSearch["contacts"] ?? [];
-
-					if (!is_array($contacts)) {
-						throw new RuntimeException(
-							"Invalid contact search response."
-						);
-					}
-
-
-					$createdContacts = $contactService->saveFoundContacts(
-						$salesCompanyId,
-						$contacts,
-						$userId
-					);
-
-					$contactsFound =
-						!empty(
-							$contacts
-						);
-
-
-					$service->completeContactSearch(
-						$salesCompanyId,
-						$contactsFound
-					);
-
-					if ($contactsFound) {
-						try {
-							$primaryContact = $contactService->getPrimaryContactByCompany(
-								$salesCompanyId
-							);
-
-							if ($primaryContact === null) {
-								throw new RuntimeException(
-									"No primary contact was found for sales lead creation."
-								);
-							}
-
-							$leadCompany = $repository->findById(
-								$salesCompanyId
-							);
-
-							if ($leadCompany === null) {
-								throw new RuntimeException(
-									"Could not reload company for sales lead creation."
-								);
-							}
-
-
-							$leadRepository = new SalesLeadRepository();
-
-							$leadService = new SalesLeadService(
-								$leadRepository
-							);
-
-
-							$lead = $leadService->createFromQualifiedCompany(
-								$leadCompany,
-								$primaryContact,
-								$userId
-							);
-
-							$leadId = (int)($lead["sales_lead_id"] ?? 0);
-
-
-							if ($leadId <= 0) {
-								throw new RuntimeException(
-									"Invalid sales lead ID after lead creation."
-								);
-							}
-
-
-							$leadRecord = $leadRepository->findById(
-								$leadId
-							);
-
-
-							if ($leadRecord === null) {
-								throw new RuntimeException(
-									"Could not reload sales lead for initial outreach."
-								);
-							}
-
-
-							$conversationRepository = new SalesConversationRepository();
-
-							$conversationService = new SalesConversationService(
-								$conversationRepository
-							);
-
-
-							$conversation = $conversationService->getOrCreateInitialConversation(
-								$leadRecord,
-								$primaryContact
-							);
-
-
-							$conversationId = (int)($conversation["conversation_id"] ?? 0);
-
-							if ($conversationId <= 0) {
-								throw new RuntimeException(
-									"Invalid sales conversation ID."
-								);
-							}
-
-
-							$messageRepository = new SalesMessageRepository();
-
-							$messageService = new SalesMessageService(
-								$messageRepository,
-								$conversationRepository,
-								$leadRepository,
-								$repository,
-								$contactRepository,
-								$client
-							);
-
-
-							$outreachTimeout =
-								$budget->timeoutFor(
-									"outreach"
-								);
-
-							if ($outreachTimeout === null) {
-								// Lead and conversation exist;
-								// only the draft generation is
-								// deferred to a later request.
-								$deferredStages[] =
-									"outreach";
-
-							} else {
-								$outreach = $messageService->generateFirstOutreach(
-									$conversationId,
-									$outreachTimeout
-								);
-							}
-
-						} catch (Throwable $leadError) {
-							if (
-								$leadError instanceof
-									AiSalesAgentTimeoutException
-							) {
-								$deferredStages[] =
-									"outreach";
-							}
-
-							error_log(
-								"AI Sales automatic lead creation failed: " .
-									$leadError->getMessage()
-							);
-						}
-					}
-
-				} catch (Throwable $contactError) {
-					error_log(
-						"AI Sales automatic contact search failed: " .
-							$contactError->getMessage()
-					);
-
-
-					try {
-						if (
-							$contactError instanceof
-								AiSalesAgentTimeoutException
-						) {
-							$deferredStages[] =
-								"contacts";
-
-							$deferredStages[] =
-								"outreach";
-
-							if ($contactSearchStarted) {
-								$service->deferContactSearch(
-									$salesCompanyId,
-									$previousContactSearchStatus
-								);
-							}
-
-						} else {
-							$service->markContactSearchFailed(
-								$salesCompanyId
-							);
-						}
-
-					} catch (Throwable $statusError) {
-						error_log(
-							"Could not update company contact search status: " .
-								$statusError->getMessage()
-						);
-					}
-				}
-			} else {
-				try {
-					$service->markContactSearchSkipped(
-						$salesCompanyId
-					);
-				} catch (Throwable $contactStatusError) {
-					error_log(
-						"Could not mark company contact search as skipped: " .
-							$contactStatusError->getMessage()
-					);
-				}
-			}
-
-        } catch (Throwable $qualificationError) {
-            error_log(
-                "AI Sales company qualification failed: " .
-                    $qualificationError->getMessage()
-            );
-
-
-            try {
-				if (
-					$qualificationError instanceof
-						AiSalesAgentTimeoutException
-				) {
-					$deferredStages[] =
-						"qualification";
-
-					$deferredStages[] =
-						"contacts";
-
-					$deferredStages[] =
-						"outreach";
-
-					if ($qualificationStarted) {
-						$service->deferQualification(
-							$salesCompanyId,
-							$previousQualificationStatus
-						);
-					}
-
-				} else {
-	                $service->markQualificationFailed(
-	                    $salesCompanyId
-	                );
-				}
-
-            } catch (Throwable $statusError) {
-                error_log(
-                    "Could not update company qualification status: " .
-                        $statusError->getMessage()
-                );
-            }
-        }
-		}
-
 	} catch (Throwable $e) {
         error_log(
             "AI Sales company research failed: " .

@@ -37,7 +37,7 @@ final class SalesResearchViewModel
 		'verified' => 2
 	];
 
-	public static function fromCompany(array $company): array
+	public static function fromCompany(array $company, ?array $contacts = null): array
 	{
 		$evidence = self::decodeEvidence(
 			$company['research_evidence'] ?? null
@@ -191,7 +191,40 @@ final class SalesResearchViewModel
 		$staleness = SalesResearchIdentity::qualificationStaleness(
 			$company
 		);
+		// Canonical snapshot staleness is the only verdict.
+		// JavaScript renders stale/stale_reason_code verbatim.
+		$canonical = SalesQualificationService::staleness(
+			$company,
+			$contacts
+		);
+		$qualificationStale = $canonical['stale'];
 		$score = $company['qualification_score'] ?? null;
+		$breakdown = $company['qualification_breakdown'] ?? null;
+		if (is_string($breakdown)) {
+			$breakdown = json_decode($breakdown, true);
+		}
+		$historicalBreakdown = null;
+		$latestAttemptBreakdown = null;
+		if (is_array($breakdown)) {
+			if (
+				array_key_exists('historical', $breakdown)
+				|| array_key_exists('latest_attempt', $breakdown)
+			) {
+				$historicalBreakdown = $breakdown['historical'] ?? null;
+				$latestAttemptBreakdown = $breakdown['latest_attempt'] ?? null;
+			} elseif (
+				strtoupper((string)($company['qualification_status'] ?? ''))
+					=== 'INSUFFICIENT'
+				&& is_numeric($score)
+			) {
+				// Pre-wrapper rows: the stored breakdown is the
+				// latest insufficient attempt, not the
+				// historical score's breakdown.
+				$latestAttemptBreakdown = $breakdown;
+			} else {
+				$historicalBreakdown = $breakdown;
+			}
+		}
 
 		return [
 			'profile' => $flat + [
@@ -239,7 +272,43 @@ final class SalesResearchViewModel
 				'evidence_confidence' => is_numeric($company['evidence_confidence_score'] ?? null) ? $company['evidence_confidence_score'] + 0 : null,
 				'contact_readiness' => is_numeric($company['contact_readiness_score'] ?? null) ? $company['contact_readiness_score'] + 0 : null,
 				'model_version' => self::nullableString($company['qualification_model_version'] ?? null),
-				'stale' => $staleness['stale'],
+				'status' => self::nullableString($company['qualification_status'] ?? null),
+				'stale' => $qualificationStale,
+				'stale_reason_code' => $canonical['reason_code'],
+				'historical' => is_numeric($score) ? [
+					'score' => $score + 0,
+					'level' => self::nullableString($company['qualification_level'] ?? null),
+					'qualified_at' => self::nullableString($company['qualified_at'] ?? null),
+					'business_fit' => is_numeric($company['business_fit_score'] ?? null) ? $company['business_fit_score'] + 0 : null,
+					'evidence_confidence' => is_numeric($company['evidence_confidence_score'] ?? null) ? $company['evidence_confidence_score'] + 0 : null,
+					'contact_readiness' => is_numeric($company['contact_readiness_score'] ?? null) ? $company['contact_readiness_score'] + 0 : null,
+					'model_version' => self::nullableString($company['qualification_model_version'] ?? null),
+					'breakdown' => $historicalBreakdown,
+				] : null,
+				'latest_attempt' => $latestAttemptBreakdown === null
+					? null
+					: [
+						'outcome' => is_array($latestAttemptBreakdown)
+							? self::nullableString($latestAttemptBreakdown['outcome'] ?? null)
+							: null,
+						'reason' => is_array($latestAttemptBreakdown)
+							? self::nullableString($latestAttemptBreakdown['reason'] ?? null)
+							: null,
+						'reason_code' => is_array($latestAttemptBreakdown)
+							? self::nullableString($latestAttemptBreakdown['reason_code'] ?? null)
+							: null,
+						'model_version' => is_array($latestAttemptBreakdown)
+							? self::nullableString($latestAttemptBreakdown['model_version'] ?? null)
+							: null,
+						'attempted_at' => is_array($latestAttemptBreakdown)
+							? self::nullableString($latestAttemptBreakdown['attempted_at'] ?? null)
+							: null,
+						'dimensions' => is_array($latestAttemptBreakdown)
+							&& is_array($latestAttemptBreakdown['dimensions'] ?? null)
+							? $latestAttemptBreakdown['dimensions']
+							: null,
+						'breakdown' => $latestAttemptBreakdown,
+					],
 				'latest_research_at' =>
 					$staleness['latest_research_at']
 			],
@@ -711,7 +780,7 @@ final class SalesResearchViewModel
 		if (!is_array($evidence)) {
 			return $map;
 		}
-		foreach (array_values($evidence) as $index => $entry) {
+		foreach (array_values($evidence) as $position => $entry) {
 			if (!is_array($entry)) {
 				continue;
 			}
@@ -719,6 +788,10 @@ final class SalesResearchViewModel
 				$entry['url'] ?? $entry['source_url'] ?? null
 			);
 			if ($url !== null) {
+				// Stable evidence index wins over position.
+				$index = isset($entry['index']) && is_numeric($entry['index'])
+					? (int)$entry['index']
+					: $position;
 				$map[$index] = $url;
 			}
 		}

@@ -1606,19 +1606,20 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 		return urls.length > 0 ? urls : (entry.source_urls || []);
 	}
 
-	// Stale qualification: research insufficient/failed/
-	// pending/researching, or latest research newer than the
-	// qualification.  Server flag wins when present; score
-	// and qualified_at are always preserved.
+	// Canonical staleness verdict from the PHP view model
+	// (snapshot/model/inputs). Rendered verbatim: the UI
+	// never reinterprets staleness from research status,
+	// timestamps or score presence.
 	function qualificationStaleness(company) {
 		const qualification =
 			researchViewModel(company).qualification || {};
 		return {
+			// Canonical verdict, shown only when a
+			// historical score exists to be stale.
 			stale: qualification.stale === true
-				&& ((company.qualification_score !== null
-					&& company.qualification_score !== undefined)
-					|| (company.business_fit_score !== null
-						&& company.business_fit_score !== undefined)),
+				&& (qualification.historical != null
+					|| qualification.score != null),
+			reasonCode: qualification.stale_reason_code || null,
 			latest: qualification.latest_research_at
 				|| company.latest_research_at
 				|| null
@@ -4067,14 +4068,53 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 			: String(Math.round(number * 100) / 100);
 	}
 
-	function qualificationBreakdown(company) {
-		let raw = company.qualification_breakdown;
+	function qualificationBreakdown(company, which) {
+		// Historical score breakdown and latest-attempt
+		// breakdown are separate canonical facts.
+		const qualification =
+			researchViewModel(company).qualification || {};
+		let raw = which === 'latest_attempt'
+			? qualification.latest_attempt?.breakdown
+			: which === 'historical'
+				? qualification.historical?.breakdown
+				: company.qualification_breakdown;
+		if (raw === undefined || raw === null) {
+			const plain = company.qualification_breakdown;
+			const plainObject = plain && typeof plain === 'object'
+				&& !Array.isArray(plain) ? plain : null;
+			const isWrapper = plainObject
+				&& (plainObject.historical !== undefined
+					|| plainObject.latest_attempt !== undefined);
+			if (!which || isWrapper) {
+				raw = plain;
+			} else if (
+				which === 'historical'
+				&& String(company.qualification_status || '').toUpperCase() !== 'INSUFFICIENT'
+			) {
+				raw = plain;
+			} else if (
+				which === 'latest_attempt'
+				&& String(company.qualification_status || '').toUpperCase() === 'INSUFFICIENT'
+			) {
+				raw = plain;
+			}
+		}
 		if (typeof raw === 'string') {
 			try {
 				raw = JSON.parse(raw);
 			} catch (error) {
 				return [];
 			}
+		}
+		if (
+			raw &&
+			!Array.isArray(raw) &&
+			(raw.historical !== undefined
+				|| raw.latest_attempt !== undefined)
+		) {
+			raw = which === 'latest_attempt'
+				? raw.latest_attempt
+				: raw.historical;
 		}
 		if (
 			raw &&
@@ -4096,17 +4136,17 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 	// Compact supplementary indicators under the approved
 	// summary cards; only dimensions actually scored are
 	// shown, smaller than the primary Score/Qualification.
-	function renderQualificationIndicators(company, stale) {
+	function renderQualificationIndicators(company, stale, dimensions) {
 		const indicators = [
 			[
 				'evidence_confidence',
 				'Evidence confidence',
-				company.evidence_confidence_score
+				dimensions?.evidence_confidence ?? company.evidence_confidence_score
 			],
 			[
 				'contact_readiness',
 				'Contact readiness',
-				company.contact_readiness_score
+				dimensions?.contact_readiness ?? company.contact_readiness_score
 			]
 		].filter(([, , value]) =>
 			qualificationNumber(value) !== null
@@ -4234,9 +4274,9 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 
 	// Collapsible scoring breakdown grouped by dimension,
 	// in payload order, with per-dimension point totals.
-	function renderQualificationBreakdown(company) {
+	function renderQualificationBreakdown(company, which) {
 		const contributions =
-			qualificationBreakdown(company);
+			qualificationBreakdown(company, which);
 		if (contributions.length === 0) {
 			return '';
 		}
@@ -4400,11 +4440,15 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 		// result.  Score, level and qualified_at are kept.
 		const staleness = qualificationStaleness(company);
 		const staleShell = extra => {
-			const reason = researchStatus === 'INSUFFICIENT_EVIDENCE'
-				? researchTr('qualification_not_rerun', 'Qualification was not re-run because the latest research found insufficient verified evidence.')
-				: researchStatus === 'FAILED'
-					? researchTr('qualification_stale_failed', 'Qualification was not re-run because the latest research did not complete.')
-					: researchTr('qualification_stale_newer', 'A newer research run superseded this qualification.');
+			const reason = {
+				contacts_changed: researchTr('qualification_stale_contacts', 'Contact information changed since this qualification.'),
+				identity_changed: researchTr('qualification_stale_identity', 'Company identity changed since this qualification.'),
+				model_version_mismatch: researchTr('qualification_stale_model', 'The qualification model changed since this score.'),
+				missing_snapshot: researchTr('qualification_stale_legacy', 'This historical score predates evidence-based qualification.'),
+				research_changed: researchTr('qualification_stale_newer', 'A newer research run superseded this qualification.'),
+				inputs_changed: researchTr('qualification_stale_inputs', 'Qualification inputs changed since this score.')
+			}[staleness.reasonCode]
+				|| researchTr('qualification_stale_newer', 'A newer research run superseded this qualification.');
 			return shell('stale', `
 				${header(qualificationStatusBadge('stale', researchTr('qualification_stale_badge', 'STALE')))}
 				${summaryCards(true)}
@@ -4413,7 +4457,8 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 					researchTr('qualification_reason', 'Reason'),
 					`${researchTr('qualification_stale', 'Historical score — stale, not current.')} ${reason}`
 				)}
-				${renderQualificationBreakdown(company)}
+				${renderQualificationBreakdown(company, 'historical')}
+				${renderQualificationBreakdown(company, 'latest_attempt')}
 				${extra || renderQualifyButton(company, 'requalify_company', 'Re-qualify')}
 				${dateLine()}
 				${renderQualificationModelVersion(company)}
@@ -4431,22 +4476,27 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 				status === 'INSUFFICIENT_EVIDENCE') &&
 			!staleness.stale
 		) {
+			const latestAttempt =
+				researchViewModel(company).qualification?.latest_attempt || {};
+			const latestReason = latestAttempt.reason
+				|| latestAttempt.breakdown?.reason
+				|| company.qualification_reason;
 			return shell('insufficient', `
 				${header(qualificationStatusBadge('insufficient', researchTr('status_insufficient', 'INSUFFICIENT')))}
 				<p class="ai-sales-qualification-message">${escapeHtml(researchTr('qualification_insufficient_message', 'Not enough verified evidence to score this company reliably yet. This does not mean it is a poor fit.'))}</p>
-				${renderQualificationIndicators(company, false)}
-				${company.qualification_reason ? reasonPanel(
+				${renderQualificationIndicators(company, false, latestAttempt.dimensions || latestAttempt.breakdown?.dimensions)}
+				${latestReason ? reasonPanel(
 					researchTr('qualification_reason', 'Reason'),
-					company.qualification_reason
+					latestReason
 				) : ''}
-				${renderQualificationBreakdown(company)}
+				${renderQualificationBreakdown(company, 'latest_attempt')}
 				${renderQualifyButton(company, 'requalify_company', 'Re-qualify')}
 				${dateLine()}
 				${renderQualificationModelVersion(company)}
 			`);
 		}
 
-		if (researchStatus !== 'COMPLETED') {
+		if (researchStatus !== 'COMPLETED' && !(status === 'COMPLETED' && qualificationNumber(company.qualification_score) !== null)) {
 			if (staleness.stale) {
 				return staleShell();
 			}

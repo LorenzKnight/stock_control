@@ -555,4 +555,120 @@ final class SalesQualificationServiceTest extends TestCase
 			SalesQualificationService::isStale($otherModel, $contacts)
 		);
 	}
+
+	public function testCanonicalStalenessCoversAllInputs(): void
+	{
+		$company = $this->company([
+			'description' => 'Desc', 'language' => 'es',
+			'research_summary' => 'Summary',
+			'research_inventory_context' => 'Context',
+			'research_sources' => 'https://eps.com.do/',
+			'manually_verified_fields' => '["city"]',
+			'qualification_status' => 'COMPLETED',
+			'qualification_score' => 82,
+			'qualified_at' => '2026-12-26 10:00:00',
+			'qualification_model_version' => 'evidence-v1',
+		]);
+		$contacts = [$this->contact([
+			'first_name' => 'Ana', 'last_name' => 'Pérez',
+			'source_type' => 'OFFICIAL',
+			'source_url' => 'https://eps.com.do/contacto',
+		])];
+		$snapshot = SalesQualificationService::snapshotFor($company, $contacts);
+		$snapshot['model_version'] = 'evidence-v1';
+		$company['qualification_snapshot'] = json_encode($snapshot);
+		$this->assertSame(
+			['stale' => false, 'reason_code' => null],
+			SalesQualificationService::staleness($company, $contacts)
+		);
+		foreach ([
+			'description', 'research_summary',
+			'research_inventory_context', 'research_sources',
+			'manually_verified_fields', 'city', 'language'
+		] as $field) {
+			$changed = $company;
+			$changed[$field] = 'changed-value';
+			$this->assertTrue(
+				SalesQualificationService::staleness($changed, $contacts)['stale'],
+				$field
+			);
+		}
+		foreach ([
+			['do_not_contact' => true],
+			['first_name' => 'Otra'],
+			['source_type' => 'MANUAL'],
+			['verification_status' => 'REJECTED'],
+			['email' => 'otra@eps.com.do'],
+		] as $override) {
+			$changed = [array_merge($contacts[0], $override)];
+			$verdict = SalesQualificationService::staleness($company, $changed);
+			$this->assertTrue($verdict['stale']);
+			$this->assertSame('contacts_changed', $verdict['reason_code']);
+		}
+		$model = $company;
+		$model['qualification_model_version'] = 'evidence-v0';
+		$this->assertSame(
+			'model_version_mismatch',
+			SalesQualificationService::staleness($model, $contacts)['reason_code']
+		);
+		$missing = $company;
+		unset($missing['qualification_snapshot']);
+		$this->assertSame(
+			'missing_snapshot',
+			SalesQualificationService::staleness($missing, $contacts)['reason_code']
+		);
+	}
+
+	public function testInsufficientAttemptKeepsHistoricalBreakdownSeparate(): void
+	{
+		$historical = ['outcome' => 'COMPLETED', 'contributions' => [['criterion' => 'own_inventory', 'points' => 18]]];
+		$company = $this->company([
+			'qualification_status' => 'COMPLETED',
+			'qualification_score' => 55,
+			'qualification_level' => 'MEDIUM',
+			'qualified_at' => '2026-12-01 10:00:00',
+			'qualification_breakdown' => json_encode($historical),
+		]);
+		$contacts = [$this->contact()];
+		$state = $this->stateFor($company, $contacts);
+		$service = $this->makeService(
+			[$company], $contacts, $state,
+			fn (): array => $this->scorerResult([
+				'outcome' => 'INSUFFICIENT_EVIDENCE',
+				'business_fit' => null, 'level' => null,
+				'reason_code' => 'NO_ACTIVITY_EVIDENCE',
+			])
+		);
+		$service->qualify(7, 3);
+		$stored = null;
+		foreach ($state->queries as [$sql, $params]) {
+			if (str_contains($sql, 'UPDATE sales_companies')) {
+				foreach ($params as $param) {
+					if (is_string($param) && str_contains($param, 'latest_attempt')) {
+						$stored = json_decode($param, true);
+					}
+				}
+			}
+		}
+		$this->assertNotNull($stored);
+		$this->assertEquals($historical, $stored['historical']);
+		$this->assertSame('INSUFFICIENT_EVIDENCE', $stored['latest_attempt']['outcome']);
+	}
+
+	public function testPreliminarySnapshotNotStaleAndUnknownContacts(): void
+	{
+		$company = $this->company([
+			'research_status' => 'INSUFFICIENT_EVIDENCE',
+			'qualification_status' => 'COMPLETED',
+			'qualification_score' => 55,
+			'qualified_at' => '2026-12-26 10:00:00',
+			'qualification_model_version' => 'evidence-v1',
+		]);
+		$contacts = [$this->contact()];
+		$snapshot = SalesQualificationService::snapshotFor($company, $contacts);
+		$snapshot['model_version'] = 'evidence-v1';
+		$company['qualification_snapshot'] = json_encode($snapshot);
+		$this->assertFalse(SalesQualificationService::staleness($company, $contacts)['stale']);
+		$this->assertFalse(SalesQualificationService::staleness($company, null)['stale']);
+	}
 }

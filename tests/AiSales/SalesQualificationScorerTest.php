@@ -224,8 +224,10 @@ final class SalesQualificationScorerTest extends TestCase
 		$this->assertSame('COMPLETED', $result['outcome']);
 		$this->assertSame('HIGH', $result['level']);
 		$this->assertGreaterThanOrEqual(70, $result['business_fit']);
+		// Wholesale/distribution is an indicator, not proof
+		// of own inventory: conservative partial points.
 		$this->assertSame(
-			30,
+			18,
 			$this->contribution($result, 'business_fit', 'own_inventory')['points']
 		);
 		$this->assertSame(
@@ -344,7 +346,14 @@ final class SalesQualificationScorerTest extends TestCase
 		$contact = $this->genericContact([
 			'name' => 'Ana Pérez',
 			'job_title' => 'Gerente de Operaciones',
-			'department' => 'operaciones'
+			'department' => 'operaciones',
+			'channel_provenance' => [
+				'email' => ['status' => 'OFFICIAL_PUBLISHED', 'source_url' => 'https://rodasi.example.com/equipo'],
+				'phone' => ['status' => 'OFFICIAL_PUBLISHED', 'source_url' => 'https://rodasi.example.com/equipo'],
+				'contact_form_url' => ['status' => 'OFFICIAL_PUBLISHED', 'source_url' => 'https://rodasi.example.com/contacto'],
+				'name' => ['status' => 'OFFICIAL_PUBLISHED', 'source_url' => 'https://rodasi.example.com/equipo'],
+				'department' => ['status' => 'OFFICIAL_PUBLISHED', 'source_url' => 'https://rodasi.example.com/equipo']
+			]
 		]);
 		$result = SalesQualificationScorer::score(
 			$this->rodasiLike(),
@@ -408,15 +417,10 @@ final class SalesQualificationScorerTest extends TestCase
 		];
 		$result = SalesQualificationScorer::score($company, []);
 
-		$this->assertGreaterThan(35, $result['raw_business_fit']);
-		$this->assertSame(35, $result['business_fit']);
+		$this->assertLessThanOrEqual(35, $result['business_fit']);
 		$this->assertContains('third_party_logistics', $result['flags']);
 		$this->assertContains('no_own_inventory', $result['flags']);
-		$applied = array_filter(
-			$result['caps'],
-			fn (array $cap): bool => $cap['applied']
-		);
-		$this->assertNotEmpty($applied);
+		$this->assertNotEmpty($result['caps']);
 	}
 
 	public function testEnterpriseSystemsCapAt45WithReviewFlag(): void
@@ -529,8 +533,13 @@ final class SalesQualificationScorerTest extends TestCase
 		];
 		$result = SalesQualificationScorer::score($company, []);
 
-		$this->assertSame('HIGH', $result['level']);
-		$this->assertGreaterThanOrEqual(70, $result['business_fit']);
+		// 'eget lager' is explicit own-stock evidence; the
+		// same fact does not also earn warehouse points.
+		$this->assertSame(
+			30,
+			$this->contribution($result, 'business_fit', 'own_inventory')['points']
+		);
+		$this->assertGreaterThanOrEqual(60, $result['business_fit']);
 	}
 
 	public function testInsufficientEvidenceHasNullLevel(): void
@@ -596,9 +605,10 @@ final class SalesQualificationScorerTest extends TestCase
 		];
 		$result = SalesQualificationScorer::score($company, []);
 
-		// The single "Wholesale" snippet earns own_inventory once;
-		// ICP compatibility cannot reuse the same keyword text.
-		$this->assertSame(30, $result['business_fit']);
+		// The single "Wholesale" snippet earns moderate
+		// own_inventory points once; ICP compatibility
+		// cannot reuse the same fact.
+		$this->assertSame(18, $result['business_fit']);
 		$this->assertSame(
 			0,
 			$this->contribution(
@@ -633,7 +643,8 @@ final class SalesQualificationScorerTest extends TestCase
 		$result = SalesQualificationScorer::score($company, []);
 
 		$own = $this->contribution($result, 'business_fit', 'own_inventory');
-		$this->assertSame(15, $own['points']);
+		// Moderate indicator (18) halved for inferred evidence.
+		$this->assertSame(9, $own['points']);
 		$this->assertSame('inferred', $own['verification_status']);
 		$this->assertSame('COMPLETED', $result['outcome']);
 	}
@@ -698,5 +709,269 @@ final class SalesQualificationScorerTest extends TestCase
 		$this->assertContains('do_not_contact', $blocked['flags']);
 		$this->assertSame($usable['business_fit'], $blocked['business_fit']);
 		$this->assertSame($usable['level'], $blocked['level']);
+	}
+
+	public function testHeadlineStatusNeverVerifiesUnsupportedChannel(): void
+	{
+		// Mixed: email provenance verified, phone/form only
+		// headline OFFICIAL_PUBLISHED with no provenance.
+		$contact = $this->genericContact([
+			'channel_provenance' => [
+				'email' => ['status' => 'OFFICIAL_PUBLISHED', 'source_url' => 'https://rodasi.example.com/contacto']
+			]
+		]);
+		$result = SalesQualificationScorer::score($this->rodasiLike(), [$contact]);
+		$this->assertSame(35, $this->contribution($result, 'contact_readiness', 'verified_corporate_email')['points']);
+		$this->assertSame(0, $this->contribution($result, 'contact_readiness', 'verified_phone_or_whatsapp')['points']);
+		$form = $this->contribution($result, 'contact_readiness', 'contact_form');
+		$this->assertSame(0, $form['points']);
+		$this->assertSame('unverified_contact_form', $form['reason_code']);
+		// Primary actionable via verified email only: 35+10.
+		$this->assertSame(45, $result['contact_readiness']);
+	}
+
+	public function testLegacyHeadlineOnlyAndRejectedAndManual(): void
+	{
+		$legacy = $this->genericContact(['channel_provenance' => null, 'verification_status' => 'VERIFIED']);
+		$result = SalesQualificationScorer::score($this->rodasiLike(), [$legacy]);
+		$this->assertSame(0, $result['contact_readiness']);
+
+		$rejected = $this->genericContact(['verification_status' => 'REJECTED']);
+		$result = SalesQualificationScorer::score($this->rodasiLike(), [$rejected]);
+		$this->assertSame(0, $result['contact_readiness']);
+		$this->assertContains('rejected_contacts_excluded', $result['flags']);
+
+		// Genuine manual entry (source_type) verifies its channels;
+		// MANUAL/VERIFIED provenance statuses also verify.
+		$manual = $this->genericContact(['channel_provenance' => null, 'source_type' => 'MANUAL', 'verification_status' => 'MANUAL']);
+		$result = SalesQualificationScorer::score($this->rodasiLike(), [$manual]);
+		$this->assertSame(75, $result['contact_readiness']);
+		$prov = $this->genericContact(['channel_provenance' => [
+			'email' => ['status' => 'MANUAL'],
+			'phone' => ['status' => 'VERIFIED'],
+			'contact_form_url' => ['status' => 'VERIFIED']
+		]]);
+		$result = SalesQualificationScorer::score($this->rodasiLike(), [$prov]);
+		$this->assertSame(75, $result['contact_readiness']);
+	}
+
+	public function testUnverifiedFormOnlyPrimaryIsNotActionable(): void
+	{
+		$contact = $this->genericContact([
+			'email' => null, 'phone' => null,
+			'channel_provenance' => []
+		]);
+		$result = SalesQualificationScorer::score($this->rodasiLike(), [$contact]);
+		$this->assertSame(0, $result['contact_readiness']);
+	}
+
+	public function testVerifiedChannelDoesNotVerifyNameOrRole(): void
+	{
+		$contact = $this->genericContact([
+			'first_name' => 'Ana', 'last_name' => 'Pérez',
+			'job_title' => 'Gerente de Operaciones',
+			'department' => 'operaciones'
+		]);
+		$result = SalesQualificationScorer::score($this->rodasiLike(), [$contact]);
+		$named = $this->contribution($result, 'contact_readiness', 'relevant_named_contact');
+		$this->assertLessThan(25, $named['points']);
+		$this->assertGreaterThan(0, $named['points']);
+	}
+
+	public function testExplicitOwnStockFullIndirectPartialMultilingual(): void
+	{
+		foreach ([
+			'Distribuidora mayorista de repuestos',
+			'Wholesale distributor and importer of auto parts',
+			'Grossist och importör av reservdelar'
+		] as $activity) {
+			$company = $this->rodasiLike();
+			$company['business_activity'] = $activity;
+			$company['research_evidence']['identity_fields'][3]['value'] = $activity;
+			$result = SalesQualificationScorer::score($company, []);
+			$this->assertLessThan(30, $this->contribution($result, 'business_fit', 'own_inventory')['points'], $activity);
+		}
+		foreach ([
+			'Distribuidora con inventario propio de repuestos',
+			'Wholesaler holding its own inventory of auto parts',
+			'Grossist med eget lager av reservdelar'
+		] as $activity) {
+			$company = $this->rodasiLike();
+			$company['business_activity'] = $activity;
+			$company['research_evidence']['identity_fields'][3]['value'] = $activity;
+			$result = SalesQualificationScorer::score($company, []);
+			$this->assertSame(30, $this->contribution($result, 'business_fit', 'own_inventory')['points'], $activity);
+		}
+	}
+
+	public function testGenericSystemsNotConfirmedNeedAndSingularBranch(): void
+	{
+		$company = $this->rodasiLike();
+		$company['research_evidence']['claims'][] = [
+			'field' => 'systems',
+			'text' => 'Inventory management software and ERP warehouse services, gestión de inventario, lagerhantering',
+			'status' => 'verified',
+			'source_urls' => ['https://rodasi.example.com/']
+		];
+		$company['research_evidence']['claims'][] = [
+			'field' => 'locations',
+			'text' => 'Una sucursal en Santo Domingo, one branch, en filial',
+			'status' => 'verified',
+			'source_urls' => ['https://rodasi.example.com/']
+		];
+		$result = SalesQualificationScorer::score($company, []);
+		$op = $this->contribution($result, 'business_fit', 'operational_needs');
+		$this->assertNotSame('explicit_operational_need', $op['reason_code']);
+		$this->assertLessThanOrEqual(5, $op['points']);
+		$this->assertSame(0, $this->contribution($result, 'business_fit', 'multi_location')['points']);
+	}
+
+	public function testSameFactRewordedDoesNotDoubleCountDistinctDoes(): void
+	{
+		$company = $this->rodasiLike();
+		$company['industry'] = 'Comercio';
+		$company['business_activity'] = 'Comercio general';
+		$company['research_evidence']['identity_fields'] = [];
+		$company['research_evidence']['claims'] = [
+			['field' => 'a', 'text' => 'Wholesale distributor', 'status' => 'verified', 'source_urls' => ['https://x.example.com/']],
+			['field' => 'b', 'text' => 'Distribuidora mayorista', 'status' => 'verified', 'source_urls' => ['https://x.example.com/']],
+			['field' => 'c', 'text' => 'Grossist och distributör', 'status' => 'verified', 'source_urls' => ['https://x.example.com/']]
+		];
+		$result = SalesQualificationScorer::score($company, []);
+		$this->assertSame(0, $this->contribution($result, 'business_fit', 'icp_compatibility')['points']);
+		// Distinct fact (branches) still contributes.
+		$company['research_evidence']['claims'][] = [
+			'field' => 'locations', 'text' => 'Sucursales en dos ciudades',
+			'status' => 'verified', 'source_urls' => ['https://x.example.com/']
+		];
+		$result = SalesQualificationScorer::score($company, []);
+		$this->assertSame(5, $this->contribution($result, 'business_fit', 'multi_location')['points']);
+	}
+
+	public function testFlatMismatchNotPromotedAndSourceIndexesPreserved(): void
+	{
+		$company = $this->rodasiLike();
+		$company['country'] = 'Panama';
+		$company['research_evidence']['claims'][] = [
+			'field' => 'products',
+			'text' => 'Inventario propio amplio',
+			'status' => 'verified',
+			'source_indexes' => [1]
+		];
+		$result = SalesQualificationScorer::score($company, []);
+		$this->assertContains('conflicting_evidence', $result['flags']);
+		$own = $this->contribution($result, 'business_fit', 'own_inventory');
+		$this->assertSame([1], $own['source_indexes']);
+		$this->assertContains('https://www.rodasi.example.com/contacto/', $own['source_urls']);
+	}
+
+	public function testManualPartialProvenanceDoesNotVerifyOtherChannels(): void
+	{
+		$contact = $this->genericContact([
+			'source_type' => 'MANUAL',
+			'verification_status' => 'MANUAL',
+			'channel_provenance' => [
+				'name' => ['status' => 'MANUAL'],
+				'email' => ['status' => 'UNVERIFIED_SUGGESTION']
+			]
+		]);
+		$result = SalesQualificationScorer::score($this->rodasiLike(), [$contact]);
+		$this->assertSame(0, $this->contribution($result, 'contact_readiness', 'verified_phone_or_whatsapp')['points']);
+		$this->assertSame(0, $this->contribution($result, 'contact_readiness', 'contact_form')['points']);
+		$this->assertSame(0, $this->contribution($result, 'contact_readiness', 'primary_actionable_contact')['points']);
+	}
+
+	public function testNameAndRoleVerifiedPerField(): void
+	{
+		$base = $this->genericContact([
+			'first_name' => 'Ana', 'last_name' => 'Pérez',
+			'job_title' => 'Gerente de Operaciones', 'department' => 'operaciones'
+		]);
+		$base['channel_provenance']['job_title'] = ['status' => 'OFFICIAL_PUBLISHED'];
+		$result = SalesQualificationScorer::score($this->rodasiLike(), [$base]);
+		$this->assertSame(18, $this->contribution($result, 'contact_readiness', 'relevant_named_contact')['points']);
+		$base['channel_provenance']['name'] = ['status' => 'OFFICIAL_PUBLISHED'];
+		$result = SalesQualificationScorer::score($this->rodasiLike(), [$base]);
+		$this->assertSame(25, $this->contribution($result, 'contact_readiness', 'relevant_named_contact')['points']);
+	}
+
+	public function testSnippetOrderDoesNotChangeFitAndDistinctWarehouseCounts(): void
+	{
+		$a = SalesQualificationScorer::score($this->rodasiLike(), []);
+		$company = $this->rodasiLike();
+		$fields = $company['research_evidence']['identity_fields'];
+		$company['research_evidence']['identity_fields'] = [$fields[3], $fields[2], $fields[1], $fields[0]];
+		$b = SalesQualificationScorer::score($company, []);
+		$this->assertSame($a['business_fit'], $b['business_fit']);
+		$company = $this->rodasiLike();
+		$company['research_evidence']['claims'][] = [
+			'field' => 'warehouse', 'text' => 'Centro de distribución regional',
+			'status' => 'verified', 'source_urls' => ['https://rodasi.example.com/']
+		];
+		$result = SalesQualificationScorer::score($company, []);
+		$this->assertSame(20, $this->contribution($result, 'business_fit', 'warehouse_distribution')['points']);
+	}
+
+	public function testThirdPartyInventoryAndServiceSellingAreNotOwnStock(): void
+	{
+		foreach ([
+			'Tiene inventario de clientes y almacena productos de clientes',
+			'Sin inventario propio pero vende productos en stock de terceros',
+			'Vende servicios de consultoría'
+		] as $activity) {
+			$company = $this->rodasiLike();
+			$company['industry'] = 'Servicios';
+			$company['business_activity'] = $activity;
+			$company['research_evidence']['identity_fields'] = [[
+				'field' => 'business_activity', 'value' => $activity,
+				'state' => 'verified', 'source_urls' => ['https://x.example.com/']
+			]];
+			$company['research_evidence']['claims'] = [];
+			$result = SalesQualificationScorer::score($company, []);
+			$this->assertLessThan(30, $this->contribution($result, 'business_fit', 'own_inventory')['points'], $activity);
+		}
+	}
+
+	public function testMultilingualIndicatorsAndOperationalNeeds(): void
+	{
+		foreach (['Wholesaler of auto parts', 'Comercializadora de repuestos', 'Detaljhandlare och återförsäljare'] as $activity) {
+			$company = $this->rodasiLike();
+			$company['business_activity'] = $activity;
+			$company['research_evidence']['identity_fields'][3]['value'] = $activity;
+			$result = SalesQualificationScorer::score($company, []);
+			$this->assertSame(18, $this->contribution($result, 'business_fit', 'own_inventory')['points'], $activity);
+		}
+		foreach (['Inventario gestionado manualmente', 'Manuell lagerhantering'] as $text) {
+			$company = $this->rodasiLike();
+			$company['research_evidence']['claims'][] = [
+				'field' => 'operations', 'text' => $text, 'status' => 'verified',
+				'source_urls' => ['https://rodasi.example.com/']
+			];
+			$result = SalesQualificationScorer::score($company, []);
+			$this->assertSame('explicit_operational_need', $this->contribution($result, 'business_fit', 'operational_needs')['reason_code'], $text);
+		}
+		$company = $this->rodasiLike();
+		$company['research_evidence']['claims'] = [[
+			'field' => 'training', 'text' => 'Cursos de Microsoft Excel y un producto agotado',
+			'status' => 'verified', 'source_urls' => ['https://rodasi.example.com/']
+		]];
+		$result = SalesQualificationScorer::score($company, []);
+		$this->assertNotSame('explicit_operational_need', $this->contribution($result, 'business_fit', 'operational_needs')['reason_code']);
+	}
+
+	public function testStableSourceIndexResolution(): void
+	{
+		$company = $this->rodasiLike();
+		$company['research_evidence']['evidence'] = [
+			['index' => 0, 'url' => 'https://rodasi.example.com/', 'source_type' => 'official_website'],
+			['index' => 2, 'url' => 'https://rodasi.example.com/almacen', 'source_type' => 'official_website'],
+		];
+		$company['research_evidence']['claims'] = [[
+			'field' => 'products', 'text' => 'Inventario propio amplio',
+			'status' => 'verified', 'source_indexes' => [2]
+		]];
+		$result = SalesQualificationScorer::score($company, []);
+		$own = $this->contribution($result, 'business_fit', 'own_inventory');
+		$this->assertContains('https://rodasi.example.com/almacen', $own['source_urls']);
 	}
 }

@@ -305,6 +305,61 @@ const breakdown = [
 	);
 	assert(!stale.includes('bubble-success'));
 
+	// Canonical stale reason rendered verbatim, and
+	// historical vs latest-attempt breakdowns separate.
+	const staleContacts = render({
+		...baseCompany,
+		business_fit_score: 82,
+		qualification_breakdown: {
+			historical: { contributions: breakdown },
+			latest_attempt: {
+				outcome: 'INSUFFICIENT_EVIDENCE',
+				contributions: [{
+					dimension: 'business_fit',
+					criterion: 'own_inventory',
+					points: 0,
+					max_points: 30,
+					evidence: 'Latest attempt evidence.',
+					source_urls: [],
+					verification_status: 'unknown',
+					reason_code: 'no_evidence'
+				}]
+			}
+		},
+		research_view_model: {
+			qualification: {
+				score: 82,
+				stale: true,
+				stale_reason_code: 'contacts_changed',
+				historical: { breakdown: { contributions: breakdown } },
+				latest_attempt: {
+					outcome: 'INSUFFICIENT_EVIDENCE',
+					breakdown: {
+						contributions: [{
+							dimension: 'business_fit',
+							criterion: 'own_inventory',
+							points: 0,
+							max_points: 30,
+							evidence: 'Latest attempt evidence.',
+							source_urls: [],
+							verification_status: 'unknown',
+							reason_code: 'no_evidence'
+						}]
+					}
+				}
+			}
+		}
+	});
+	assert(staleContacts.includes(
+		'Contact information changed since this qualification.'
+	));
+	assert(staleContacts.includes('Multi branch inventory'));
+	assert(staleContacts.includes('Latest attempt evidence.'));
+	assert.strictEqual(
+		occurrences(staleContacts, '<details class="ai-sales-qualification-breakdown">'),
+		2
+	);
+
 	// ---- Insufficient: distinct, never a poor fit ----
 	const insufficient = render({
 		...baseCompany,
