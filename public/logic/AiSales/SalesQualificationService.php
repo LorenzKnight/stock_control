@@ -22,7 +22,11 @@ namespace App\AiSales;
  *   contact search, lead creation, conversations,
  *   outreach or email.
  * - Every attempt appends a sales_qualification_history
- *   row in the same transaction as the company update.
+ *   row in the same transaction as the company update,
+ *   and the previous qualification (including legacy
+ *   pre-evidence-v1 scores) is archived into history
+ *   before it is replaced, de-duplicated by company,
+ *   qualified_at, score and model version.
  *   An insufficient-evidence attempt keeps the historical
  *   score/level/reason/qualified_at/dimension columns and
  *   the snapshot that produced them; only
@@ -734,6 +738,74 @@ class SalesQualificationService
 				);
 			}
 		}
+		// Contribution invariants: a normal contribution
+		// never exceeds its maximum (no silent clamping),
+		// penalties/caps/adjustments are separate kinds,
+		// and per-dimension totals equal the dimension
+		// scores. A scorer violating this is rejected
+		// before anything is persisted.
+		$totals = [];
+		foreach ($result['contributions'] ?? [] as $item) {
+			if (!is_array($item)) {
+				throw new \RuntimeException(
+					'Invalid qualification scorer result.'
+				);
+			}
+			$dimension = (string)($item['dimension'] ?? '');
+			$points = $item['points'] ?? null;
+			$max = $item['max_points'] ?? null;
+			if (
+				$dimension === ''
+				|| !is_numeric($points)
+				|| !is_numeric($max)
+			) {
+				throw new \RuntimeException(
+					'Invalid qualification scorer result.'
+				);
+			}
+			$kind = (string)($item['kind'] ?? (
+				$max > 0 ? 'normal' : 'adjustment'
+			));
+			if (
+				$kind === 'normal'
+				&& ($points < 0 || $points > $max)
+			) {
+				throw new \RuntimeException(
+					'Invalid qualification scorer result: '
+					. 'contribution exceeds its maximum.'
+				);
+			}
+			if (
+				$kind !== 'normal'
+				&& ($max != 0
+					|| (($kind === 'penalty' || $kind === 'cap')
+						&& $points > 0))
+			) {
+				throw new \RuntimeException(
+					'Invalid qualification scorer result.'
+				);
+			}
+			$totals[$dimension] = ($totals[$dimension] ?? 0)
+				+ $points;
+		}
+		foreach ([
+			'business_fit' => $dimensions['business_fit'],
+			'evidence_confidence' =>
+				$dimensions['evidence_confidence'],
+			'contact_readiness' =>
+				$dimensions['contact_readiness'],
+		] as $dimension => $score) {
+			if (
+				$score !== null
+				&& isset($totals[$dimension])
+				&& $totals[$dimension] != $score
+			) {
+				throw new \RuntimeException(
+					'Invalid qualification scorer result: '
+					. 'dimension total mismatch.'
+				);
+			}
+		}
 
 		return [
 			'model_version' => $modelVersion,
@@ -846,6 +918,10 @@ class SalesQualificationService
 				. 'research_sources, researched_at, '
 				. 'qualification_status, '
 				. 'qualification_score, qualification_level, '
+				. 'qualification_reason, '
+				. 'business_fit_score, '
+				. 'evidence_confidence_score, '
+				. 'contact_readiness_score, '
 				. 'qualification_model_version, '
 				. 'qualification_breakdown, '
 				. 'qualification_snapshot, qualified_at '
@@ -903,6 +979,11 @@ class SalesQualificationService
 
 				return null;
 			}
+
+			$this->archivePreviousQualification(
+				$salesCompanyId,
+				$current
+			);
 
 			$historyRows = $this->exec(
 				'INSERT INTO sales_qualification_history ('
@@ -1027,6 +1108,267 @@ class SalesQualificationService
 			}
 			throw $e;
 		}
+	}
+
+	/**
+	 * Archive the currently stored qualification into
+	 * history before a new attempt replaces it. Legacy
+	 * scores (no model version / breakdown / dimensions)
+	 * are preserved with what is actually known: the
+	 * model_version column is NOT NULL, so an unknown
+	 * legacy model is recorded as the explicit sentinel
+	 * 'legacy-unknown' with original_model_version null in
+	 * the breakdown instead of inventing metadata.
+	 * De-duplicated by (company, qualified_at, score,
+	 * model_version) so re-qualification never duplicates
+	 * an already-archived score.
+	 */
+	private function archivePreviousQualification(
+		int $salesCompanyId,
+		array $current
+	): void {
+		$score = self::nullableInt(
+			$current['qualification_score'] ?? null
+		);
+		$qualifiedAt = self::nullableString(
+			$current['qualified_at'] ?? null
+		);
+		if ($score === null || $qualifiedAt === null) {
+			return;
+		}
+		$modelVersion = self::nullableString(
+			$current['qualification_model_version'] ?? null
+		);
+		$storedModel = $modelVersion ?? 'legacy-unknown';
+		$existing = $this->exec(
+			'SELECT sales_qualification_history_id '
+			. 'FROM sales_qualification_history '
+			. 'WHERE sales_company_id = $1 '
+			. 'AND qualified_at = $2::timestamptz '
+			. 'AND business_fit = $3 '
+			. 'AND model_version = $4 '
+			. 'LIMIT 1',
+			[$salesCompanyId, $qualifiedAt, $score, $storedModel]
+		);
+		if ($existing !== []) {
+			return;
+		}
+		$breakdown = $current['qualification_breakdown'] ?? null;
+		if (is_string($breakdown)) {
+			$breakdown = json_decode($breakdown, true);
+		}
+		if (is_array($breakdown) && isset($breakdown['historical'])) {
+			$breakdown = is_array($breakdown['historical'])
+				? $breakdown['historical']
+				: null;
+		}
+		if (!is_array($breakdown)) {
+			$breakdown = [
+				'archived_legacy' => true,
+				'original_model_version' => $modelVersion,
+				'archived_from_status' => self::nullableString(
+					$current['qualification_status'] ?? null
+				),
+			];
+		}
+		$outcome = self::nullableString($breakdown['outcome'] ?? null)
+			?? (strtoupper((string)(
+				$current['qualification_status'] ?? ''
+			)) === self::STATUS_INSUFFICIENT
+				? self::OUTCOME_INSUFFICIENT
+				: 'COMPLETED');
+		$snapshot = $current['qualification_snapshot'] ?? null;
+		if (is_string($snapshot)) {
+			$snapshot = json_decode($snapshot, true);
+		}
+		$this->exec(
+			'INSERT INTO sales_qualification_history ('
+			. 'sales_company_id, qualified_by, '
+			. 'model_version, outcome, business_fit, '
+			. 'evidence_confidence, contact_readiness, '
+			. 'level, reason_code, reason, breakdown, '
+			. 'snapshot, qualified_at) VALUES ('
+			. '$1, $2, $3, $4, $5, $6, $7, $8, $9, '
+			. '$10, $11::jsonb, $12::jsonb, '
+			. '$13::timestamptz) '
+			. 'RETURNING sales_qualification_history_id',
+			[
+				$salesCompanyId,
+				null,
+				$storedModel,
+				$outcome,
+				self::nullableInt(
+					$current['business_fit_score'] ?? null
+				) ?? $score,
+				self::nullableInt(
+					$current['evidence_confidence_score'] ?? null
+				),
+				self::nullableInt(
+					$current['contact_readiness_score'] ?? null
+				),
+				self::nullableString(
+					$current['qualification_level'] ?? null
+				),
+				self::nullableString($breakdown['reason_code'] ?? null),
+				self::nullableString(
+					$current['qualification_reason'] ?? null
+				),
+				self::canonicalJson($breakdown),
+				is_array($snapshot)
+					? self::canonicalJson($snapshot)
+					: null,
+				$qualifiedAt,
+			]
+		);
+	}
+
+	/**
+	 * Bounded read-only qualification history for one
+	 * company, newest first. Each entry distinguishes
+	 * current / historical / preliminary /
+	 * insufficient-evidence attempts. Authorization is the
+	 * endpoint's job (root_access / system_admin, same as
+	 * the qualify endpoint); this method only reads the
+	 * requested company's rows.
+	 */
+	public function history(
+		int $salesCompanyId,
+		int $limit = 20
+	): array {
+		if ($salesCompanyId <= 0) {
+			throw new \InvalidArgumentException(
+				'Invalid sales company ID.'
+			);
+		}
+		$limit = max(1, min(50, $limit));
+		$companyRows = $this->exec(
+			'SELECT qualification_score, qualified_at, '
+			. 'qualification_model_version '
+			. 'FROM sales_companies '
+			. 'WHERE sales_company_id = $1',
+			[$salesCompanyId]
+		);
+		if ($companyRows === []) {
+			throw new \RuntimeException(
+				'Sales company not found.'
+			);
+		}
+		$company = $companyRows[0];
+		$rows = $this->exec(
+			'SELECT sales_qualification_history_id, '
+			. 'qualified_by, model_version, outcome, '
+			. 'business_fit, evidence_confidence, '
+			. 'contact_readiness, level, reason_code, '
+			. 'reason, breakdown, qualified_at, created_at '
+			. 'FROM sales_qualification_history '
+			. 'WHERE sales_company_id = $1 '
+			. 'ORDER BY qualified_at DESC, '
+			. 'sales_qualification_history_id DESC '
+			. 'LIMIT $2',
+			[$salesCompanyId, $limit]
+		);
+		$history = [];
+		$currentMarked = false;
+		foreach ($rows as $row) {
+			$breakdown = $row['breakdown'] ?? null;
+			if (is_string($breakdown)) {
+				$breakdown = json_decode($breakdown, true);
+			}
+			$preliminary = null;
+			if (is_array($breakdown)) {
+				if (array_key_exists('preliminary', $breakdown)) {
+					$preliminary = (bool)$breakdown['preliminary'];
+				} elseif (
+					is_array($breakdown['evidence_sufficiency'] ?? null)
+					&& array_key_exists(
+						'preliminary',
+						$breakdown['evidence_sufficiency']
+					)
+				) {
+					$preliminary = (bool)
+						$breakdown['evidence_sufficiency']['preliminary'];
+				}
+			}
+			$modelVersion = self::nullableString(
+				$row['model_version'] ?? null
+			);
+			$rowQualifiedAt = self::nullableString(
+				$row['qualified_at'] ?? null
+			);
+			$companyQualifiedAt = self::nullableString(
+				$company['qualified_at'] ?? null
+			);
+			$isCurrent =
+				$rowQualifiedAt !== null
+				&& $companyQualifiedAt !== null
+				&& strtotime($rowQualifiedAt)
+					=== strtotime($companyQualifiedAt)
+				&& self::nullableInt($row['business_fit'] ?? null)
+					=== self::nullableInt(
+						$company['qualification_score'] ?? null
+					)
+				&& ($modelVersion
+					=== self::nullableString(
+						$company['qualification_model_version']
+							?? null
+					)
+					|| ($modelVersion === 'legacy-unknown'
+						&& empty(
+							$company['qualification_model_version']
+						)));
+			// Only the newest matching entry is current;
+			// same-second re-qualifications stay historical.
+			if ($isCurrent && $currentMarked) {
+				$isCurrent = false;
+			}
+			if ($isCurrent) {
+				$currentMarked = true;
+			}
+			$history[] = [
+				'history_id' => (int)(
+					$row['sales_qualification_history_id'] ?? 0
+				),
+				'qualified_by' => self::nullableInt(
+					$row['qualified_by'] ?? null
+				),
+				'model_version' => $modelVersion === 'legacy-unknown'
+					? null
+					: $modelVersion,
+				'legacy' => $modelVersion === 'legacy-unknown',
+				'outcome' => self::nullableString(
+					$row['outcome'] ?? null
+				),
+				'business_fit' => self::nullableInt(
+					$row['business_fit'] ?? null
+				),
+				'evidence_confidence' => self::nullableInt(
+					$row['evidence_confidence'] ?? null
+				),
+				'contact_readiness' => self::nullableInt(
+					$row['contact_readiness'] ?? null
+				),
+				'level' => self::nullableString($row['level'] ?? null),
+				'reason_code' => self::nullableString(
+					$row['reason_code'] ?? null
+				),
+				'reason' => self::nullableString($row['reason'] ?? null),
+				'preliminary' => $preliminary,
+				'evidence_sufficiency' => is_array($breakdown)
+					&& is_array(
+						$breakdown['evidence_sufficiency'] ?? null
+					)
+					? $breakdown['evidence_sufficiency']
+					: null,
+				'is_current' => $isCurrent,
+				'qualified_at' => self::nullableString(
+					$row['qualified_at'] ?? null
+				),
+				'created_at' => self::nullableString(
+					$row['created_at'] ?? null
+				),
+			];
+		}
+		return $history;
 	}
 
 	private static function nullableString($value): ?string

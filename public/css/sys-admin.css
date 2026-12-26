@@ -3063,3 +3063,106 @@
 		animation: none;
 	}
 }
+
+/* Preliminary qualification banner, breakdown integrity
+   warning and collapsible qualification history. */
+.ai-sales-qualification-preliminary {
+	margin: 0 0 12px;
+	padding: 10px 12px;
+	background: #fffbeb;
+	border: 1px solid #f59e0b;
+	border-radius: 10px;
+	font-size: 12.5px;
+	line-height: 1.55;
+	color: #78350f;
+	overflow-wrap: anywhere;
+}
+.ai-sales-qualification-integrity {
+	margin: 12px 0 0;
+	padding: 10px 12px;
+	background: #fef2f2;
+	border: 1px solid #fca5a5;
+	border-radius: 10px;
+	font-size: 12.5px;
+	line-height: 1.55;
+	color: #7f1d1d;
+	overflow-wrap: anywhere;
+}
+.ai-sales-qualification-history {
+	margin-top: 12px;
+	border: 1px solid var(--gray-200, #e5e7eb);
+	border-radius: 12px;
+	background: #fff;
+}
+.ai-sales-qualification-history > summary {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 11px 14px;
+	font-size: 12.5px;
+	font-weight: 650;
+	color: var(--text-secondary, #475569);
+	cursor: pointer;
+	list-style: none;
+}
+.ai-sales-qualification-history > summary::-webkit-details-marker {
+	display: none;
+}
+.ai-sales-qualification-history > summary::after {
+	content: "";
+	width: 8px;
+	height: 8px;
+	margin-left: auto;
+	border-right: 2px solid #5f6b7a;
+	border-bottom: 2px solid #5f6b7a;
+	transform: rotate(-45deg);
+	transition: transform .15s ease;
+	flex: 0 0 auto;
+}
+.ai-sales-qualification-history[open] > summary::after {
+	transform: rotate(45deg);
+}
+.ai-sales-qualification-history-body {
+	padding: 2px 14px 13px;
+}
+.ai-sales-qualification-history-list {
+	display: grid;
+	gap: 10px;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+.ai-sales-qualification-history-entry {
+	padding: 10px 12px;
+	background: #f8fafc;
+	border: 1px solid #e2e8f0;
+	border-radius: 10px;
+	min-width: 0;
+}
+.ai-sales-qualification-history-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px 10px;
+	font-size: 12.5px;
+}
+.ai-sales-qualification-history-head strong {
+	font-size: 16px;
+	line-height: 1;
+}
+.ai-sales-qualification-history-head small {
+	font-size: 11px;
+	color: #526173;
+}
+.ai-sales-qualification-history-badge {
+	font-size: 10.5px;
+}
+.ai-sales-qualification-history-meta,
+.ai-sales-qualification-history-reason,
+.ai-sales-qualification-history-empty {
+	margin: 6px 0 0;
+	font-size: 12px;
+	line-height: 1.55;
+	color: #475569;
+	overflow-wrap: anywhere;
+}

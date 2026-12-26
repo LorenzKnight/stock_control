@@ -57,7 +57,7 @@ final class SalesQualificationServiceTest extends TestCase
 
 	private function scorerResult(array $overrides = []): array
 	{
-		return $overrides + [
+		$result = $overrides + [
 			'model_version' => 'evidence-v1',
 			'outcome' => 'COMPLETED',
 			'business_fit' => 82,
@@ -65,10 +65,30 @@ final class SalesQualificationServiceTest extends TestCase
 			'contact_readiness' => 64,
 			'level' => 'HIGH',
 			'reason_code' => 'STRONG_FIT',
-			'contributions' => [['factor' => 'industry', 'points' => 30]],
 			'flags' => [],
 			'caps' => [],
 		];
+		if (!isset($result['contributions'])) {
+			// Valid contributions: totals equal the
+			// dimension scores, none above its maximum.
+			$result['contributions'] = [];
+			foreach ([
+				'business_fit',
+				'evidence_confidence',
+				'contact_readiness',
+			] as $dimension) {
+				if ($result[$dimension] !== null) {
+					$result['contributions'][] = [
+						'dimension' => $dimension,
+						'criterion' => 'fixture',
+						'kind' => 'normal',
+						'points' => $result[$dimension],
+						'max_points' => 100,
+					];
+				}
+			}
+		}
+		return $result;
 	}
 
 	/**
@@ -108,6 +128,9 @@ final class SalesQualificationServiceTest extends TestCase
 			if (str_contains($sql, 'FROM sales_companies')) {
 				$row = array_shift($state->companyRows);
 				return $row === null ? [] : [$row];
+			}
+			if (str_contains($sql, 'FROM sales_qualification_history')) {
+				return $state->historyRows ?? [];
 			}
 			if (str_contains($sql, 'FROM sales_contacts')) {
 				$rows = array_shift($state->contactRows);
@@ -426,8 +449,10 @@ final class SalesQualificationServiceTest extends TestCase
 		$this->assertSame(2, $calls);
 		$this->assertSame(82, $result['score']);
 		$sql = $this->sqlOf($state);
+		// The previous score (40) is archived before the
+		// new attempt replaces it: two history inserts.
 		$this->assertSame(
-			1,
+			2,
 			substr_count($sql, 'INSERT INTO sales_qualification_history')
 		);
 		$this->assertSame(1, substr_count($sql, 'ROLLBACK'));
@@ -728,5 +753,177 @@ final class SalesQualificationServiceTest extends TestCase
 		$company['qualification_snapshot'] = json_encode($snapshot);
 		$this->assertFalse(SalesQualificationService::staleness($company, $contacts)['stale']);
 		$this->assertFalse(SalesQualificationService::staleness($company, null)['stale']);
+	}
+	public function testLegacyScoreArchivedBeforeReplacement(): void
+	{
+		// Production shape: Rodasi legacy 73 HIGH with no
+		// model version/breakdown was replaced by evidence-v1
+		// without being archived.
+		$company = $this->company([
+			'qualification_status' => 'COMPLETED',
+			'qualification_score' => 73,
+			'qualification_level' => 'HIGH',
+			'qualification_reason' => 'Legacy AI reason.',
+			'qualified_at' => '2026-12-21 12:04:26',
+		]);
+		$contacts = [$this->contact()];
+		$state = $this->stateFor($company, $contacts);
+		$service = $this->makeService(
+			[$company],
+			$contacts,
+			$state,
+			fn (): array => $this->scorerResult([
+				'business_fit' => 62,
+				'level' => 'MEDIUM',
+			])
+		);
+		$service->qualify(7, 3);
+		$inserts = [];
+		foreach ($state->queries as [$sql, $params]) {
+			if (str_contains($sql, 'INSERT INTO sales_qualification_history')) {
+				$inserts[] = $params;
+			}
+		}
+		$this->assertCount(2, $inserts);
+		// First insert archives the legacy score verbatim.
+		$this->assertSame('legacy-unknown', $inserts[0][2]);
+		$this->assertSame(73, $inserts[0][4]);
+		$this->assertSame('HIGH', $inserts[0][7]);
+		$this->assertSame('Legacy AI reason.', $inserts[0][9]);
+		$this->assertSame('2026-12-21 12:04:26', $inserts[0][12]);
+		$breakdown = json_decode($inserts[0][10], true);
+		$this->assertTrue($breakdown['archived_legacy']);
+		$this->assertNull($breakdown['original_model_version']);
+		// Second insert is the new evidence-v1 attempt.
+		$this->assertSame('evidence-v1', $inserts[1][2]);
+		$this->assertSame(62, $inserts[1][4]);
+	}
+
+	public function testAlreadyArchivedScoreIsNotDuplicated(): void
+	{
+		$company = $this->company([
+			'qualification_status' => 'COMPLETED',
+			'qualification_score' => 88,
+			'qualification_level' => 'HIGH',
+			'qualified_at' => '2026-12-21 12:09:23',
+		]);
+		$contacts = [$this->contact()];
+		$state = $this->stateFor($company, $contacts);
+		$state->historyRows = [
+			['sales_qualification_history_id' => 41]
+		];
+		$service = $this->makeService(
+			[$company],
+			$contacts,
+			$state,
+			fn (): array => $this->scorerResult()
+		);
+		$service->qualify(7, 3);
+		$this->assertSame(
+			1,
+			substr_count(
+				$this->sqlOf($state),
+				'INSERT INTO sales_qualification_history'
+			)
+		);
+	}
+
+	public function testContributionAboveMaximumRejectedBeforePersist(): void
+	{
+		// Production report: a 25/15 contribution must never
+		// be persisted (and never silently clamped).
+		$company = $this->company();
+		$state = $this->stateFor($company, []);
+		$service = $this->makeService(
+			[$company],
+			[],
+			$state,
+			fn (): array => $this->scorerResult([
+				'contributions' => [[
+					'dimension' => 'contact_readiness',
+					'criterion' => 'contact_form',
+					'kind' => 'normal',
+					'points' => 25,
+					'max_points' => 15,
+				]],
+			])
+		);
+		$this->expectException(RuntimeException::class);
+		$this->expectExceptionMessage('exceeds its maximum');
+		try {
+			$service->qualify(7, 3);
+		} finally {
+			$this->assertSame([], $state->queries);
+		}
+	}
+
+	public function testHistoryIsBoundedShapedAndCompanyScoped(): void
+	{
+		$company = $this->company([
+			'qualification_score' => 51,
+			'qualification_model_version' => 'evidence-v1',
+			'qualified_at' => '2026-12-26 22:33:21',
+		]);
+		$state = $this->stateFor($company, []);
+		$state->historyRows = [
+			[
+				'sales_qualification_history_id' => 9,
+				'qualified_by' => 2,
+				'model_version' => 'evidence-v1',
+				'outcome' => 'COMPLETED',
+				'business_fit' => 51,
+				'evidence_confidence' => 71,
+				'contact_readiness' => 75,
+				'level' => 'MEDIUM',
+				'reason_code' => 'preliminary_insufficient_research',
+				'reason' => 'Preliminary.',
+				'breakdown' => json_encode([
+					'preliminary' => true,
+					'evidence_sufficiency' => [
+						'preliminary' => true
+					],
+				]),
+				'qualified_at' => '2026-12-26 22:33:21',
+				'created_at' => '2026-12-26 22:33:21',
+			],
+			[
+				'sales_qualification_history_id' => 8,
+				'qualified_by' => null,
+				'model_version' => 'legacy-unknown',
+				'outcome' => 'COMPLETED',
+				'business_fit' => 82,
+				'evidence_confidence' => null,
+				'contact_readiness' => null,
+				'level' => 'HIGH',
+				'reason_code' => null,
+				'reason' => 'Legacy.',
+				'breakdown' => '{"archived_legacy":true}',
+				'qualified_at' => '2026-12-21 12:15:07',
+				'created_at' => '2026-12-26 22:33:21',
+			],
+		];
+		$service = $this->makeService(
+			[$company],
+			[],
+			$state,
+			fn (): array => $this->scorerResult()
+		);
+		$history = $service->history(7, 500);
+		$this->assertCount(2, $history);
+		$this->assertTrue($history[0]['is_current']);
+		$this->assertTrue($history[0]['preliminary']);
+		$this->assertFalse($history[1]['is_current']);
+		$this->assertTrue($history[1]['legacy']);
+		$this->assertNull($history[1]['model_version']);
+		$this->assertSame(82, $history[1]['business_fit']);
+		// Bounded and scoped to the requested company only.
+		$historyQuery = null;
+		foreach ($state->queries as [$sql, $params]) {
+			if (str_contains($sql, 'FROM sales_qualification_history')) {
+				$historyQuery = [$sql, $params];
+			}
+		}
+		$this->assertNotNull($historyQuery);
+		$this->assertSame([7, 50], $historyQuery[1]);
 	}
 }

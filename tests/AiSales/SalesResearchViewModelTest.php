@@ -608,4 +608,58 @@ final class SalesResearchViewModelTest extends TestCase
 		}
 		$this->assertStringContainsString('$researchOnly = true;', $endpoint);
 	}
+	public function testPreliminaryAndIntegrityInCanonicalQualification(): void
+	{
+		// Onelux production payload after refresh: the
+		// persisted preliminary flag and a 25/15 contribution
+		// must reach the canonical contract verbatim.
+		$company = array_merge($this->fixture('onelux'), [
+			'research_status' => 'INSUFFICIENT_EVIDENCE',
+			'qualification_status' => 'COMPLETED',
+			'qualification_score' => 51,
+			'qualification_level' => 'MEDIUM',
+			'qualified_at' => '2026-12-26 22:33:21',
+			'qualification_model_version' => 'evidence-v1',
+			'business_fit_score' => 51,
+			'evidence_confidence_score' => 71,
+			'contact_readiness_score' => 75,
+			'qualification_breakdown' => json_encode([
+				'preliminary' => true,
+				'outcome' => 'COMPLETED',
+				'reason_code' => 'preliminary_insufficient_research',
+				'evidence_sufficiency' => ['preliminary' => true],
+				'dimensions' => [
+					'business_fit' => 51,
+					'evidence_confidence' => 71,
+					'contact_readiness' => 75,
+				],
+				'contributions' => [[
+					'dimension' => 'contact_readiness',
+					'criterion' => 'contact_form',
+					'kind' => 'normal',
+					'points' => 25,
+					'max_points' => 15,
+				]],
+			]),
+		]);
+		$vm = SalesResearchViewModel::fromCompany($company, []);
+		$qualification = $vm['qualification'];
+		$this->assertTrue($qualification['preliminary']);
+		$this->assertTrue(
+			$qualification['evidence_sufficiency']['preliminary']
+		);
+		$this->assertSame(
+			'preliminary_insufficient_research',
+			$qualification['reason_code']
+		);
+		$this->assertTrue($qualification['historical']['preliminary']);
+		$this->assertFalse(
+			$qualification['breakdown_integrity']['valid']
+		);
+		$violations = $qualification['breakdown_integrity']['violations'];
+		$this->assertSame(
+			'points_exceed_maximum',
+			$violations[0]['violation']
+		);
+	}
 }

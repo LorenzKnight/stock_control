@@ -291,6 +291,15 @@ final class SalesResearchViewModel
 				'status' => self::nullableString($company['qualification_status'] ?? null),
 				'stale' => $qualificationStale,
 				'stale_reason_code' => $canonical['reason_code'],
+				'preliminary' => self::breakdownPreliminary($historicalBreakdown),
+				'evidence_sufficiency' => self::breakdownSufficiency($historicalBreakdown),
+				'outcome' => is_array($historicalBreakdown)
+					? self::nullableString($historicalBreakdown['outcome'] ?? null)
+					: null,
+				'reason_code' => is_array($historicalBreakdown)
+					? self::nullableString($historicalBreakdown['reason_code'] ?? null)
+					: null,
+				'breakdown_integrity' => self::breakdownIntegrity($historicalBreakdown),
 				'historical' => is_numeric($score) ? [
 					'score' => $score + 0,
 					'level' => self::nullableString($company['qualification_level'] ?? null),
@@ -299,6 +308,9 @@ final class SalesResearchViewModel
 					'evidence_confidence' => is_numeric($company['evidence_confidence_score'] ?? null) ? $company['evidence_confidence_score'] + 0 : null,
 					'contact_readiness' => is_numeric($company['contact_readiness_score'] ?? null) ? $company['contact_readiness_score'] + 0 : null,
 					'model_version' => self::nullableString($company['qualification_model_version'] ?? null),
+					'preliminary' => self::breakdownPreliminary($historicalBreakdown),
+					'evidence_sufficiency' => self::breakdownSufficiency($historicalBreakdown),
+					'breakdown_integrity' => self::breakdownIntegrity($historicalBreakdown),
 					'breakdown' => $historicalBreakdown,
 				] : null,
 				'latest_attempt' => $latestAttemptBreakdown === null
@@ -339,6 +351,112 @@ final class SalesResearchViewModel
 					: null
 			],
 			'diagnostics' => $diagnostics
+		];
+	}
+
+	/**
+	 * Preliminary / sufficiency facts from a persisted
+	 * breakdown, verbatim. Preliminary is independent from
+	 * COMPLETED, STALE and insufficient-evidence outcomes
+	 * and is never inferred here or in JavaScript.
+	 */
+	private static function breakdownPreliminary($breakdown): ?bool
+	{
+		if (!is_array($breakdown)) {
+			return null;
+		}
+		if (array_key_exists('preliminary', $breakdown)) {
+			return (bool)$breakdown['preliminary'];
+		}
+		$sufficiency = $breakdown['evidence_sufficiency'] ?? null;
+		if (
+			is_array($sufficiency)
+			&& array_key_exists('preliminary', $sufficiency)
+		) {
+			return (bool)$sufficiency['preliminary'];
+		}
+		return null;
+	}
+
+	private static function breakdownSufficiency($breakdown): ?array
+	{
+		if (
+			is_array($breakdown)
+			&& is_array($breakdown['evidence_sufficiency'] ?? null)
+		) {
+			return $breakdown['evidence_sufficiency'];
+		}
+		return null;
+	}
+
+	/**
+	 * Contribution invariant check for a persisted
+	 * breakdown: normal contributions never exceed their
+	 * maximum and per-dimension totals match the stored
+	 * dimension scores. Violations are reported, never
+	 * silently clamped or hidden.
+	 */
+	private static function breakdownIntegrity($breakdown): ?array
+	{
+		if (
+			!is_array($breakdown)
+			|| !is_array($breakdown['contributions'] ?? null)
+		) {
+			return null;
+		}
+		$violations = [];
+		$totals = [];
+		foreach ($breakdown['contributions'] as $item) {
+			if (!is_array($item)) {
+				continue;
+			}
+			$dimension = (string)($item['dimension'] ?? '');
+			$points = $item['points'] ?? null;
+			$max = $item['max_points'] ?? null;
+			$kind = (string)($item['kind'] ?? (
+				is_numeric($max) && $max > 0 ? 'normal' : 'adjustment'
+			));
+			if (is_numeric($points) && $dimension !== '') {
+				$totals[$dimension] = ($totals[$dimension] ?? 0)
+					+ $points;
+			}
+			if (
+				$kind === 'normal'
+				&& is_numeric($points)
+				&& is_numeric($max)
+				&& ($points < 0 || $points > $max)
+			) {
+				$violations[] = [
+					'dimension' => $dimension,
+					'criterion' => (string)($item['criterion'] ?? ''),
+					'points' => $points + 0,
+					'max_points' => $max + 0,
+					'violation' => 'points_exceed_maximum'
+				];
+			}
+		}
+		$dimensions = is_array($breakdown['dimensions'] ?? null)
+			? $breakdown['dimensions']
+			: [];
+		foreach ($dimensions as $dimension => $score) {
+			if (
+				is_numeric($score)
+				&& isset($totals[$dimension])
+				&& $totals[$dimension] != $score
+			) {
+				$violations[] = [
+					'dimension' => (string)$dimension,
+					'criterion' => null,
+					'points' => $totals[$dimension] + 0,
+					'max_points' => $score + 0,
+					'violation' => 'dimension_total_mismatch'
+				];
+			}
+		}
+		return [
+			'valid' => $violations === [],
+			'violations' => $violations,
+			'dimension_totals' => $totals
 		];
 	}
 
