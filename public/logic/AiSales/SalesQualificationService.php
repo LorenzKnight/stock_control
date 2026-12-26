@@ -70,7 +70,13 @@ class SalesQualificationService
 	/** @var mixed pg connection, resolved lazily */
 	private $connection;
 
-	/** @var null|callable(string, array): array */
+	/**
+	 * Injected query executor (test seam). Its return
+	 * is mixed on purpose: exec() validates it at
+	 * runtime instead of trusting the callable.
+	 *
+	 * @var null|callable(string, array): mixed
+	 */
 	private $executor;
 
 	/** @var callable(array, array): array */
@@ -81,7 +87,7 @@ class SalesQualificationService
 
 	/**
 	 * @param mixed $connection pg connection or null
-	 * @param null|callable(string, array): array $executor
+	 * @param null|callable(string, array): mixed $executor
 	 * @param null|callable(array, array): array $scorer
 	 * @param null|callable(): string $clock
 	 */
