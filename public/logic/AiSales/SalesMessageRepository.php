@@ -269,27 +269,46 @@ class SalesMessageRepository
 				if ($suppressed === false) throw new \RuntimeException('OUTREACH_STALE: suppression_unverifiable');
 				if (pg_num_rows($suppressed) > 0) throw new \RuntimeException('OUTREACH_STALE: suppressed_opt_out');
 			}
+			// update_table() only supports CURRENT_TIMESTAMP
+			// expressions, so outreach scope columns are only
+			// written when a snapshot is being persisted;
+			// omitting them preserves existing values.
+			$updateData = [
+				"status" => "APPROVED",
+				"approved" => true,
+				"approved_by_user_id" => $approvedByUserId,
+				"approved_at" => [
+					"expression" => "CURRENT_TIMESTAMP"
+				],
+				"outreach_approved_hash" => $approvedHash,
+				"updated_at" => [
+					"expression" => "CURRENT_TIMESTAMP"
+				]
+			];
+			if (is_array($outreachSnapshot) && $outreachSnapshot !== []) {
+				$updateData["outreach_snapshot"] =
+					json_encode($outreachSnapshot);
+				$updateData["outreach_snapshot_hash"] =
+					$outreachSnapshot['hash'] ?? null;
+				$updateData["outreach_company_id"] =
+					isset($outreachSnapshot['company_id'])
+						? (int)$outreachSnapshot['company_id']
+						: null;
+				$updateData["outreach_recipient_contact_id"] =
+					isset($outreachSnapshot['contact_id'])
+						? (int)$outreachSnapshot['contact_id']
+						: null;
+				$updateData["outreach_channel"] =
+					$outreachSnapshot['channel'] ?? null;
+				$updateData["outreach_language"] =
+					$outreachSnapshot['language'] ?? null;
+				$updateData["outreach_product_knowledge_version"] =
+					$outreachSnapshot['product_knowledge_version']
+						?? null;
+			}
 			$result = \update_table(
 				"sales_messages",
-				[
-					"status" => "APPROVED",
-					"approved" => true,
-					"approved_by_user_id" => $approvedByUserId,
-					"approved_at" => [
-						"expression" => "CURRENT_TIMESTAMP"
-					],
-					"outreach_approved_hash" => $approvedHash,
-					"outreach_snapshot" => is_array($outreachSnapshot) && $outreachSnapshot !== [] ? json_encode($outreachSnapshot) : ["expression" => "outreach_snapshot"],
-					"outreach_snapshot_hash" => $outreachSnapshot['hash'] ?? ["expression" => "outreach_snapshot_hash"],
-					"outreach_company_id" => isset($outreachSnapshot['company_id']) ? (int)$outreachSnapshot['company_id'] : ["expression" => "outreach_company_id"],
-					"outreach_recipient_contact_id" => isset($outreachSnapshot['contact_id']) ? (int)$outreachSnapshot['contact_id'] : ["expression" => "outreach_recipient_contact_id"],
-					"outreach_channel" => $outreachSnapshot['channel'] ?? ["expression" => "outreach_channel"],
-					"outreach_language" => $outreachSnapshot['language'] ?? ["expression" => "outreach_language"],
-					"outreach_product_knowledge_version" => $outreachSnapshot['product_knowledge_version'] ?? ["expression" => "outreach_product_knowledge_version"],
-					"updated_at" => [
-						"expression" => "CURRENT_TIMESTAMP"
-					]
-				],
+				$updateData,
 				[
 					"sales_message_id" => $salesMessageId,
 					"conversation_id" => $conversationId,
