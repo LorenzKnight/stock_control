@@ -623,6 +623,14 @@ STRICT RULES:
 - Return claim_refs listing every evidence ref and
   product capability ref (product:<key>) your message
   relies on. Only refs present in the context are valid.
+- Return assertions: one entry per personalized factual
+  or commercial sentence, with text copied verbatim from
+  the message, kind company_fact|product_capability|
+  opportunity, and refs supporting that exact sentence.
+  Company facts require confirmed evidence refs; product
+  capabilities require product:<key> refs; opportunities
+  must use exploratory wording (might/could, podría,
+  skulle kunna). Unmapped factual sentences are rejected.
 """).strip()
 
 
@@ -701,6 +709,7 @@ Do not infer problems or needs that are not explicitly supported.
                 result.reply.requires_human_input
             ),
             claim_refs=list(result.reply.claim_refs),
+            assertions=list(result.reply.assertions),
         )
 
 
