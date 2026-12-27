@@ -376,19 +376,23 @@ class SalesOutreachJobRepository
 		?int $contactId = null,
 		?int $userId = null
 	): bool {
-		$result = pg_query_params(
-			$this->connection(),
-			"INSERT INTO sales_contact_suppressions (
-				email, reason, sales_company_id,
-				sales_contact_id, created_by
-			) VALUES ($1,$2,$3,$4,$5)
-			ON CONFLICT (lower(email)) DO NOTHING",
-			[
-				mb_strtolower(trim($email)), $reason,
-				$companyId, $contactId, $userId,
-			]
-		);
-		return $result !== false;
+		$email = mb_strtolower(trim($email));
+		if (!filter_var($email, FILTER_VALIDATE_EMAIL)
+			|| !in_array($reason, ['OPT_OUT','DO_NOT_CONTACT'], true)) return false;
+		$conn = $this->connection();
+		if (pg_transaction_status($conn) !== PGSQL_TRANSACTION_IDLE || !pg_query($conn,'BEGIN')) return false;
+		try {
+			// Same recipient lock as claimForSend: suppression
+			// and final send gate cannot interleave.
+			pg_query_params($conn,"SELECT pg_advisory_xact_lock(6958, hashtext($1))",[$email]);
+			$result = pg_query_params($conn,"INSERT INTO sales_contact_suppressions (email, reason, sales_company_id, sales_contact_id, created_by) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (lower(email)) DO UPDATE SET reason=EXCLUDED.reason, sales_company_id=COALESCE(EXCLUDED.sales_company_id,sales_contact_suppressions.sales_company_id), sales_contact_id=COALESCE(EXCLUDED.sales_contact_id,sales_contact_suppressions.sales_contact_id), created_by=COALESCE(EXCLUDED.created_by,sales_contact_suppressions.created_by)",[$email,$reason,$companyId,$contactId,$userId]);
+			if ($result === false) throw new \RuntimeException('suppress failed');
+			if ($contactId !== null && $contactId > 0) {
+				$u=pg_query_params($conn,"UPDATE sales_contacts SET do_not_contact=TRUE, updated_at=CURRENT_TIMESTAMP WHERE sales_contact_id=$1 AND lower(email)=$2",[$contactId,$email]);
+				if ($u===false || pg_affected_rows($u)!==1) throw new \RuntimeException('contact mismatch');
+			}
+			return pg_query($conn,'COMMIT') !== false;
+		} catch (\Throwable $e) { pg_query($conn,'ROLLBACK'); return false; }
 	}
 
 	public static function publicView(?array $job): array

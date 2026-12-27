@@ -623,7 +623,8 @@ class SalesMessageService
 						? (string)($message[
 							'outreach_approved_hash'
 						] ?? '')
-						: null
+						: null,
+					$email
 				)
 			) {
 				$sourceId = (int)($message[
@@ -2346,30 +2347,22 @@ class SalesMessageService
 				. implode(',', $contentErrors)
 			);
 		}
+		if (is_array($snapshot) && !empty($snapshot['material'])) {
+			$language = (string)($snapshot['language'] ?? $message['outreach_language'] ?? 'en');
+			$context = SalesOutreachPolicy::context($company, $contact, $language);
+			$assertions = $message['outreach_assertions'] ?? [];
+			if (is_string($assertions)) { $d=json_decode($assertions,true); $assertions=is_array($d)?$d:[]; }
+			$grounding = SalesOutreachPolicy::validateDraft(['subject'=>$message['subject']??'','message'=>$message['message']??'','assertions'=>$assertions], $context);
+			if (!$grounding['valid']) throw new \RuntimeException('OUTREACH_STALE: grounding_invalid:' . implode(',', $grounding['errors']));
+		}
 		if (!is_array($snapshot)
 			|| empty($snapshot['material'])) {
-			// Legacy initial draft: only an explicit,
-			// auditable confirmation at approval can bind
-			// it to a fresh complete snapshot. Sending an
-			// already-approved legacy draft without that
-			// binding is blocked for re-approval.
-			if (($message['status'] ?? '') !== 'PENDING_APPROVAL'
-				|| $operatorConfirmation === null) {
-				throw new \RuntimeException(
-					'OUTREACH_STALE: missing_snapshot'
-				);
-			}
-			$language = SalesOutreachPolicy::language(
-				$message['outreach_language'] ?? null,
-				$contact,
-				$company
-			);
-			$snapshot = SalesOutreachPolicy::snapshot(
-				$company,
-				$contact,
-				$language,
-				$message['ai_model'] ?? null,
-				$operatorConfirmation
+			// Legacy content was never grounded against a
+			// complete snapshot. Confirmation alone must
+			// never bind it: explicit regeneration is
+			// required, otherwise it remains blocked.
+			throw new \RuntimeException(
+				'OUTREACH_STALE: legacy_regeneration_required'
 			);
 		} elseif ($operatorConfirmation !== null
 			&& ($message['status'] ?? '') === 'PENDING_APPROVAL'
@@ -2622,7 +2615,8 @@ class SalesMessageService
 			$salesMessageId,
 			$approvedByUserId,
 			$expectedUpdatedAt,
-			$outreach['approval_hash']
+			$outreach['approval_hash'],
+			$outreach['snapshot'] !== [] ? $outreach['snapshot'] : null
 		);
 	}
 	public function regenerateDraft(

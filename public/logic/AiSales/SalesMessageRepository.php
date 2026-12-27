@@ -5,6 +5,7 @@ namespace App\AiSales;
 class SalesMessageRepository
 {
     private static array $heldSendLocks = [];
+    private static array $heldRecipientLocks = [];
 
     private SalesOperationalNotifier $notifier;
 
@@ -206,7 +207,8 @@ class SalesMessageRepository
 		int $salesMessageId,
 		int $approvedByUserId,
 		string $expectedUpdatedAt,
-		?string $approvedHash = null
+		?string $approvedHash = null,
+		?array $outreachSnapshot = null
 	): void {
 		$conn = $this->connection();
 
@@ -259,6 +261,14 @@ class SalesMessageRepository
 				);
 			}
 
+			if (is_array($outreachSnapshot) && $outreachSnapshot !== []) {
+				$recipientEmail = mb_strtolower(trim((string)($outreachSnapshot['recipient_email'] ?? '')));
+				if ($recipientEmail === '') throw new \RuntimeException('OUTREACH_STALE: missing_recipient');
+				pg_query_params($conn, "SELECT pg_advisory_xact_lock(6958, hashtext($1))", [$recipientEmail]);
+				$suppressed = pg_query_params($conn, "SELECT 1 FROM sales_contact_suppressions WHERE lower(email)=$1", [$recipientEmail]);
+				if ($suppressed === false) throw new \RuntimeException('OUTREACH_STALE: suppression_unverifiable');
+				if (pg_num_rows($suppressed) > 0) throw new \RuntimeException('OUTREACH_STALE: suppressed_opt_out');
+			}
 			$result = \update_table(
 				"sales_messages",
 				[
@@ -269,6 +279,13 @@ class SalesMessageRepository
 						"expression" => "CURRENT_TIMESTAMP"
 					],
 					"outreach_approved_hash" => $approvedHash,
+					"outreach_snapshot" => is_array($outreachSnapshot) && $outreachSnapshot !== [] ? json_encode($outreachSnapshot) : ["expression" => "outreach_snapshot"],
+					"outreach_snapshot_hash" => $outreachSnapshot['hash'] ?? ["expression" => "outreach_snapshot_hash"],
+					"outreach_company_id" => isset($outreachSnapshot['company_id']) ? (int)$outreachSnapshot['company_id'] : ["expression" => "outreach_company_id"],
+					"outreach_recipient_contact_id" => isset($outreachSnapshot['contact_id']) ? (int)$outreachSnapshot['contact_id'] : ["expression" => "outreach_recipient_contact_id"],
+					"outreach_channel" => $outreachSnapshot['channel'] ?? ["expression" => "outreach_channel"],
+					"outreach_language" => $outreachSnapshot['language'] ?? ["expression" => "outreach_language"],
+					"outreach_product_knowledge_version" => $outreachSnapshot['product_knowledge_version'] ?? ["expression" => "outreach_product_knowledge_version"],
 					"updated_at" => [
 						"expression" => "CURRENT_TIMESTAMP"
 					]
@@ -790,7 +807,8 @@ class SalesMessageRepository
 		?string $providerMessageId = null,
 		?string $inReplyTo = null,
 		?string $references = null,
-		?string $expectedApprovedHash = null
+		?string $expectedApprovedHash = null,
+		?string $recipientEmail = null
 	): bool {
 		$this->pruneClosedSendLock($salesMessageId);
 		if (isset(self::$heldSendLocks[$salesMessageId])) {
@@ -818,6 +836,12 @@ class SalesMessageRepository
 		}
 
 		self::$heldSendLocks[$salesMessageId] = $conn;
+		$recipientEmail = $recipientEmail !== null ? mb_strtolower(trim($recipientEmail)) : null;
+		if ($recipientEmail !== null && $recipientEmail !== '') {
+			$rlock = pg_query_params($conn, "SELECT pg_advisory_lock(6958, hashtext($1))", [$recipientEmail]);
+			if ($rlock === false) { $this->releaseSendLock($salesMessageId); return false; }
+			self::$heldRecipientLocks[$salesMessageId] = $recipientEmail;
+		}
 
 		$claimConfirmed = false;
 		$transactionStarted = false;
@@ -873,6 +897,10 @@ class SalesMessageRepository
 				);
 			}
 
+			if ($recipientEmail !== null && $recipientEmail !== '') {
+				$supp = pg_query_params($conn, "SELECT 1 FROM sales_contact_suppressions WHERE lower(email)=$1", [$recipientEmail]);
+				if ($supp === false || pg_num_rows($supp) > 0) { pg_query($conn,'ROLLBACK'); $transactionStarted=false; return false; }
+			}
 			$result = pg_query_params(
 				$conn,
 				"UPDATE sales_messages
@@ -1012,6 +1040,7 @@ class SalesMessageRepository
             );
             return;
         }
+        if (isset(self::$heldRecipientLocks[$salesMessageId])) { pg_query_params($lockConnection, "SELECT pg_advisory_unlock(6958, hashtext($1))", [self::$heldRecipientLocks[$salesMessageId]]); unset(self::$heldRecipientLocks[$salesMessageId]); }
         unset(self::$heldSendLocks[$salesMessageId]);
     }
 
@@ -1299,7 +1328,8 @@ class SalesMessageRepository
         int $salesMessageId,
         string $message,
         string $expectedUpdatedAt,
-        ?string $subject = null
+        ?string $subject = null,
+        ?array $retainedAssertions = null
     ): bool {
         $result = pg_query_params(
             $this->connection(),
@@ -1311,6 +1341,8 @@ class SalesMessageRepository
                  approved_by_user_id = NULL,
                  approved_at = NULL,
                  outreach_approved_hash = NULL,
+                 outreach_assertions = COALESCE($5::jsonb, outreach_assertions),
+                 outreach_claim_refs = CASE WHEN $5::jsonb IS NULL THEN outreach_claim_refs ELSE COALESCE((SELECT jsonb_agg(DISTINCT ref) FROM jsonb_array_elements($5::jsonb) a, jsonb_array_elements_text(a->'refs') ref), '[]'::jsonb) END,
                  updated_at = CURRENT_TIMESTAMP
              WHERE sales_message_id = $1
                AND direction = 'OUTBOUND'
@@ -1319,7 +1351,7 @@ class SalesMessageRepository
                )
                AND updated_at = $3::timestamp
              RETURNING sales_message_id",
-            [$salesMessageId, $message, $expectedUpdatedAt, $subject]
+            [$salesMessageId, $message, $expectedUpdatedAt, $subject, $retainedAssertions === null ? null : (json_encode($retainedAssertions) ?: '[]')]
         );
         return $result !== false &&
             pg_num_rows($result) === 1;

@@ -6113,7 +6113,7 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 							<div><strong>${escapeHtml(trd.outreach_evidence_refs||'Evidence')}:</strong><ul>${(message.outreach_review.evidence||[]).map(ev => `<li>${escapeHtml(ev.ref)}: ${escapeHtml(ev.text)}</li>`).join('')}</ul></div>
 							<div><strong>${escapeHtml(trd.outreach_product_refs||'Product')}:</strong> ${escapeHtml((message.outreach_review.product_refs||[]).join(', '))}</div>
 							<div><strong>${escapeHtml(trd.outreach_stale_reasons||'Eligibility')}:</strong> ${escapeHtml((message.outreach_review.stale_reasons||[]).join(', ') || 'OK')}</div>
-							${(message.outreach_assertions||[]).length ? `<div><strong>Assertions:</strong><ul>${message.outreach_assertions.map(a => `<li>${escapeHtml(a.kind)} [${escapeHtml((a.refs||[]).join(', '))}]: ${escapeHtml(a.text)}</li>`).join('')}</ul></div>` : ''}
+							<button type="button" class="neutral-btn register-suppression-btn" data-company-id="${message.outreach_review.company_id||''}" data-contact-id="${message.outreach_review.recipient_contact_id||''}">${escapeHtml(trd.outreach_register_opt_out||'Register opt-out / do not contact')}</button>${(message.outreach_assertions||[]).length ? `<div><strong>Assertions:</strong><ul>${message.outreach_assertions.map(a => `<li>${escapeHtml(a.kind)} [${escapeHtml((a.refs||[]).join(', '))}]: ${escapeHtml(a.text)}</li>`).join('')}</ul></div>` : ''}
 						</div>` : ''}
 
 							<div class="ai-sales-message-meta">
@@ -9077,7 +9077,9 @@ async function aiSalesPollOutreachJob(jobId, statusEl) {
 }
 window.__aiSalesPollOutreachJob = aiSalesPollOutreachJob;
 document.addEventListener('click', async (e) => {
-	const btn = e.target.closest('.generate-outreach-btn');
+	const supBtn = e.target.closest('.register-suppression-btn');
+if (supBtn) { if (!confirm((window.__aiSalesTranslations||{}).outreach_opt_out_confirm || 'Register opt-out? This blocks generation, approval and sending.')) return; supBtn.disabled=true; try { const r=await fetch('api/register_sales_suppression.php',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sales_company_id:Number(supBtn.dataset.companyId),sales_contact_id:Number(supBtn.dataset.contactId),reason:'OPT_OUT'})}); const d=await r.json(); supBtn.textContent=d.success?((window.__aiSalesTranslations||{}).outreach_opt_out_registered||'Opt-out registered'):((window.__aiSalesTranslations||{}).outreach_failed||'Failed.'); if(d.success) setTimeout(()=>location.reload(),600); } catch(_e){ supBtn.disabled=false; } return; }
+const btn = e.target.closest('.generate-outreach-btn');
 	if (!btn || btn.disabled) return;
 	const companyId = Number(btn.dataset.companyId);
 	const panel = btn.closest('.ai-sales-outreach-panel');

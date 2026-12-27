@@ -109,6 +109,7 @@ try {
 						$snapshot["recipient_email"]
 						?? $contact["email"] ?? null,
 					"recipient_contact_id" => $contactId,
+					"company_id" => (int)($snapshot["company_id"] ?? $contact["sales_company_id"] ?? 0),
 					"channel" => $snapshot["channel"] ?? "EMAIL",
 					"language" =>
 						$m["outreach_language"]

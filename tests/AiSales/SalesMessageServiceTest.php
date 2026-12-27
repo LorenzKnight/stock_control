@@ -3217,7 +3217,7 @@ final class SalesMessageServiceTest extends TestCase
 						"subject" =>
 							"Inventory management solution for Demo Logistics AB",
 						"message" =>
-							"Hello,\n\nAllStockControl: Track inventory inputs, outputs and adjustments in real time.\n\nWould you be open to a brief chat if this is relevant?\n\nRegards, the AllStockControl team\n\nIf you prefer to opt out, reply and we will unsubscribe you.",
+							"Hello,\n\nAllStockControl tracks inventory inputs, outputs and adjustments in real time.\n\nWould you be open to a brief chat if this is relevant?\n\nRegards, the AllStockControl team\n\nIf you prefer to opt out, reply and we will unsubscribe you.",
 						"status" => "SENT"
 					],
 					[
@@ -3707,7 +3707,7 @@ final class SalesMessageServiceTest extends TestCase
 						"subject" =>
 							"Inventory management solution for Demo Logistics AB",
 						"message" =>
-							"Hello,\n\nAllStockControl: Track inventory inputs, outputs and adjustments in real time.\n\nWould you be open to a brief chat if this is relevant?\n\nRegards, the AllStockControl team\n\nIf you prefer to opt out, reply and we will unsubscribe you.",
+							"Hello,\n\nAllStockControl tracks inventory inputs, outputs and adjustments in real time.\n\nWould you be open to a brief chat if this is relevant?\n\nRegards, the AllStockControl team\n\nIf you prefer to opt out, reply and we will unsubscribe you.",
 						"status" => "SENT"
 					],
 					[
@@ -5157,10 +5157,10 @@ final class SalesMessageServiceTest extends TestCase
 			)
 			->willReturn([
 				"subject" =>
-					"Inventory operations at Demo Logistics AB",
+					"AllStockControl for Demo Logistics AB",
 
 				"message" =>
-					"Hello,\n\nAllStockControl: Track inventory inputs, outputs and adjustments in real time.\n\nWould you be open to a brief chat if this is relevant?\n\nRegards, the AllStockControl team\n\nIf you prefer to opt out, reply and we will unsubscribe you.",
+					"Hello,\n\nAllStockControl tracks inventory inputs, outputs and adjustments in real time.\n\nWould you be open to a brief chat if this is relevant?\n\nRegards, the AllStockControl team\n\nIf you prefer to opt out, reply and we will unsubscribe you.",
 
 				"model" =>
 					"test-model",
@@ -5169,7 +5169,7 @@ final class SalesMessageServiceTest extends TestCase
 					"product:real_time_movements"
 				],
 				"assertions" => [[
-					"text" => "AllStockControl: Track "
+					text" => "AllStockControl tracks "
 						. "inventory inputs, outputs and "
 						. "adjustments in real time.",
 					"kind" => "product_capability",
@@ -5205,12 +5205,12 @@ final class SalesMessageServiceTest extends TestCase
 						);
 
 						$this->assertSame(
-							"Inventory operations at Demo Logistics AB",
+							"AllStockControl for Demo Logistics AB",
 							$data["subject"]
 						);
 
 						$this->assertSame(
-							"Hello,\n\nAllStockControl: Track inventory inputs, outputs and adjustments in real time.\n\nWould you be open to a brief chat if this is relevant?\n\nRegards, the AllStockControl team\n\nIf you prefer to opt out, reply and we will unsubscribe you.",
+							"Hello,\n\nAllStockControl tracks inventory inputs, outputs and adjustments in real time.\n\nWould you be open to a brief chat if this is relevant?\n\nRegards, the AllStockControl team\n\nIf you prefer to opt out, reply and we will unsubscribe you.",
 							$data["message"]
 						);
 
@@ -5257,7 +5257,7 @@ final class SalesMessageServiceTest extends TestCase
 			->method('updateSubject')
 			->with(
 				20,
-				"Inventory operations at Demo Logistics AB"
+				"AllStockControl for Demo Logistics AB"
 			);
 
 

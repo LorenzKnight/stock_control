@@ -76,6 +76,13 @@ try {
 					);
 				}
 			}
+			$retained = null;
+			if ($isInitialLike) {
+				$assertions = $existing["outreach_assertions"] ?? [];
+				if (is_string($assertions)) { $d=json_decode($assertions,true); $assertions=is_array($d)?$d:[]; }
+				$retained=[];
+				foreach ((array)$assertions as $a) if (is_array($a) && trim((string)($a["text"]??"")) !== "" && str_contains(mb_strtolower($message), mb_strtolower(trim((string)$a["text"])))) $retained[]=$a;
+			}
 			$ok = $repository->editDraft(
 				$salesMessageId,
 				$message,
@@ -86,7 +93,8 @@ try {
 					),
 				isset($_POST["subject"])
 					? trim((string)$_POST["subject"])
-					: null
+					: null,
+				$retained
 			);
 			break;
 

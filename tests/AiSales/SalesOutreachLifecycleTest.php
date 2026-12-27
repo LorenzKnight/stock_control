@@ -72,43 +72,16 @@ final class SalesOutreachLifecycleTest extends TestCase
 
 	private function draft(array $overrides = []): array
 	{
-		$snapshot = SalesOutreachPolicy::snapshot(
-			$this->company(), $this->contact(), 'en',
-			'test-model', $this->confirmation()
-		);
+		$snapshot = SalesOutreachPolicy::snapshot($this->company(), $this->contact(), 'en', 'test-model', $this->confirmation());
+		$template = SalesOutreachPolicy::templateDraft(SalesOutreachPolicy::context($this->company(), $this->contact(), 'en'));
 		$message = array_merge([
-			'sales_message_id' => 10,
-			'conversation_id' => 20,
-			'direction' => 'OUTBOUND',
-			'sender_type' => 'AI',
-			'subject' => 'AllStockControl for Demo Logistics AB',
-			'message' => "Hello,\n\n"
-				. "At Demo Logistics AB: Distributes automotive "
-				. "parts from a warehouse.\n\n"
-				. "AllStockControl: Track inventory inputs, "
-				. "outputs and adjustments in real time.\n\n"
-				. "Would you be open to a brief chat if this "
-				. "is relevant?\n\n"
-				. "Regards, the AllStockControl team\n\n"
-				. "If you prefer to opt out, reply and we "
-				. "will unsubscribe you.",
-			'status' => 'PENDING_APPROVAL',
-			'approved' => false,
-			'updated_at' => '2026-12-27 10:00:00',
-			'outreach_kind' => 'INITIAL',
-			'outreach_snapshot' => json_encode($snapshot),
-			'outreach_language' => 'en',
-			'outreach_recipient_contact_id' => 40,
-			'outreach_company_id' => 50,
-			'outreach_channel' => 'EMAIL',
+			'sales_message_id'=>10,'conversation_id'=>20,'direction'=>'OUTBOUND','sender_type'=>'AI',
+			'subject'=>$template['subject'],'message'=>$template['message'],'status'=>'PENDING_APPROVAL','approved'=>false,
+			'updated_at'=>'2026-12-27 10:00:00','outreach_kind'=>'INITIAL','outreach_snapshot'=>json_encode($snapshot),
+			'outreach_assertions'=>json_encode($template['assertions']),'outreach_claim_refs'=>json_encode($template['claim_refs']),
+			'outreach_language'=>'en','outreach_recipient_contact_id'=>40,'outreach_company_id'=>50,'outreach_channel'=>'EMAIL',
 		], $overrides);
-		if (($message['status'] ?? '') === 'APPROVED') {
-			$message['approved'] = true;
-			$message['outreach_approved_hash'] =
-				SalesOutreachPolicy::approvalHash(
-					$message, $snapshot
-				);
-		}
+		if (($message['status'] ?? '') === 'APPROVED') { $message['approved']=true; $message['outreach_approved_hash']=SalesOutreachPolicy::approvalHash($message,$snapshot); }
 		return $message;
 	}
 
@@ -173,9 +146,8 @@ final class SalesOutreachLifecycleTest extends TestCase
 			->with(
 				10, 2, '2026-12-27 10:00:00',
 				$this->callback(
-					static fn ($hash) => is_string($hash)
-						&& strlen($hash) === 64
-				)
+					static fn ($hash) => is_string($hash) && strlen($hash) === 64),
+				$this->callback(static fn ($snap) => is_array($snap) && !empty($snap['hash']) && !empty($snap['operator_confirmation']))
 			);
 		$this->service($repo)->approveMessage(
 			10, 2, '2026-12-27 10:00:00'
@@ -210,10 +182,8 @@ final class SalesOutreachLifecycleTest extends TestCase
 		$repo->method('findById')->willReturn($legacy);
 		$repo->expects($this->never())->method('approve');
 		$this->expectException(RuntimeException::class);
-		$this->expectExceptionMessage('missing_snapshot');
-		$this->service($repo)->approveMessage(
-			10, 2, '2026-12-27 10:00:00'
-		);
+		$this->expectExceptionMessage('legacy_regeneration_required');
+		$this->service($repo)->approveMessage(10, 2, '2026-12-27 10:00:00', $this->confirmation());
 	}
 
 	public function testSendExactRecipientWithMockedSender(): void

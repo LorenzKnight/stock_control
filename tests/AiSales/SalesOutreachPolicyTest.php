@@ -231,133 +231,37 @@ final class SalesOutreachPolicyTest extends TestCase
 
 	public function testValidDraftsEsEnSv(): void
 	{
-		// Three complete sanitized examples with structured
-		// assertion grounding (ES / EN / SV).
-		$examples = [
-			'es' => [
-				'subject' => 'AllStockControl para Rodasi-like',
-				'message' => "Hola,\n\n"
-					. "En Rodasi-like: Distributes automotive "
-					. "parts from a warehouse.\n\n"
-					. "AllStockControl: Track inventory inputs, "
-					. "outputs and adjustments in real time.\n\n"
-					. "¿Le gustaría conversar si es relevante?\n\n"
-					. "Saludos, equipo de AllStockControl\n\n"
-					. "Si no desea recibir estos correos, "
-					. "responda y dejaremos de escribir.",
-				'assertions' => [
-					[
-						'text' => 'En Rodasi-like: Distributes '
-							. 'automotive parts from a warehouse.',
-						'kind' => 'company_fact',
-						'refs' => ['field:business_activity'],
-					],
-					[
-						'text' => 'AllStockControl: Track '
-							. 'inventory inputs, outputs and '
-							. 'adjustments in real time.',
-						'kind' => 'product_capability',
-						'refs' => ['product:real_time_movements'],
-					],
-				],
-				'claim_refs' => [
-					'field:business_activity', 'product:real_time_movements',
-				],
-			],
-			'en' => [
-				'subject' => 'AllStockControl for Rodasi-like',
-				'message' => "Hello,\n\n"
-					. "At Rodasi-like: Distributes automotive "
-					. "parts from a warehouse.\n\n"
-					. "AllStockControl: Track inventory inputs, "
-					. "outputs and adjustments in real time.\n\n"
-					. "Would you be open to a brief chat if "
-					. "this is relevant?\n\n"
-					. "Regards, the AllStockControl team\n\n"
-					. "If you prefer to opt out, reply and we "
-					. "will unsubscribe you.",
-				'assertions' => [
-					[
-						'text' => 'At Rodasi-like: Distributes '
-							. 'automotive parts from a warehouse.',
-						'kind' => 'company_fact',
-						'refs' => ['field:business_activity'],
-					],
-					[
-						'text' => 'AllStockControl: Track '
-							. 'inventory inputs, outputs and '
-							. 'adjustments in real time.',
-						'kind' => 'product_capability',
-						'refs' => ['product:real_time_movements'],
-					],
-				],
-				'claim_refs' => [
-					'field:business_activity', 'product:real_time_movements',
-				],
-			],
-			'sv' => [
-				'subject' => 'AllStockControl för Rodasi-like',
-				'message' => "Hej,\n\n"
-					. "Hos Rodasi-like: Distributes automotive "
-					. "parts from a warehouse.\n\n"
-					. "AllStockControl: Track inventory inputs, "
-					. "outputs and adjustments in real time.\n\n"
-					. "Skulle det vara relevant att prata?\n\n"
-					. "Vänliga hälsningar, teamet på "
-					. "AllStockControl\n\n"
-					. "Om du vill inte ta emot dessa mejl, "
-					. "svara så avregistrerar vi dig.",
-				'assertions' => [
-					[
-						'text' => 'Hos Rodasi-like: Distributes '
-							. 'automotive parts from a warehouse.',
-						'kind' => 'company_fact',
-						'refs' => ['field:business_activity'],
-					],
-					[
-						'text' => 'AllStockControl: Track '
-							. 'inventory inputs, outputs and '
-							. 'adjustments in real time.',
-						'kind' => 'product_capability',
-						'refs' => ['product:real_time_movements'],
-					],
-				],
-				'claim_refs' => [
-					'field:business_activity', 'product:real_time_movements',
-				],
-			],
+		// Three distinct sanitized prospects, complete
+		// subjects/bodies via constrained templates.
+		$cases=[
+			'es'=>['company_name'=>'Rodasi-like','business_activity'=>'Distributes automotive parts from a warehouse'],
+			'en'=>['company_name'=>'ProAmerican-like','business_activity'=>'Wholesale distribution with branches and warehouse locations'],
+			'sv'=>['company_name'=>'Onelux-like','business_activity'=>'Retail products catalog from a warehouse'],
 		];
-		foreach ($examples as $language => $draft) {
-			$context = SalesOutreachPolicy::context(
-				$this->company(), $this->contact(), $language
-			);
-			$result = SalesOutreachPolicy::validateDraft(
-				$draft, $context
-			);
-			$this->assertTrue(
-				$result['valid'],
-				$language . ': '
-					. implode(',', $result['errors'])
-			);
-			$this->assertSame(
-				$draft['claim_refs'], $result['claim_refs']
-			);
+		foreach($cases as $language=>$over){
+			$company=$this->company($over);
+			// verified evidence follows the case activity
+			$ev=json_decode($company['research_evidence'],true); $ev['identity_fields'][0]['value']=$over['business_activity']; $ev['claims'][0]['text']=$over['business_activity']; $company['research_evidence']=json_encode($ev);
+			$context=SalesOutreachPolicy::context($company,$this->contact(),$language);
+			$draft=SalesOutreachPolicy::templateDraft($context);
+			$result=SalesOutreachPolicy::validateDraft($draft,$context);
+			$this->assertTrue($result['valid'],$language.': '.implode(',',$result['errors']).' '.$draft['subject'].' '.$draft['message']);
+			$this->assertNotSame('',trim($draft['subject']));
+			$this->assertStringNotContainsString('claim:', $draft['message']);
 		}
-		// Deterministic template fallback is also grounded.
-		foreach (['es', 'en', 'sv'] as $language) {
-			$context = SalesOutreachPolicy::context(
-				$this->company(), $this->contact(), $language
-			);
-			$template = SalesOutreachPolicy::templateDraft(
-				$context
-			);
-			$this->assertTrue(
-				SalesOutreachPolicy::validateDraft(
-					$template, $context
-				)['valid'],
-				'template ' . $language
-			);
-		}
+	}
+
+	public function testReversedSubjectAndManualGrounding(): void
+	{
+		$context=SalesOutreachPolicy::context($this->company(),$this->contact(),'en');
+		$base=SalesOutreachPolicy::templateDraft($context);
+		$reversed=$base; $reversed['message'].="\n\nWarehouse automotive parts distributes Rodasi-like.";
+		$reversed['assertions'][]=['text'=>'Warehouse automotive parts distributes Rodasi-like.','kind'=>'company_fact','refs'=>['field:business_activity']];
+		$this->assertFalse(SalesOutreachPolicy::validateDraft($reversed,$context)['valid']);
+		$subject=$base; $subject['subject']='Your ten new branches and integrations';
+		$this->assertContains('unsupported_subject_claim',SalesOutreachPolicy::validateDraft($subject,$context)['errors']);
+		$manual=$base; $manual['message'].="\n\nYou operate ten branches.";
+		$this->assertFalse(SalesOutreachPolicy::validateDraft($manual,$context)['valid']);
 	}
 
 	public function testFlatFieldsNotPromotedAndHistoricalKept(): void

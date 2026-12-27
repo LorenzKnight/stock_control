@@ -9754,4 +9754,27 @@ WORKER
 			pg_query(self::$connection, $migration)
 		);
 	}
+	public function testAtomicApprovalSnapshotAndSuppressionClaim(): void
+	{
+		$userId = $this->insertReturningId("INSERT INTO users (name) VALUES ('Admin') RETURNING user_id");
+		$companyId = $this->insertReturningId("INSERT INTO sales_companies (company_name) VALUES ('Atomic Co') RETURNING sales_company_id");
+		$contactId = $this->insertReturningId("INSERT INTO sales_contacts (sales_company_id,email,is_primary) VALUES (".$companyId.",'atomic@example.com',TRUE) RETURNING sales_contact_id");
+		$leadId = $this->insertReturningId("INSERT INTO sales_leads (sales_company_id,primary_contact_id) VALUES (".$companyId.",".$contactId.") RETURNING sales_lead_id");
+		$conversationId = $this->insertReturningId("INSERT INTO sales_conversations (sales_lead_id,sales_contact_id,channel) VALUES (".$leadId.",".$contactId.",'EMAIL') RETURNING conversation_id");
+		$messageId = $this->insertReturningId("INSERT INTO sales_messages (conversation_id,direction,sender_type,subject,message,status,outreach_kind,updated_at) VALUES (".$conversationId.",'OUTBOUND','AI','AllStockControl for Atomic Co','Hello. Reply to opt out.','PENDING_APPROVAL','INITIAL','2026-12-27 10:00:00') RETURNING sales_message_id");
+		$snapshot=['company_id'=>$companyId,'contact_id'=>$contactId,'recipient_email'=>'atomic@example.com','channel'=>'EMAIL','language'=>'en','product_knowledge_version'=>'product-v1','hash'=>str_repeat('a',64),'operator_confirmation'=>['version'=>'eligibility-v1','confirmed'=>true],'material'=>['x'=>1]];
+		$messages=new SalesMessageRepository();
+		$messages->approve($messageId,$userId,'2026-12-27 10:00:00',str_repeat('b',64),$snapshot);
+		$reloaded=$messages->findById($messageId);
+		$this->assertSame('APPROVED',$reloaded['status']);
+		$this->assertSame(str_repeat('a',64),$reloaded['outreach_snapshot_hash']);
+		$this->assertSame(str_repeat('b',64),$reloaded['outreach_approved_hash']);
+		$this->assertSame($companyId,(int)$reloaded['outreach_company_id']);
+		$this->assertSame($contactId,(int)$reloaded['outreach_recipient_contact_id']);
+		$snap=json_decode((string)$reloaded['outreach_snapshot'],true);
+		$this->assertSame('atomic@example.com',$snap['recipient_email']);
+		$jobs=new \App\AiSales\SalesOutreachJobRepository(self::$connection);
+		$this->assertTrue($jobs->suppressEmail('atomic@example.com','OPT_OUT',$companyId,$contactId,$userId));
+		$this->assertFalse($messages->claimForSend($messageId,'tok',(string)$reloaded['updated_at'],null,null,null,str_repeat('b',64),'atomic@example.com'));
+	}
 }

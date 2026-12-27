@@ -73,4 +73,6 @@ assert(source.includes('operator_confirmed_eligibility'));
 assert(source.includes('outreach_review'));
 assert(source.includes('ai-sales-draft-subject-editor'));
 assert(source.includes('regenerate_outreach'));
+assert(source.includes('register-sales-suppression') || source.includes('register_sales_suppression.php'));
+assert(source.includes('register-suppression-btn'));
 console.log('AiSalesOutreachTest OK');

@@ -769,7 +769,7 @@ final class SalesOutreachPolicy
 			'i','pa','av','till','som','ar','er','ert','era',
 			'allstockcontrol','hola','hello','hej','gracias',
 			'thanks','tack','saludos','regards','vanliga',
-			'halsningar','equipo','team','teamets',
+			'halsningar','equipo','team','teamets','vimos','saw','sag','desde','fran','que','att','that',
 		]);
 		$out = [];
 		foreach (explode(' ', self::fold($text)) as $token) {
@@ -785,7 +785,8 @@ final class SalesOutreachPolicy
 	private static function assertionSupported(
 		string $assertion,
 		string $supportText,
-		string $kind
+		string $kind,
+		array $refs = []
 	): bool {
 		$assertionTokens = self::tokens($assertion);
 		if ($assertionTokens === []) {
@@ -807,7 +808,7 @@ final class SalesOutreachPolicy
 			'tiempo' => 'time', 'realtid' => 'time',
 			'real' => 'time', 'niveles' => 'levels',
 			'nivaer' => 'levels', 'minimos' => 'minimum',
-			'miniminivaer' => 'minimum',
+			'miniminivaer' => 'minimum', 'distribuye'=>'distributes','distribuidor'=>'distributes','distribuidora'=>'distributes','distribuerar'=>'distributes','grossist'=>'wholesale','mayorista'=>'wholesale','repuestos'=>'parts','reservdelar'=>'parts','automotriz'=>'automotive','automotrices'=>'automotive','fordon'=>'automotive','almacen'=>'warehouse','lagerlokal'=>'warehouse','sucursal'=>'branch','filial'=>'branch','butik'=>'branch','tienda'=>'retail','detaljhandel'=>'retail','importador'=>'importer','importor'=>'importer','trabaja'=>'works','comercio'=>'retail','minorista'=>'retail','detaljhandel'=>'retail','importacion'=>'importer','importing'=>'importer','opera'=>'operates','operates'=>'operates','arbetar'=>'works','vimos'=>'saw','sag'=>'saw',
 		];
 		$matched = 0;
 		foreach ($assertionTokens as $token) {
@@ -817,10 +818,27 @@ final class SalesOutreachPolicy
 				$matched++;
 			}
 		}
-		// Company facts must be near-verbatim; product
-		// capabilities allow translated template wording.
-		$threshold = $kind === 'product_capability' ? 0.6 : 0.85;
-		return $matched / count($assertionTokens) >= $threshold;
+		// Complete assertion: every significant token must
+		// be supported; lexical overlap alone is not enough.
+		if ($matched !== count($assertionTokens)) return false;
+		$neg = '/\\b(no|not|never|nunca|jamas|aldrig|inte|sin|utan)\\b/iu';
+		if ((bool)preg_match($neg,$assertion) !== (bool)preg_match($neg,$supportText)) return false;
+		if ($kind === 'product_capability') {
+			foreach ($refs as $ref) if (str_starts_with((string)$ref,'product:')) {
+				$key=substr((string)$ref,8);
+				foreach (['es','en','sv'] as $lang) if (self::fold($assertion)===self::fold(SalesProductKnowledge::capabilityText($key,$lang))) return true;
+			}
+			return false; // only canonical grounded wording
+		}
+		// Reversed/materially reordered company claims:
+		// supported token positions must not go backwards,
+		// except constrained paraphrases (Vimos/We saw/Vi såg).
+		if (!preg_match('/^(vimos|we saw|vi sag)\\b/iu', self::fold($assertion))) {
+			$supportTokens=self::tokens($supportText); $pos=[];
+			foreach($supportTokens as $i=>$t){$pos[$t]??=$i;$pos[$synonyms[$t]??$t]??=$i;}
+			$last=-1; foreach($assertionTokens as $t){$n=$synonyms[$t]??$t;$cur=$pos[$t]??$pos[$n]??null; if($cur!==null && $cur<$last) return false; if($cur!==null)$last=$cur;}
+		}
+		return true;
 	}
 
 	/**
@@ -908,7 +926,7 @@ final class SalesOutreachPolicy
 				$support .= ' ' . $refsById[$ref]['text'];
 				$cleanRefs[] = $ref;
 			}
-			if (!self::assertionSupported($text, $support, $kind)) {
+			if (!self::assertionSupported($text, $support, $kind, is_array($refs)?$refs:[])) {
 				$errors[] = 'unsupported_assertion';
 			}
 			if ($kind === 'opportunity'
@@ -996,6 +1014,11 @@ final class SalesOutreachPolicy
 				$errors[] = 'unmapped_factual_sentence';
 			}
 		}
+		$subjectAllowed = array_flip(array_merge(self::tokens((string)($context['company']['name']??'')), ['allstockcontrol','para','for','inventario','inventory','lager','stock','conversacion','conversation','samtal']));
+		foreach (self::tokens($subject) as $t) if (!isset($subjectAllowed[$t])) $errors[]='unsupported_subject_claim';
+		$lang=(string)($context['language']??'en');
+		$foreign=['es'=>'/(track inventory|would you|opt out|hello|distributes .* from a warehouse|registrerar lager)/iu','en'=>'/(hola|saludos|dejaremos de escribir|hej|vanliga halsningar|avregistrera|distribuye .* almacen)/iu','sv'=>'/(hello|would you|opt out|hola|saludos|dejaremos|distributes .* warehouse|distribuye)/iu'];
+		if (isset($foreign[$lang]) && preg_match($foreign[$lang],$message)) $errors[]='mixed_language';
 		return [
 			'valid' => $errors === [],
 			'errors' => array_values(array_unique($errors)),
@@ -1054,114 +1077,54 @@ final class SalesOutreachPolicy
 		$language = (string)($context['language'] ?? 'en');
 		$confirmed = $context['evidence']['confirmed'][0] ?? null;
 		$capabilities = $context['product']['capabilities'] ?? [];
-		$productKey = array_key_first($capabilities);
-		$companyName = trim((string)(
-			$context['company']['name'] ?? ''
-		));
+		$angleKey = $context['commercial_angle']['product_ref'] ?? null;
+		$productKey = is_string($angleKey) && str_starts_with($angleKey,'product:')
+			? substr($angleKey,8) : array_key_first($capabilities);
+		if ($productKey === null || !isset($capabilities[$productKey])) $productKey = array_key_first($capabilities);
+		$companyName = trim((string)($context['company']['name'] ?? ''));
 		$contactName = $context['contact']['name'] ?? null;
-		$assertions = [];
-		$lines = [];
-		if ($language === 'es') {
-			$lines[] = $contactName
-				? 'Hola ' . $contactName . ','
-				: 'Hola,';
-			if ($confirmed !== null) {
-				$text = 'En ' . $companyName . ': '
-					. rtrim((string)$confirmed['text'], '.') . '.';
-				$lines[] = $text;
-				$assertions[] = [
-					'text' => $text,
-					'kind' => 'company_fact',
-					'refs' => [$confirmed['ref']],
-				];
-			}
-			if ($productKey !== null) {
-				$text = 'AllStockControl: '
-					. rtrim((string)$capabilities[$productKey], '.')
-					. '.';
-				$lines[] = $text;
-				$assertions[] = [
-					'text' => $text,
-					'kind' => 'product_capability',
-					'refs' => ['product:' . $productKey],
-				];
-			}
-			$lines[] = '¿Le gustaría conversar si es relevante?';
-			$lines[] = 'Saludos, equipo de AllStockControl';
-			$lines[] = 'Si no desea recibir estos correos, '
-				. 'responda y dejaremos de escribir.';
-			$subject = 'AllStockControl para ' . $companyName;
-		} elseif ($language === 'sv') {
-			$lines[] = $contactName
-				? 'Hej ' . $contactName . ','
-				: 'Hej,';
-			if ($confirmed !== null) {
-				$text = 'Hos ' . $companyName . ': '
-					. rtrim((string)$confirmed['text'], '.') . '.';
-				$lines[] = $text;
-				$assertions[] = [
-					'text' => $text,
-					'kind' => 'company_fact',
-					'refs' => [$confirmed['ref']],
-				];
-			}
-			if ($productKey !== null) {
-				$text = 'AllStockControl: '
-					. rtrim((string)$capabilities[$productKey], '.')
-					. '.';
-				$lines[] = $text;
-				$assertions[] = [
-					'text' => $text,
-					'kind' => 'product_capability',
-					'refs' => ['product:' . $productKey],
-				];
-			}
-			$lines[] = 'Skulle det vara relevant att prata?';
-			$lines[] = 'Vänliga hälsningar, teamet på AllStockControl';
-			$lines[] = 'Om du vill inte ta emot dessa mejl, '
-				. 'svara så avregistrerar vi dig.';
-			$subject = 'AllStockControl för ' . $companyName;
-		} else {
-			$lines[] = $contactName
-				? 'Hello ' . $contactName . ','
-				: 'Hello,';
-			if ($confirmed !== null) {
-				$text = 'At ' . $companyName . ': '
-					. rtrim((string)$confirmed['text'], '.') . '.';
-				$lines[] = $text;
-				$assertions[] = [
-					'text' => $text,
-					'kind' => 'company_fact',
-					'refs' => [$confirmed['ref']],
-				];
-			}
-			if ($productKey !== null) {
-				$text = 'AllStockControl: '
-					. rtrim((string)$capabilities[$productKey], '.')
-					. '.';
-				$lines[] = $text;
-				$assertions[] = [
-					'text' => $text,
-					'kind' => 'product_capability',
-					'refs' => ['product:' . $productKey],
-				];
-			}
-			$lines[] = 'Would you be open to a brief chat '
-				. 'if this is relevant?';
-			$lines[] = 'Regards, the AllStockControl team';
-			$lines[] = 'If you prefer to opt out, reply and '
-				. 'we will unsubscribe you.';
-			$subject = 'AllStockControl for ' . $companyName;
+		$assertions = []; $lines = [];
+		$evidenceText = $confirmed !== null ? self::fold((string)$confirmed['text']) : '';
+		$category = null;
+		if (preg_match('/distribu|wholesale|mayorista|grossist/u',$evidenceText)) $category='distribution';
+		elseif (preg_match('/retail|tienda|butik|detalj/u',$evidenceText)) $category='retail';
+		elseif (preg_match('/import/u',$evidenceText)) $category='import';
+		elseif (preg_match('/warehouse|almacen|lagerlokal/u',$evidenceText)) $category='warehouse';
+		$auto = (bool)preg_match('/automotive|automotriz|repuesto|reservdel/u',$evidenceText);
+		$warehouse = (bool)preg_match('/warehouse|almacen|lagerlokal/u',$evidenceText);
+		$evidenceSentence = null;
+		if ($confirmed !== null && $category !== null) {
+			if ($language==='es') $evidenceSentence = 'Vimos que '.$companyName.($category==='distribution' ? ' distribuye '.($auto?'repuestos automotrices':'productos').($warehouse?' desde un almacén':'') : $category==='retail' ? ' trabaja en comercio minorista' : $category==='import' ? ' trabaja en importación' : ' opera desde un almacén').'.';
+			elseif ($language==='sv') $evidenceSentence = 'Vi såg att '.$companyName.($category==='distribution' ? ' distribuerar '.($auto?'reservdelar till fordon':'produkter').($warehouse?' från en lagerlokal':'') : $category==='retail' ? ' arbetar inom detaljhandel' : $category==='import' ? ' arbetar med import' : ' arbetar från en lagerlokal').'.';
+			else $evidenceSentence = 'We saw that '.$companyName.($category==='distribution' ? ' distributes '.($auto?'automotive parts':'products').($warehouse?' from a warehouse':'') : $category==='retail' ? ' works in retail' : $category==='import' ? ' works in importing' : ' operates from a warehouse').'.';
 		}
-		return [
-			'subject' => $subject,
-			'message' => implode("\n\n", $lines),
-			'model' => 'template-fallback-v1',
-			'assertions' => $assertions,
-			'claim_refs' => array_merge(...array_map(
-				static fn ($a) => $a['refs'],
-				$assertions
-			) ?: [[]]),
-		];
+		if ($language==='es') {
+			$lines[] = $contactName ? 'Hola '.$contactName.',' : 'Hola,';
+			if ($evidenceSentence) { $lines[]=$evidenceSentence; $assertions[]=['text'=>$evidenceSentence,'kind'=>'company_fact','refs'=>[$confirmed['ref']]]; }
+			if ($productKey!==null) { $t=SalesProductKnowledge::capabilityText($productKey,'es'); $lines[]=$t; $assertions[]=['text'=>$t,'kind'=>'product_capability','refs'=>['product:'.$productKey]]; }
+			$lines[]='¿Le gustaría una conversación breve para ver si encaja con su operación?';
+			$lines[]="Saludos,\nEquipo de AllStockControl";
+			$lines[]='Si no desea recibir estos correos, responda y dejaremos de escribir.';
+			$subject='AllStockControl para '.$companyName;
+		} elseif ($language==='sv') {
+			$lines[] = $contactName ? 'Hej '.$contactName.',' : 'Hej,';
+			if ($evidenceSentence) { $lines[]=$evidenceSentence; $assertions[]=['text'=>$evidenceSentence,'kind'=>'company_fact','refs'=>[$confirmed['ref']]]; }
+			if ($productKey!==null) { $t=SalesProductKnowledge::capabilityText($productKey,'sv'); $lines[]=$t; $assertions[]=['text'=>$t,'kind'=>'product_capability','refs'=>['product:'.$productKey]]; }
+			$lines[]='Skulle ett kort samtal vara relevant för att se om det passar er verksamhet?';
+			$lines[]="Vänliga hälsningar,\nTeamet på AllStockControl";
+			$lines[]='Om ni inte vill ta emot dessa mejl, svara så avregistrerar vi er.';
+			$subject='AllStockControl för '.$companyName;
+		} else {
+			$lines[] = $contactName ? 'Hello '.$contactName.',' : 'Hello,';
+			if ($evidenceSentence) { $lines[]=$evidenceSentence; $assertions[]=['text'=>$evidenceSentence,'kind'=>'company_fact','refs'=>[$confirmed['ref']]]; }
+			if ($productKey!==null) { $t=SalesProductKnowledge::capabilityText($productKey,'en'); $lines[]=$t; $assertions[]=['text'=>$t,'kind'=>'product_capability','refs'=>['product:'.$productKey]]; }
+			$lines[]='Would a brief conversation be useful to see whether it fits your operation?';
+			$lines[]="Regards,\nThe AllStockControl team";
+			$lines[]='If you prefer to opt out, reply and we will unsubscribe you.';
+			$subject='AllStockControl for '.$companyName;
+		}
+		$refs=[]; foreach($assertions as $a) $refs=array_merge($refs,$a['refs']);
+		return ['subject'=>$subject,'message'=>implode("\n\n",$lines),'model'=>'template-fallback-v2','assertions'=>$assertions,'claim_refs'=>array_values(array_unique($refs))];
 	}
+
 }
