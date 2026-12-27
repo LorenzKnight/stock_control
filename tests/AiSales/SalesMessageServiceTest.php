@@ -117,7 +117,13 @@ final class SalesMessageServiceTest extends TestCase
 				"linkedin_url" => null,
 				"language" => "en",
 				"is_primary" => true,
-				"do_not_contact" => false
+				"do_not_contact" => false,
+				"verification_status" => "OFFICIAL_PUBLISHED",
+				"channel_provenance" => json_encode([
+					"email" => [
+						"status" => "OFFICIAL_PUBLISHED"
+					]
+				])
 			],
 			$overrides
 		);
@@ -3074,7 +3080,7 @@ final class SalesMessageServiceTest extends TestCase
 						"subject" =>
 							"Inventory management solution for Demo Logistics AB",
 						"message" =>
-							"Hi Anna, AllStockControl helps companies manage inventory and stock operations from one system.",
+							"Hi Anna, AllStockControl helps companies manage inventory and stock operations from one system. Reply to opt out of future emails.",
 						"status" => "SENT"
 					],
 					[
@@ -3213,7 +3219,11 @@ final class SalesMessageServiceTest extends TestCase
 					"Hi Anna, I don't currently have verified pricing information in the provided context.",
 
 				"model" =>
-					"test-model"
+					"test-model",
+
+				"claim_refs" => [
+					"product:real_time_movements"
+				]
 			]);
 
 
@@ -3558,7 +3568,7 @@ final class SalesMessageServiceTest extends TestCase
 						"subject" =>
 							"Inventory management solution for Demo Logistics AB",
 						"message" =>
-							"Hi Anna, AllStockControl helps companies manage inventory and stock operations from one system.",
+							"Hi Anna, AllStockControl helps companies manage inventory and stock operations from one system. Reply to opt out of future emails.",
 						"status" => "SENT"
 					],
 					[
@@ -4977,23 +4987,16 @@ final class SalesMessageServiceTest extends TestCase
 							$context["contact"]["job_title"]
 						);
 
-						$this->assertSame(
-							"NEW",
-							$context["lead"]["stage"]
+						// Phase 4: no internal scores/stage
+						// leak into the AI context.
+						$this->assertArrayNotHasKey(
+							"lead", $context
 						);
-
 						$this->assertSame(
-							82,
-							$context["lead"]["score"]
+							"EMAIL", $context["channel"]
 						);
-
 						$this->assertSame(
-							"EMAIL",
-							$context["conversation"]["channel"]
-						);
-
-						$this->assertNull(
-							$context["conversation"]["subject"]
+							"en", $context["language"]
 						);
 
 
@@ -5006,7 +5009,7 @@ final class SalesMessageServiceTest extends TestCase
 					"Inventory operations at Demo Logistics AB",
 
 				"message" =>
-					"Hi Anna, AllStockControl helps companies manage inventory and stock operations from one system.",
+					"Hi Anna, AllStockControl helps companies manage inventory and stock operations from one system. Reply to opt out of future emails.",
 
 				"model" =>
 					"test-model"
@@ -5045,7 +5048,7 @@ final class SalesMessageServiceTest extends TestCase
 						);
 
 						$this->assertSame(
-							"Hi Anna, AllStockControl helps companies manage inventory and stock operations from one system.",
+							"Hi Anna, AllStockControl helps companies manage inventory and stock operations from one system. Reply to opt out of future emails.",
 							$data["message"]
 						);
 

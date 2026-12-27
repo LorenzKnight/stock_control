@@ -48,8 +48,18 @@ try {
 		);
 
 	foreach ($messages as &$m) {
-		$m["can_regenerate"] = !empty($m["source_inbound_message_id"]);
+		$m["can_regenerate"] =
+			!empty($m["source_inbound_message_id"])
+			|| ($m["outreach_kind"] ?? null) === "INITIAL";
 		$m["can_send"] = empty($m["possibly_stale"]);
+		// Snapshot is internal; expose only review refs.
+		unset($m["outreach_snapshot"], $m["outreach_snapshot_hash"]);
+		if (isset($m["outreach_claim_refs"])
+			&& is_string($m["outreach_claim_refs"])) {
+			$m["outreach_claim_refs"] = json_decode(
+				$m["outreach_claim_refs"], true
+			) ?: [];
+		}
 	}
 	unset($m);
 	$response = [

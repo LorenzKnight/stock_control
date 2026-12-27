@@ -339,7 +339,15 @@ class AiSalesAgentClient
 			"model" =>
 				$model !== ''
 					? $model
-					: null
+					: null,
+
+			"claim_refs" =>
+				is_array($data["claim_refs"] ?? null)
+					? array_values(array_map(
+						static fn ($ref) => (string)$ref,
+						$data["claim_refs"]
+					))
+					: []
 		];
 	}
 

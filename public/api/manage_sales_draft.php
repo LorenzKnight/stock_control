@@ -52,7 +52,10 @@ try {
 					? $_POST["expected_updated_at"]
 					: throw new InvalidArgumentException(
 						"expected_updated_at is required."
-					)
+					),
+				isset($_POST["subject"])
+					? trim((string)$_POST["subject"])
+					: null
 			);
 			break;
 
@@ -124,6 +127,27 @@ try {
 					: throw new InvalidArgumentException(
 						"expected_updated_at is required."
 					)
+			);
+			break;
+
+		case "regenerate_outreach":
+			$service = new SalesMessageService(
+				$repository,
+				new SalesConversationRepository(),
+				new SalesLeadRepository(),
+				new \App\AiSales\SalesCompanyRepository(),
+				new \App\AiSales\SalesContactRepository(),
+				new \App\AiSales\AiSalesAgentClient()
+			);
+			$ok = $service->regenerateInitialOutreach(
+				$salesMessageId,
+				($_POST["expected_updated_at"] ?? "") !== ""
+					? $_POST["expected_updated_at"]
+					: throw new InvalidArgumentException(
+						"expected_updated_at is required."
+					),
+				(new \App\AiSales\SalesOutreachJobRepository())
+					->suppressedEmails()
 			);
 			break;
 

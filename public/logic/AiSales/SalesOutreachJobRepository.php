@@ -1,0 +1,349 @@
+<?php
+
+namespace App\AiSales;
+
+/**
+ * Durable PostgreSQL queue for asynchronous initial
+ * outreach generation (migration 007), following the
+ * research/contact-discovery job pattern: idempotent
+ * enqueue per (user, request_key), one active job per
+ * conversation, atomic SKIP LOCKED claims with fencing
+ * tokens, bounded retries, stale-claim recovery.
+ * No transaction is held during the external AI call.
+ */
+class SalesOutreachJobRepository
+{
+	public const MAX_ATTEMPTS = 3;
+	public const STALE_AFTER_SECONDS = 180;
+
+	private $connection;
+
+	public function __construct($connection = null)
+	{
+		$this->connection = $connection;
+	}
+
+	private function connection()
+	{
+		if ($this->connection !== null) {
+			return $this->connection;
+		}
+		global $sql;
+		if (!$sql) {
+			$sql = \get_pg_connection();
+		}
+		return $sql;
+	}
+
+	private function normalize(array $row): array
+	{
+		foreach ([
+			'sales_outreach_job_id', 'user_id',
+			'sales_company_id', 'conversation_id',
+			'sales_contact_id', 'attempts',
+		] as $key) {
+			$row[$key] = (int)($row[$key] ?? 0);
+		}
+		$row['sales_message_id'] =
+			isset($row['sales_message_id'])
+				? (int)$row['sales_message_id'] : null;
+		$payload = $row['request_payload'] ?? null;
+		$row['request_payload'] = is_string($payload)
+			? (json_decode($payload, true) ?: [])
+			: (is_array($payload) ? $payload : []);
+		if (!empty($row['last_error'])) {
+			$row['last_error'] =
+				SalesAiDraftJobRepository::sanitizeError(
+					(string)$row['last_error']
+				);
+		}
+		return $row;
+	}
+
+	/**
+	 * Idempotent enqueue. Same key+payload returns the same
+	 * job; same key with different payload is a conflict.
+	 * An active job for the conversation owned by the same
+	 * user is returned; another user's active job yields a
+	 * generic conflict without leaking ids.
+	 */
+	public function enqueue(
+		int $userId,
+		int $companyId,
+		int $conversationId,
+		int $contactId,
+		string $requestKey,
+		array $payload
+	): array {
+		$conn = $this->connection();
+		$payloadJson = json_encode($payload) ?: '{}';
+		$result = pg_query_params(
+			$conn,
+			"INSERT INTO sales_outreach_jobs (
+				user_id, sales_company_id, conversation_id,
+				sales_contact_id, request_key, request_payload
+			) VALUES ($1,$2,$3,$4,$5,$6::jsonb)
+			ON CONFLICT (user_id, request_key) DO NOTHING
+			RETURNING *",
+			[
+				$userId, $companyId, $conversationId,
+				$contactId, $requestKey, $payloadJson,
+			]
+		);
+		if ($result !== false && pg_num_rows($result) === 1) {
+			$job = $this->normalize(
+				pg_fetch_assoc($result) ?: []
+			);
+			$job['created'] = true;
+			return $job;
+		}
+		$existing = pg_query_params(
+			$conn,
+			"SELECT * FROM sales_outreach_jobs
+			 WHERE user_id = $1 AND request_key = $2",
+			[$userId, $requestKey]
+		);
+		if ($existing !== false
+			&& pg_num_rows($existing) === 1) {
+			$job = $this->normalize(
+				pg_fetch_assoc($existing) ?: []
+			);
+			if ((int)$job['conversation_id'] !== $conversationId
+				|| (int)$job['sales_contact_id'] !== $contactId
+				|| ($job['request_payload']['language'] ?? null)
+					!== ($payload['language'] ?? null)) {
+				throw new \RuntimeException(
+					'OUTREACH_REQUEST_CONFLICT'
+				);
+			}
+			$job['created'] = false;
+			return $job;
+		}
+		// Active job for conversation (partial unique index).
+		$active = pg_query_params(
+			$conn,
+			"SELECT * FROM sales_outreach_jobs
+			 WHERE conversation_id = $1
+			   AND status IN ('PENDING','PROCESSING')",
+			[$conversationId]
+		);
+		if ($active !== false && pg_num_rows($active) === 1) {
+			$job = $this->normalize(
+				pg_fetch_assoc($active) ?: []
+			);
+			if ((int)$job['user_id'] !== $userId) {
+				throw new \RuntimeException(
+					'OUTREACH_REQUEST_CONFLICT'
+				);
+			}
+			$job['created'] = false;
+			return $job;
+		}
+		throw new \RuntimeException(
+			'Could not enqueue outreach generation.'
+		);
+	}
+
+	public function findForUser(int $jobId, int $userId): ?array
+	{
+		$result = pg_query_params(
+			$this->connection(),
+			"SELECT * FROM sales_outreach_jobs
+			 WHERE sales_outreach_job_id = $1 AND user_id = $2",
+			[$jobId, $userId]
+		);
+		if ($result === false || pg_num_rows($result) !== 1) {
+			return null;
+		}
+		return $this->normalize(pg_fetch_assoc($result) ?: []);
+	}
+
+	public function latestForCompany(
+		int $companyId,
+		int $userId
+	): ?array {
+		$result = pg_query_params(
+			$this->connection(),
+			"SELECT * FROM sales_outreach_jobs
+			 WHERE sales_company_id = $1 AND user_id = $2
+			 ORDER BY sales_outreach_job_id DESC LIMIT 1",
+			[$companyId, $userId]
+		);
+		if ($result === false || pg_num_rows($result) !== 1) {
+			return null;
+		}
+		return $this->normalize(pg_fetch_assoc($result) ?: []);
+	}
+
+	public function claimNext(): ?array
+	{
+		$conn = $this->connection();
+		// Recover abandoned claims first.
+		pg_query_params(
+			$conn,
+			"UPDATE sales_outreach_jobs
+			 SET status = 'PENDING', claim_token = NULL,
+			     claimed_at = NULL,
+			     next_attempt_at = CURRENT_TIMESTAMP,
+			     updated_at = CURRENT_TIMESTAMP
+			 WHERE status = 'PROCESSING'
+			   AND claimed_at < CURRENT_TIMESTAMP
+			       - ($1::int * INTERVAL '1 second')",
+			[self::STALE_AFTER_SECONDS]
+		);
+		$token = bin2hex(random_bytes(16));
+		$result = pg_query_params(
+			$conn,
+			"UPDATE sales_outreach_jobs SET
+				status = 'PROCESSING',
+				claim_token = $1,
+				claimed_at = CURRENT_TIMESTAMP,
+				attempts = attempts + 1,
+				updated_at = CURRENT_TIMESTAMP
+			 WHERE sales_outreach_job_id = (
+				SELECT sales_outreach_job_id
+				FROM sales_outreach_jobs
+				WHERE status = 'PENDING'
+				  AND next_attempt_at <= CURRENT_TIMESTAMP
+				ORDER BY sales_outreach_job_id
+				FOR UPDATE SKIP LOCKED
+				LIMIT 1
+			 )
+			 RETURNING *",
+			[$token]
+		);
+		if ($result === false || pg_num_rows($result) !== 1) {
+			return null;
+		}
+		return $this->normalize(pg_fetch_assoc($result) ?: []);
+	}
+
+	public function markCompleted(
+		int $jobId,
+		string $claimToken,
+		int $salesMessageId
+	): bool {
+		$result = pg_query_params(
+			$this->connection(),
+			"UPDATE sales_outreach_jobs SET
+				status = 'COMPLETED', claim_token = NULL,
+				sales_message_id = $3,
+				updated_at = CURRENT_TIMESTAMP
+			 WHERE sales_outreach_job_id = $1
+			   AND status = 'PROCESSING'
+			   AND claim_token = $2",
+			[$jobId, $claimToken, $salesMessageId]
+		);
+		return $result !== false
+			&& pg_affected_rows($result) === 1;
+	}
+
+	/** Bounded retry for transient failures. */
+	public function recordFailure(
+		int $jobId,
+		string $claimToken,
+		string $error,
+		bool $definitive = false
+	): bool {
+		$job = pg_query_params(
+			$this->connection(),
+			"SELECT attempts FROM sales_outreach_jobs
+			 WHERE sales_outreach_job_id = $1
+			   AND status = 'PROCESSING'
+			   AND claim_token = $2",
+			[$jobId, $claimToken]
+		);
+		if ($job === false || pg_num_rows($job) !== 1) {
+			return false;
+		}
+		$attempts = (int)pg_fetch_result($job, 0, 0);
+		$terminal = $definitive
+			|| $attempts >= self::MAX_ATTEMPTS;
+		$delay = min(300, 30 * (2 ** max(0, $attempts - 1)));
+		$result = pg_query_params(
+			$this->connection(),
+			"UPDATE sales_outreach_jobs SET
+				status = $3, claim_token = NULL,
+				last_error = $4,
+				next_attempt_at = CURRENT_TIMESTAMP
+					+ ($5::int * INTERVAL '1 second'),
+				updated_at = CURRENT_TIMESTAMP
+			 WHERE sales_outreach_job_id = $1
+			   AND status = 'PROCESSING'
+			   AND claim_token = $2",
+			[
+				$jobId, $claimToken,
+				$terminal ? 'FAILED' : 'PENDING',
+				SalesAiDraftJobRepository::sanitizeError($error),
+				$delay,
+			]
+		);
+		return $result !== false
+			&& pg_affected_rows($result) === 1;
+	}
+
+	/** @return string[] lower-cased suppressed emails */
+	public function suppressedEmails(): array
+	{
+		$result = pg_query(
+			$this->connection(),
+			"SELECT lower(email) AS email
+			 FROM sales_contact_suppressions"
+		);
+		if ($result === false) {
+			return [];
+		}
+		$emails = [];
+		while ($row = pg_fetch_assoc($result)) {
+			$emails[] = (string)$row['email'];
+		}
+		return $emails;
+	}
+
+	public function suppressEmail(
+		string $email,
+		string $reason = 'OPT_OUT',
+		?int $companyId = null,
+		?int $contactId = null,
+		?int $userId = null
+	): bool {
+		$result = pg_query_params(
+			$this->connection(),
+			"INSERT INTO sales_contact_suppressions (
+				email, reason, sales_company_id,
+				sales_contact_id, created_by
+			) VALUES ($1,$2,$3,$4,$5)
+			ON CONFLICT (lower(email)) DO NOTHING",
+			[
+				mb_strtolower(trim($email)), $reason,
+				$companyId, $contactId, $userId,
+			]
+		);
+		return $result !== false;
+	}
+
+	public static function publicView(?array $job): array
+	{
+		if ($job === null) {
+			return [
+				'has_job' => false,
+				'sales_outreach_job_id' => null,
+				'status' => null,
+				'attempts' => 0,
+				'sales_message_id' => null,
+				'last_error' => null,
+			];
+		}
+		return [
+			'has_job' => true,
+			'sales_outreach_job_id' =>
+				(int)$job['sales_outreach_job_id'],
+			'status' => (string)$job['status'],
+			'attempts' => (int)$job['attempts'],
+			'sales_message_id' => $job['sales_message_id'],
+			'last_error' => $job['last_error'] ?? null,
+			'created_at' => $job['created_at'] ?? null,
+			'updated_at' => $job['updated_at'] ?? null,
+		];
+	}
+}

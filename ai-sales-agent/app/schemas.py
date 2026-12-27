@@ -25,6 +25,10 @@ class SalesReply(BaseModel):
         default=False
     )
 
+    claim_refs: list[str] = Field(
+        default_factory=list
+    )
+
 
 class SalesAgentResponse(BaseModel):
     subject: str | None
@@ -32,6 +36,9 @@ class SalesAgentResponse(BaseModel):
     model: str
     missing_information: list[str]
     requires_human_input: bool
+    claim_refs: list[str] = Field(
+        default_factory=list
+    )
 
 
 class CompanySearchCriteria(BaseModel):

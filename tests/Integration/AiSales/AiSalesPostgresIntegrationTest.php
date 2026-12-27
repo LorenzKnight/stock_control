@@ -55,6 +55,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$result = pg_query(
 			self::$connection,
 			'TRUNCATE activity_history, ' .
+			'sales_outreach_jobs, sales_contact_suppressions, ' .
 			'sales_qualification_history, ' .
 			'sales_contact_discovery_jobs, ' .
 			'sales_research_jobs, ' .
@@ -831,6 +832,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 
 		$dropAiTables = 'DROP TABLE IF EXISTS ' .
+			'sales_outreach_jobs, sales_contact_suppressions, ' .
 			'sales_qualification_history, ' .
 			'sales_research_jobs, sales_discovery_jobs, ' .
 			'sales_ai_draft_jobs, ' .
@@ -1481,6 +1483,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 
 		$dropAiTables = 'DROP TABLE IF EXISTS ' .
+			'sales_outreach_jobs, sales_contact_suppressions, ' .
 			'sales_qualification_history, ' .
 			'sales_research_jobs, sales_discovery_jobs, ' .
 			'sales_ai_draft_jobs, ' .
@@ -1727,7 +1730,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				file_put_contents(
 					$tree .
 					'/.conf/postgresql/migrations/' .
-					'007_runner_rollback_probe.sql',
+					'008_runner_rollback_probe.sql',
 					"CREATE TABLE runner_rollback_probe " .
 					"(id INTEGER);\nSELECT 1 / 0;\n"
 				);
@@ -1738,6 +1741,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		};
 
 		$dropAiTables = 'DROP TABLE IF EXISTS ' .
+			'sales_outreach_jobs, sales_contact_suppressions, ' .
 			'sales_qualification_history, ' .
 			'sales_research_jobs, sales_discovery_jobs, ' .
 			'sales_ai_draft_jobs, ' .
@@ -1825,6 +1829,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 					'004_ai_sales_research_jobs.sql',
 					'005_ai_sales_contact_discovery.sql',
 					'006_ai_sales_evidence_qualification.sql',
+					'007_ai_sales_personalized_outreach.sql',
 				],
 				array_column($rows, 'version')
 			);
@@ -1870,7 +1875,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				'SELECT count(*) FROM schema_migrations'
 			);
 			$this->assertSame(
-				'6',
+				'7',
 				pg_fetch_result($count, 0, 0)
 			);
 			[$exit, $output] = $run($runner, true);
@@ -1911,7 +1916,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			$count = pg_query(
 				self::$connection,
 				'SELECT count(*) FROM schema_migrations ' .
-				"WHERE version LIKE '007_%'"
+				"WHERE version LIKE '008_%'"
 			);
 			$this->assertSame(
 				'0',
@@ -1924,7 +1929,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 					'/.conf/postgresql/migrations/' .
 						'001_ai_sales_p1.sql',
 					'/.conf/postgresql/migrations/' .
-						'007_runner_rollback_probe.sql',
+						'008_runner_rollback_probe.sql',
 				] as $file) {
 					if (file_exists($tree . $file)) {
 						unlink($tree . $file);
@@ -9499,5 +9504,87 @@ WORKER
 			. "VALUES ('Other Co') RETURNING sales_company_id"
 		);
 		$this->assertSame([], $service->history($otherId, 20));
+	}
+
+	public function testOutreachJobQueueSuppressionAndUniqueInitial(): void
+	{
+		$userId = $this->insertReturningId(
+			"INSERT INTO users (name) VALUES ('Admin') "
+			. "RETURNING user_id"
+		);
+		$companyId = $this->insertReturningId(
+			"INSERT INTO sales_companies (company_name) "
+			. "VALUES ('Outreach Co') RETURNING sales_company_id"
+		);
+		$contactId = $this->insertReturningId(
+			"INSERT INTO sales_contacts "
+			. "(sales_company_id, email, is_primary) VALUES ("
+			. $companyId . ", 'ventas@example.com', TRUE) "
+			. "RETURNING sales_contact_id"
+		);
+		$leadId = $this->insertReturningId(
+			"INSERT INTO sales_leads "
+			. "(sales_company_id, primary_contact_id) VALUES ("
+			. $companyId . ", " . $contactId . ") "
+			. "RETURNING sales_lead_id"
+		);
+		$conversationId = $this->insertReturningId(
+			"INSERT INTO sales_conversations "
+			. "(sales_lead_id, sales_contact_id, channel) VALUES ("
+			. $leadId . ", " . $contactId . ", 'EMAIL') "
+			. "RETURNING conversation_id"
+		);
+		$jobs = new \App\AiSales\SalesOutreachJobRepository(
+			self::$connection
+		);
+		$job = $jobs->enqueue(
+			$userId, $companyId, $conversationId, $contactId,
+			'req-1', ['language' => 'es']
+		);
+		$this->assertTrue($job['created']);
+		$replay = $jobs->enqueue(
+			$userId, $companyId, $conversationId, $contactId,
+			'req-1', ['language' => 'es']
+		);
+		$this->assertFalse($replay['created']);
+		$this->assertSame(
+			$job['sales_outreach_job_id'],
+			$replay['sales_outreach_job_id']
+		);
+		$claimed = $jobs->claimNext();
+		$this->assertNotNull($claimed);
+		$this->assertSame('PROCESSING', $claimed['status']);
+		$this->assertNull($jobs->claimNext());
+		$this->assertTrue($jobs->recordFailure(
+			(int)$claimed['sales_outreach_job_id'],
+			(string)$claimed['claim_token'],
+			'transient provider error',
+			false
+		));
+		$this->assertTrue($jobs->suppressEmail(
+			'VENTAS@example.com', 'OPT_OUT',
+			$companyId, $contactId, $userId
+		));
+		$this->assertSame(
+			['ventas@example.com'], $jobs->suppressedEmails()
+		);
+		// Unique initial outreach per conversation.
+		pg_query_params(
+			self::$connection,
+			"INSERT INTO sales_messages (conversation_id, "
+			. "direction, sender_type, message, status, "
+			. "outreach_kind) VALUES ($1,'OUTBOUND','AI',"
+			. "'Hola','PENDING_APPROVAL','INITIAL')",
+			[$conversationId]
+		);
+		$duplicate = @pg_query_params(
+			self::$connection,
+			"INSERT INTO sales_messages (conversation_id, "
+			. "direction, sender_type, message, status, "
+			. "outreach_kind) VALUES ($1,'OUTBOUND','AI',"
+			. "'Hola 2','PENDING_APPROVAL','INITIAL')",
+			[$conversationId]
+		);
+		$this->assertFalse($duplicate);
 	}
 }

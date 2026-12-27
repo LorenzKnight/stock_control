@@ -37,6 +37,13 @@ class SalesMessageRepository
 				"approved_at",
 				"provider_message_id",
 				"source_inbound_message_id",
+				"outreach_kind",
+				"outreach_snapshot",
+				"outreach_claim_refs",
+				"outreach_language",
+				"outreach_recipient_contact_id",
+				"outreach_product_knowledge_version",
+				"outreach_snapshot_hash",
 				"in_reply_to_provider_message_id",
 				"email_references",
 				"sent_at",
@@ -145,6 +152,13 @@ class SalesMessageRepository
 				"approved_at",
 				"provider_message_id",
 				"source_inbound_message_id",
+				"outreach_kind",
+				"outreach_snapshot",
+				"outreach_claim_refs",
+				"outreach_language",
+				"outreach_recipient_contact_id",
+				"outreach_product_knowledge_version",
+				"outreach_snapshot_hash",
 				"in_reply_to_provider_message_id",
 				"email_references",
 				"sent_at",
@@ -1270,12 +1284,14 @@ class SalesMessageRepository
     public function editDraft(
         int $salesMessageId,
         string $message,
-        string $expectedUpdatedAt
+        string $expectedUpdatedAt,
+        ?string $subject = null
     ): bool {
         $result = pg_query_params(
             $this->connection(),
             "UPDATE sales_messages
              SET message = $2,
+                 subject = COALESCE($4, subject),
                  status = 'PENDING_APPROVAL',
                  approved = FALSE,
                  approved_by_user_id = NULL,
@@ -1288,7 +1304,48 @@ class SalesMessageRepository
                )
                AND updated_at = $3::timestamp
              RETURNING sales_message_id",
-            [$salesMessageId, $message, $expectedUpdatedAt]
+            [$salesMessageId, $message, $expectedUpdatedAt, $subject]
+        );
+        return $result !== false &&
+            pg_num_rows($result) === 1;
+    }
+
+    /** Replace an initial outreach draft after explicit
+     * regeneration; approval is invalidated. */
+    public function replaceOutreachDraft(
+        int $salesMessageId,
+        string $subject,
+        string $message,
+        string $expectedUpdatedAt,
+        array $snapshot,
+        array $claimRefs,
+        ?string $model
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_messages SET
+                subject = $2, message = $3,
+                status = 'PENDING_APPROVAL',
+                approved = FALSE,
+                approved_by_user_id = NULL,
+                approved_at = NULL,
+                ai_model = $7,
+                outreach_snapshot = $5::jsonb,
+                outreach_claim_refs = $6::jsonb,
+                outreach_snapshot_hash = $8,
+                updated_at = CURRENT_TIMESTAMP
+             WHERE sales_message_id = $1
+               AND outreach_kind = 'INITIAL'
+               AND status IN ('PENDING_APPROVAL','APPROVED','DRAFT')
+               AND updated_at = $4::timestamp
+             RETURNING sales_message_id",
+            [
+                $salesMessageId, $subject, $message,
+                $expectedUpdatedAt,
+                json_encode($snapshot) ?: '{}',
+                json_encode($claimRefs) ?: '[]',
+                $model, $snapshot['hash'] ?? null,
+            ]
         );
         return $result !== false &&
             pg_num_rows($result) === 1;

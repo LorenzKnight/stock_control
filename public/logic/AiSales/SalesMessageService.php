@@ -240,6 +240,8 @@ class SalesMessageService
 			);
 		}
 
+		$this->assertOutreachCurrent($message);
+
 		$conversationId =
 			(int)($message["conversation_id"] ?? 0);
 
@@ -1031,7 +1033,9 @@ class SalesMessageService
 
 	public function generateFirstOutreach(
 		int $conversationId,
-		?int $timeout = null
+		?int $timeout = null,
+		?string $operatorLanguage = null,
+		array $suppressedEmails = []
 	): array {
 		if ($conversationId <= 0) {
 			throw new \InvalidArgumentException(
@@ -1227,138 +1231,41 @@ class SalesMessageService
 		}
 
 
-		$contactName =
-			trim(
-				(string)(
-					$contact["first_name"]
-						?? ''
-				) .
-				" " .
-				(string)(
-					$contact["last_name"]
-						?? ''
-				)
+		$eligibility = SalesOutreachPolicy::eligibility(
+			$company, $contact, $suppressedEmails
+		);
+		if (!$eligibility['eligible']) {
+			throw new DraftGenerationDefinitiveException(
+				'OUTREACH_INELIGIBLE: '
+				. implode(',', $eligibility['reasons'])
 			);
-
-
-		$context = [
-			"product" => [
-				"name" =>
-					"AllStockControl",
-
-				"verified_facts" => [
-					"AllStockControl helps companies manage inventory and stock operations from one system."
-				]
-			],
-
-			"company" => [
-				"name" =>
-					(string)(
-						$company["company_name"]
-							?? ''
-					),
-
-				"industry" =>
-					$company["industry"]
-						?? null,
-
-				"country" =>
-					$company["country"]
-						?? null,
-
-				"city" =>
-					$company["city"]
-						?? null,
-
-				"language" =>
-					$company["language"]
-						?? null,
-
-				"research_summary" =>
-					$company["research_summary"]
-						?? null,
-
-				"inventory_context" =>
-					$company[
-						"research_inventory_context"
-					] ?? null
-			],
-
-			"contact" => [
-				"name" =>
-					$contactName,
-
-				"job_title" =>
-					$contact["job_title"]
-						?? null,
-
-				"language" =>
-					$contact["language"]
-						?? null
-			],
-
-			"lead" => [
-				"stage" =>
-					(string)(
-						$lead["stage"]
-							?? "NEW"
-					),
-
-				"market" =>
-					$lead["market"]
-						?? null,
-
-				"country" =>
-					$lead["country"]
-						?? null,
-
-				"language" =>
-					$lead["language"]
-						?? null,
-
-				"score" =>
-					$company[
-						"qualification_score"
-					] ?? null,
-
-				"score_reason" =>
-					$company[
-						"qualification_reason"
-					] ?? null
-			],
-
-			"conversation" => [
-				"channel" =>
-					(string)(
-						$conversation["channel"]
-							?? "EMAIL"
-					),
-
-				"subject" =>
-					null
-			]
-		];
-
-
+		}
+		$language = SalesOutreachPolicy::language(
+			$operatorLanguage, $contact, $company
+		);
+		$context = SalesOutreachPolicy::context(
+			$company, $contact, $language
+		);
 		$this->aiSalesAgentClient ??=
 			new AiSalesAgentClient();
-
-
-		// Only pass the timeout when a workflow budget
-		// allocated one, keeping the legacy call shape
-		// (and its mocks) unchanged otherwise.
-		$generatedOutreach =
-			$timeout === null
-				? $this->aiSalesAgentClient
-					->generateFirstOutreach(
-						$context
-					)
-				: $this->aiSalesAgentClient
-					->generateFirstOutreach(
-						$context,
-						$timeout
-					);
-
+		$generatedOutreach = $timeout === null
+			? $this->aiSalesAgentClient
+				->generateFirstOutreach($context)
+			: $this->aiSalesAgentClient
+				->generateFirstOutreach($context, $timeout);
+		$validation = SalesOutreachPolicy::validateDraft(
+			$generatedOutreach, $context
+		);
+		if (!$validation['valid']) {
+			throw new DraftGenerationDefinitiveException(
+				'OUTREACH_INVALID_DRAFT: '
+				. implode(',', $validation['errors'])
+			);
+		}
+		$snapshot = SalesOutreachPolicy::snapshot(
+			$company, $contact, $language,
+			$generatedOutreach['model'] ?? null
+		);
 
 		$now =
 			date(
@@ -1398,7 +1305,17 @@ class SalesMessageService
 					"approved" =>
 						false,
 
-					"updated_at" =>
+					"outreach_kind" => "INITIAL",
+				"outreach_snapshot" => json_encode($snapshot),
+				"outreach_claim_refs" =>
+					json_encode($validation['claim_refs']),
+				"outreach_language" => $language,
+				"outreach_recipient_contact_id" => $salesContactId,
+				"outreach_product_knowledge_version" =>
+					SalesProductKnowledge::VERSION,
+				"outreach_snapshot_hash" => $snapshot['hash'],
+
+				"updated_at" =>
 						$now
 				]);
 
@@ -2163,6 +2080,137 @@ class SalesMessageService
     }
 
 
+	private function assertOutreachCurrent(array $message): void
+	{
+		if (($message['outreach_kind'] ?? null) !== 'INITIAL') {
+			return;
+		}
+		$snapshot = $message['outreach_snapshot'] ?? null;
+		if (is_string($snapshot)) {
+			$decoded = json_decode($snapshot, true);
+			$snapshot = is_array($decoded) ? $decoded : null;
+		}
+		if (!is_array($snapshot)) {
+			throw new \RuntimeException(
+				'OUTREACH_STALE: missing_snapshot'
+			);
+		}
+		$conversation = $this->conversationRepository
+			->findById((int)$message['conversation_id']);
+		$lead = $conversation === null ? null
+			: $this->leadRepository->findById(
+				(int)($conversation['sales_lead_id'] ?? 0));
+		$this->companyRepository ??=
+			new SalesCompanyRepository();
+		$this->contactRepository ??=
+			new SalesContactRepository();
+		$company = $lead === null ? null
+			: $this->companyRepository->findById(
+				(int)($lead['sales_company_id'] ?? 0));
+		$contact = $this->contactRepository->findById(
+			(int)($message['outreach_recipient_contact_id']
+				?? $conversation['sales_contact_id'] ?? 0));
+		if ($company === null || $contact === null) {
+			throw new \RuntimeException(
+				'OUTREACH_STALE: recipient_missing'
+			);
+		}
+		try {
+			$suppressed = (new SalesOutreachJobRepository())
+				->suppressedEmails();
+		} catch (\Throwable $e) {
+			$suppressed = [];
+		}
+		$reasons = SalesOutreachPolicy::staleReasons(
+			$snapshot, $company, $contact, $suppressed
+		);
+		if ($reasons !== []) {
+			throw new \RuntimeException(
+				'OUTREACH_STALE: ' . implode(',', $reasons)
+			);
+		}
+	}
+
+	/** Explicit regeneration of an initial outreach draft.
+	 * Manual edits are replaced only on this explicit action;
+	 * approval is invalidated by replaceOutreachDraft. */
+	public function regenerateInitialOutreach(
+		int $salesMessageId,
+		string $expectedUpdatedAt,
+		array $suppressedEmails = []
+	): bool {
+		$draft = $this->repository->findById($salesMessageId);
+		if ($draft === null
+			|| ($draft['outreach_kind'] ?? null) !== 'INITIAL'
+			|| !in_array($draft['status'] ?? '', [
+				'PENDING_APPROVAL', 'APPROVED', 'DRAFT',
+			], true)
+			|| (string)($draft['updated_at'] ?? '')
+				!== $expectedUpdatedAt) {
+			return false;
+		}
+		$conversationId = (int)$draft['conversation_id'];
+		$conversation = $this->conversationRepository
+			->findById($conversationId);
+		$lead = $conversation === null ? null
+			: $this->leadRepository->findById(
+				(int)($conversation['sales_lead_id'] ?? 0));
+		$this->companyRepository ??=
+			new SalesCompanyRepository();
+		$this->contactRepository ??=
+			new SalesContactRepository();
+		$company = $lead === null ? null
+			: $this->companyRepository->findById(
+				(int)($lead['sales_company_id'] ?? 0));
+		$contact = $this->contactRepository->findById(
+			(int)($draft['outreach_recipient_contact_id']
+				?? $conversation['sales_contact_id'] ?? 0));
+		if ($company === null || $contact === null) {
+			return false;
+		}
+		$eligibility = SalesOutreachPolicy::eligibility(
+			$company, $contact, $suppressedEmails
+		);
+		if (!$eligibility['eligible']) {
+			throw new DraftGenerationDefinitiveException(
+				'OUTREACH_INELIGIBLE: '
+				. implode(',', $eligibility['reasons'])
+			);
+		}
+		$language = (string)(
+			$draft['outreach_language'] ?? 'en'
+		);
+		$context = SalesOutreachPolicy::context(
+			$company, $contact, $language
+		);
+		$this->aiSalesAgentClient ??=
+			new AiSalesAgentClient();
+		$generated = $this->aiSalesAgentClient
+			->generateFirstOutreach($context);
+		$validation = SalesOutreachPolicy::validateDraft(
+			$generated, $context
+		);
+		if (!$validation['valid']) {
+			throw new DraftGenerationDefinitiveException(
+				'OUTREACH_INVALID_DRAFT: '
+				. implode(',', $validation['errors'])
+			);
+		}
+		$snapshot = SalesOutreachPolicy::snapshot(
+			$company, $contact, $language,
+			$generated['model'] ?? null
+		);
+		return $this->repository->replaceOutreachDraft(
+			$salesMessageId,
+			(string)($generated['subject'] ?? ''),
+			(string)$generated['message'],
+			$expectedUpdatedAt,
+			$snapshot,
+			$validation['claim_refs'],
+			$generated['model'] ?? null
+		);
+	}
+
     public function approveMessage(
 		int $salesMessageId,
 		int $approvedByUserId,
@@ -2209,6 +2257,7 @@ class SalesMessageService
 			);
 		}
 
+		$this->assertOutreachCurrent($message);
 		$this->repository->approve(
 			$salesMessageId,
 			$approvedByUserId,

@@ -5449,6 +5449,7 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 					</h3>
 
 					<p>${escapeHtml(researchTr('no_opportunity', 'No sales opportunity found.'))}</p>
+					${aiSalesOutreachPanelHtml(salesCompanyId)}
 				`;
 
 				return;
@@ -5573,6 +5574,10 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 				`).join('')}
 			`;
 
+			leadsContainer.insertAdjacentHTML(
+				'beforeend',
+				aiSalesOutreachPanelHtml(salesCompanyId)
+			);
 			const conversationsPanel =
 				document.getElementById(
 					'ai-sales-conversations-panel'
@@ -6196,7 +6201,7 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 									<div class="ai-sales-message-actions ai-sales-draft-toolbar"><div class="ai-sales-draft-toolbar__primary">
 										<button type="button" class="button-style-agree approve-sales-message-btn" ${message.possibly_stale ? 'disabled' : ''} data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.approve||'Approve')}</button></div><div class="ai-sales-draft-toolbar__secondary">
 										<button type="button" class="neutral-btn edit-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.edit||'Edit')}</button>
-										${message.can_regenerate ? `<button type="button" class="neutral-btn regenerate-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.regenerate||'Regenerate')}</button>` : `<span class="bubble bubble-warning">${escapeHtml(trd.legacy_no_source||'')}</span>`}
+										${message.can_regenerate ? `<button type="button" class="neutral-btn regenerate-sales-message-btn" data-outreach-kind="${message.outreach_kind || ''}" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.regenerate||'Regenerate')}</button>` : `<span class="bubble bubble-warning">${escapeHtml(trd.legacy_no_source||'')}</span>`}
 										<button type="button" class="neutral-btn discard-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.discard||'Discard')}</button>
 										</div>${message.possibly_stale ? `<div class="ai-sales-operational-panel ai-sales-operational-panel--warning ai-sales-stale-alert" role="alert">${escapeHtml(trd.stale_warning||'')}</div>` : ''}</div>
 								`
@@ -8851,7 +8856,7 @@ document.addEventListener('click', async (e) => {
 		let _r;
 		try {
 			_r = await aiSalesManageDraft({
-				action: 'regenerate',
+				action: regenBtn.dataset.outreachKind === 'INITIAL' ? 'regenerate_outreach' : 'regenerate',
 				sales_message_id: regenBtn.dataset.messageId,
 				expected_updated_at: regenBtn.dataset.updatedAt || ''
 			});
@@ -8910,5 +8915,91 @@ document.addEventListener('click', async (e) => {
 				window.__aiSalesRefresh(_resolveConvId);
 			}
 		} finally { panel?.querySelectorAll('button').forEach(b => b.disabled = b.dataset.wasDisabled==='1'); }
+	}
+});
+
+
+// Phase 4: initial outreach panel (Sales Opportunity card).
+function aiSalesOutreachPanelHtml(salesCompanyId) {
+	const tr = window.__aiSalesTranslations || {};
+	const esc = (v) => String(v ?? '').replace(/[&<>"']/g,
+		c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+	return `<div class="ai-sales-outreach-panel" style="margin-top:12px">
+		<div class="ai-sales-info-row"><span>${esc(tr.outreach_title || 'Initial outreach')}</span>
+		<span>
+			<label>${esc(tr.outreach_language || 'Language')}
+			<select class="ai-sales-outreach-language" data-company-id="${salesCompanyId}">
+				<option value="">${esc(tr.language_automatic || 'Automatic')}</option>
+				<option value="es">ES</option><option value="en">EN</option><option value="sv">SV</option>
+			</select></label>
+			<button type="button" class="button-style-agree generate-outreach-btn" data-company-id="${salesCompanyId}">${esc(tr.outreach_generate || 'Generate initial outreach')}</button>
+		</span></div>
+		<p class="ai-sales-outreach-status" data-company-id="${salesCompanyId}" role="status"></p>
+	</div>`;
+}
+document.addEventListener('click', async (e) => {
+	const btn = e.target.closest('.generate-outreach-btn');
+	if (!btn || btn.disabled) return;
+	const companyId = Number(btn.dataset.companyId);
+	const panel = btn.closest('.ai-sales-outreach-panel');
+	const statusEl = panel?.querySelector('.ai-sales-outreach-status');
+	const language = panel?.querySelector('.ai-sales-outreach-language')?.value || '';
+	const tr = window.__aiSalesTranslations || {};
+	btn.disabled = true;
+	try {
+		const requestKey = 'outreach-' + companyId + '-' +
+			(window.crypto?.randomUUID ? crypto.randomUUID() : Date.now());
+		const response = await fetch('api/generate_sales_outreach.php', {
+			method: 'POST',
+			headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+			body: JSON.stringify({
+				sales_company_id: companyId,
+				language: language || null,
+				request_key: requestKey
+			})
+		});
+		const data = await response.json();
+		if (!data.success) {
+			if (statusEl) statusEl.textContent =
+				(data.data?.reasons?.length
+					? (tr.outreach_ineligible || data.message) +
+						' (' + data.data.reasons.join(', ') + ')'
+					: data.message || tr.outreach_failed || '');
+			return;
+		}
+		const jobId = data.data.job.sales_outreach_job_id;
+		if (statusEl) statusEl.textContent =
+			tr.outreach_queued || 'Queued...';
+		// Poll with recovery; job state is durable server-side.
+		for (let attempt = 0; attempt < 60; attempt++) {
+			await new Promise(r => setTimeout(r, 3000));
+			const poll = await fetch(
+				'api/get_sales_outreach_status.php?sales_outreach_job_id=' + jobId,
+				{headers: {'Accept': 'application/json'}}
+			);
+			const pollData = await poll.json();
+			const status = pollData.data?.job?.status;
+			if (status === 'PROCESSING' && statusEl) {
+				statusEl.textContent =
+					tr.outreach_processing || 'Generating...';
+			}
+			if (status === 'COMPLETED') {
+				if (statusEl) statusEl.textContent =
+					tr.outreach_completed || 'Draft ready.';
+				window.location.reload();
+				return;
+			}
+			if (status === 'FAILED') {
+				if (statusEl) statusEl.textContent =
+					(tr.outreach_failed || 'Failed.') + ' ' +
+					(pollData.data.job.last_error || '');
+				return;
+			}
+		}
+	} catch (error) {
+		if (statusEl) statusEl.textContent =
+			tr.connection_error || 'Connection error.';
+	} finally {
+		btn.disabled = false;
 	}
 });
