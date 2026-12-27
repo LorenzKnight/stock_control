@@ -5169,7 +5169,7 @@ final class SalesMessageServiceTest extends TestCase
 					"product:real_time_movements"
 				],
 				"assertions" => [[
-					text" => "AllStockControl tracks "
+					"text" => "AllStockControl tracks "
 						. "inventory inputs, outputs and "
 						. "adjustments in real time.",
 					"kind" => "product_capability",
