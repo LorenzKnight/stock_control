@@ -9,6 +9,7 @@ use App\AiSales\AiSalesAgentClient;
 use App\AiSales\SalesMessageService;
 use PHPUnit\Framework\TestCase;
 use App\AiSales\SalesEmailSender;
+use App\AiSales\SalesOutreachPolicy;
 
 final class SalesMessageServiceTest extends TestCase
 {
@@ -34,7 +35,8 @@ final class SalesMessageServiceTest extends TestCase
 				"created_at" =>
 					"2026-10-01 09:00:00",
 				"updated_at" =>
-					"2026-10-01 10:00:00"
+					"2026-10-01 10:00:00",
+				"source_inbound_message_id" => 9
 			],
 			$overrides
 		);
@@ -159,6 +161,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			InvalidArgumentException::class
@@ -208,6 +213,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$result =
 			$service->getMessagesByConversation(
@@ -255,6 +263,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$result =
 			$service->getMessagesByConversation(
@@ -313,6 +324,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$result =
 			$service->getMessagesByConversation(
@@ -407,6 +421,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$result =
 			$service->getMessagesByConversation(
@@ -454,6 +471,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			InvalidArgumentException::class
@@ -496,6 +516,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			InvalidArgumentException::class
@@ -544,6 +567,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			Exception::class
@@ -594,6 +620,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			Exception::class
@@ -647,6 +676,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			Exception::class
@@ -708,6 +740,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$service->approveMessage(
 			10,
@@ -742,6 +777,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			InvalidArgumentException::class
@@ -789,6 +827,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			Exception::class
@@ -839,6 +880,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			Exception::class
@@ -889,6 +933,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			Exception::class
@@ -939,6 +986,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			Exception::class
@@ -992,6 +1042,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			Exception::class
@@ -1045,6 +1098,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			Exception::class
@@ -1104,6 +1160,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			Exception::class
@@ -1163,6 +1222,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			Exception::class
@@ -1235,6 +1297,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 
 		$this->expectException(
@@ -1281,10 +1346,16 @@ final class SalesMessageServiceTest extends TestCase
 
 		$messageRepository
 			->method('findById')
-			->with(10)
-			->willReturn(
-				$this->validMessage()
-			);
+			->willReturnMap([
+				[10, $this->validMessage()],
+				[9, [
+					'sales_message_id' => 9,
+					'conversation_id' => 20,
+					'direction' => 'INBOUND',
+					'status' => 'RECEIVED',
+					'provider_message_id' => '<in@example.com>',
+				]],
+			]);
 
 		$conversationRepository
 			->method('findById')
@@ -1397,11 +1468,14 @@ final class SalesMessageServiceTest extends TestCase
 				null,
 				$emailSender
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 
 		$result =
 			$service->sendMessage(
-				10, '2026-01-01 00:00:00');
+				10, '2026-10-01 10:00:00');
 
 
 		$this->assertNotNull($claimedMessageId);
@@ -1442,8 +1516,14 @@ final class SalesMessageServiceTest extends TestCase
 
 		$messageRepository
 			->method('findById')
-			->willReturn(
-				$this->validMessage()
+			->willReturnCallback(
+				fn ($id) => $id === 9 ? [
+					'sales_message_id' => 9,
+					'conversation_id' => 20,
+					'direction' => 'INBOUND',
+					'status' => 'RECEIVED',
+					'provider_message_id' => '<in@example.com>',
+				] : $this->validMessage()
 			);
 
 		$conversationRepository
@@ -1513,6 +1593,9 @@ final class SalesMessageServiceTest extends TestCase
 				null,
 				$emailSender
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 
 		$this->expectException(
@@ -1525,7 +1608,7 @@ final class SalesMessageServiceTest extends TestCase
 
 
 		$service->sendMessage(
-			10, '2026-01-01 00:00:00');
+			10, '2026-10-01 10:00:00');
 	}
 
 
@@ -1628,6 +1711,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$result =
 			$service->sendMessage(
@@ -1729,6 +1815,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$result =
 			$service->sendMessage(
@@ -1810,6 +1899,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$result =
 			$service->sendMessage(
@@ -1884,6 +1976,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$result =
 			$service->sendMessage(
@@ -2015,6 +2110,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$result =
 			$service->sendMessage(
@@ -2064,6 +2162,9 @@ final class SalesMessageServiceTest extends TestCase
 			$conversationRepository,
 			$leadRepository
 		);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			InvalidArgumentException::class
@@ -2103,6 +2204,9 @@ final class SalesMessageServiceTest extends TestCase
 			$messageRepository,
 			$conversationRepository,
 			$leadRepository
+		);
+		$service->setSuppressionProvider(
+			static fn () => []
 		);
 
 		$this->expectException(
@@ -2145,6 +2249,9 @@ final class SalesMessageServiceTest extends TestCase
 			$messageRepository,
 			$conversationRepository,
 			$leadRepository
+		);
+		$service->setSuppressionProvider(
+			static fn () => []
 		);
 
 		$this->expectException(
@@ -2194,6 +2301,9 @@ final class SalesMessageServiceTest extends TestCase
 			$conversationRepository,
 			$leadRepository
 		);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			Exception::class
@@ -2241,6 +2351,9 @@ final class SalesMessageServiceTest extends TestCase
 			$messageRepository,
 			$conversationRepository,
 			$leadRepository
+		);
+		$service->setSuppressionProvider(
+			static fn () => []
 		);
 
 		$this->expectException(
@@ -2392,6 +2505,9 @@ final class SalesMessageServiceTest extends TestCase
 			$conversationRepository,
 			$leadRepository
 		);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$result = $service->receiveMessage(
 			20,
@@ -2481,6 +2597,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+			$service->setSuppressionProvider(
+				static fn () => []
+			);
 
 			$result = $service->receiveMessage(
 				20,
@@ -2562,6 +2681,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+			$service->setSuppressionProvider(
+				static fn () => []
+			);
 
 			$result = $service->receiveMessage(
 				20,
@@ -2631,6 +2753,9 @@ final class SalesMessageServiceTest extends TestCase
 			$conversationRepository,
 			$leadRepository
 		);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$result = $service->receiveMessage(
 			20,
@@ -2693,6 +2818,9 @@ final class SalesMessageServiceTest extends TestCase
 			$conversationRepository,
 			$leadRepository
 		);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			RuntimeException::class
@@ -2740,6 +2868,9 @@ final class SalesMessageServiceTest extends TestCase
 				$conversationRepository,
 				$leadRepository
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		$this->expectException(
 			InvalidArgumentException::class
@@ -2867,6 +2998,9 @@ final class SalesMessageServiceTest extends TestCase
 				$contactRepository,
 				$aiSalesAgentClient
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 
 		$this->expectException(
@@ -2971,6 +3105,9 @@ final class SalesMessageServiceTest extends TestCase
 				$contactRepository,
 				$aiSalesAgentClient
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 
 		$this->expectException(
@@ -3080,7 +3217,7 @@ final class SalesMessageServiceTest extends TestCase
 						"subject" =>
 							"Inventory management solution for Demo Logistics AB",
 						"message" =>
-							"Hi Anna, AllStockControl helps companies manage inventory and stock operations from one system. Reply to opt out of future emails.",
+							"Hello,\n\nAllStockControl: Track inventory inputs, outputs and adjustments in real time.\n\nWould you be open to a brief chat if this is relevant?\n\nRegards, the AllStockControl team\n\nIf you prefer to opt out, reply and we will unsubscribe you.",
 						"status" => "SENT"
 					],
 					[
@@ -3303,6 +3440,9 @@ final class SalesMessageServiceTest extends TestCase
 				$contactRepository,
 				$aiSalesAgentClient
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 
 		$result =
@@ -3450,6 +3590,9 @@ final class SalesMessageServiceTest extends TestCase
 				$contactRepository,
 				$aiSalesAgentClient
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 
 		$this->expectException(
@@ -3564,7 +3707,7 @@ final class SalesMessageServiceTest extends TestCase
 						"subject" =>
 							"Inventory management solution for Demo Logistics AB",
 						"message" =>
-							"Hi Anna, AllStockControl helps companies manage inventory and stock operations from one system. Reply to opt out of future emails.",
+							"Hello,\n\nAllStockControl: Track inventory inputs, outputs and adjustments in real time.\n\nWould you be open to a brief chat if this is relevant?\n\nRegards, the AllStockControl team\n\nIf you prefer to opt out, reply and we will unsubscribe you.",
 						"status" => "SENT"
 					],
 					[
@@ -3787,6 +3930,9 @@ final class SalesMessageServiceTest extends TestCase
 				$contactRepository,
 				$aiSalesAgentClient
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 
 		// The draft is persisted (createAiDraft expectation above)
@@ -3872,6 +4018,9 @@ final class SalesMessageServiceTest extends TestCase
 				$contactRepository,
 				$aiSalesAgentClient
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 
 		$this->expectException(
@@ -4001,6 +4150,9 @@ final class SalesMessageServiceTest extends TestCase
 				$contactRepository,
 				$aiSalesAgentClient
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 
 		$this->expectException(
@@ -4083,6 +4235,9 @@ final class SalesMessageServiceTest extends TestCase
 				$contactRepository,
 				$aiSalesAgentClient
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 		return [
 			$service,
@@ -4969,17 +5124,17 @@ final class SalesMessageServiceTest extends TestCase
 						);
 
 						$this->assertSame(
-							"Logistics",
+							null,
 							$context["company"]["industry"]
 						);
 
 						$this->assertSame(
-							"Anna Svensson",
+							null,
 							$context["contact"]["name"]
 						);
 
 						$this->assertSame(
-							"Operations Manager",
+							null,
 							$context["contact"]["job_title"]
 						);
 
@@ -5005,14 +5160,21 @@ final class SalesMessageServiceTest extends TestCase
 					"Inventory operations at Demo Logistics AB",
 
 				"message" =>
-					"Hi Anna, AllStockControl helps companies manage inventory and stock operations from one system. Reply to opt out of future emails.",
+					"Hello,\n\nAllStockControl: Track inventory inputs, outputs and adjustments in real time.\n\nWould you be open to a brief chat if this is relevant?\n\nRegards, the AllStockControl team\n\nIf you prefer to opt out, reply and we will unsubscribe you.",
 
 				"model" =>
 					"test-model",
 
 				"claim_refs" => [
 					"product:real_time_movements"
-				]
+				],
+				"assertions" => [[
+					"text" => "AllStockControl: Track "
+						. "inventory inputs, outputs and "
+						. "adjustments in real time.",
+					"kind" => "product_capability",
+					"refs" => ["product:real_time_movements"],
+				]],
 			]);
 
 
@@ -5048,7 +5210,7 @@ final class SalesMessageServiceTest extends TestCase
 						);
 
 						$this->assertSame(
-							"Hi Anna, AllStockControl helps companies manage inventory and stock operations from one system. Reply to opt out of future emails.",
+							"Hello,\n\nAllStockControl: Track inventory inputs, outputs and adjustments in real time.\n\nWould you be open to a brief chat if this is relevant?\n\nRegards, the AllStockControl team\n\nIf you prefer to opt out, reply and we will unsubscribe you.",
 							$data["message"]
 						);
 
@@ -5108,11 +5270,24 @@ final class SalesMessageServiceTest extends TestCase
 				$contactRepository,
 				$aiSalesAgentClient
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 
 		$result =
 			$service->generateFirstOutreach(
-				20
+				20,
+				null,
+				null,
+				[],
+				SalesOutreachPolicy::operatorConfirmation(
+					2,
+					$this->validCompany(),
+					$this->validContact(),
+					true,
+					'2026-12-27 00:00:00'
+				)
 			);
 
 
@@ -5262,6 +5437,9 @@ final class SalesMessageServiceTest extends TestCase
 				$contactRepository,
 				$aiSalesAgentClient
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 
 		$result =
@@ -5399,6 +5577,9 @@ final class SalesMessageServiceTest extends TestCase
 				$contactRepository,
 				$aiSalesAgentClient
 			);
+		$service->setSuppressionProvider(
+			static fn () => []
+		);
 
 
 		$this->expectException(

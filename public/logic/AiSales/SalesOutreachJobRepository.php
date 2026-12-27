@@ -47,6 +47,11 @@ class SalesOutreachJobRepository
 		$row['sales_message_id'] =
 			isset($row['sales_message_id'])
 				? (int)$row['sales_message_id'] : null;
+		$row['target_message_id'] =
+			isset($row['target_message_id'])
+				? (int)$row['target_message_id'] : null;
+		$row['kind'] = (string)($row['kind'] ?? 'INITIAL');
+		$row['channel'] = (string)($row['channel'] ?? 'EMAIL');
 		$payload = $row['request_payload'] ?? null;
 		$row['request_payload'] = is_string($payload)
 			? (json_decode($payload, true) ?: [])
@@ -73,21 +78,41 @@ class SalesOutreachJobRepository
 		int $conversationId,
 		int $contactId,
 		string $requestKey,
-		array $payload
+		array $payload,
+		string $kind = 'INITIAL',
+		?int $targetMessageId = null,
+		?string $expectedUpdatedAt = null
 	): array {
+		$kind = strtoupper($kind);
+		if (!in_array($kind, ['INITIAL', 'REGENERATE'], true)
+			|| ($kind === 'REGENERATE'
+				&& ($targetMessageId === null
+					|| $targetMessageId <= 0
+					|| $expectedUpdatedAt === null
+					|| $expectedUpdatedAt === ''))) {
+			throw new \InvalidArgumentException(
+				'Invalid outreach job kind or target.'
+			);
+		}
 		$conn = $this->connection();
 		$payloadJson = json_encode($payload) ?: '{}';
 		$result = pg_query_params(
 			$conn,
 			"INSERT INTO sales_outreach_jobs (
 				user_id, sales_company_id, conversation_id,
-				sales_contact_id, request_key, request_payload
-			) VALUES ($1,$2,$3,$4,$5,$6::jsonb)
+				sales_contact_id, kind, channel,
+				target_message_id, expected_updated_at,
+				request_key, request_payload
+			) VALUES (
+				$1,$2,$3,$4,$7,'EMAIL',$8,$9::timestamp,
+				$5,$6::jsonb
+			)
 			ON CONFLICT (user_id, request_key) DO NOTHING
 			RETURNING *",
 			[
 				$userId, $companyId, $conversationId,
 				$contactId, $requestKey, $payloadJson,
+				$kind, $targetMessageId, $expectedUpdatedAt,
 			]
 		);
 		if ($result !== false && pg_num_rows($result) === 1) {
@@ -110,8 +135,17 @@ class SalesOutreachJobRepository
 			);
 			if ((int)$job['conversation_id'] !== $conversationId
 				|| (int)$job['sales_contact_id'] !== $contactId
+				|| (int)$job['sales_company_id'] !== $companyId
+				|| ($job['kind'] ?? 'INITIAL') !== $kind
+				|| ($job['target_message_id'] ?? null)
+					!== $targetMessageId
 				|| ($job['request_payload']['language'] ?? null)
-					!== ($payload['language'] ?? null)) {
+					!== ($payload['language'] ?? null)
+				|| json_encode(SalesOutreachPolicy::canonicalize(
+					$job['request_payload']
+				)) !== json_encode(
+					SalesOutreachPolicy::canonicalize($payload)
+				)) {
 				throw new \RuntimeException(
 					'OUTREACH_REQUEST_CONFLICT'
 				);
@@ -119,19 +153,29 @@ class SalesOutreachJobRepository
 			$job['created'] = false;
 			return $job;
 		}
-		// Active job for conversation (partial unique index).
+		// Active job for conversation or company/contact/
+		// channel scope (partial unique indexes).
 		$active = pg_query_params(
 			$conn,
 			"SELECT * FROM sales_outreach_jobs
-			 WHERE conversation_id = $1
-			   AND status IN ('PENDING','PROCESSING')",
-			[$conversationId]
+			 WHERE status IN ('PENDING','PROCESSING')
+			   AND (conversation_id = $1
+			     OR (sales_company_id = $2
+			       AND sales_contact_id = $3
+			       AND channel = 'EMAIL'))
+			 ORDER BY sales_outreach_job_id LIMIT 1",
+			[$conversationId, $companyId, $contactId]
 		);
 		if ($active !== false && pg_num_rows($active) === 1) {
 			$job = $this->normalize(
 				pg_fetch_assoc($active) ?: []
 			);
-			if ((int)$job['user_id'] !== $userId) {
+			if ((int)$job['user_id'] !== $userId
+				|| (int)$job['conversation_id'] !== $conversationId
+				|| (int)$job['sales_contact_id'] !== $contactId
+				|| ($job['kind'] ?? 'INITIAL') !== $kind
+				|| ($job['target_message_id'] ?? null)
+					!== $targetMessageId) {
 				throw new \RuntimeException(
 					'OUTREACH_REQUEST_CONFLICT'
 				);
@@ -218,6 +262,27 @@ class SalesOutreachJobRepository
 		return $this->normalize(pg_fetch_assoc($result) ?: []);
 	}
 
+	/** True only while this worker still owns the claim. */
+	public function isClaimCurrent(
+		int $jobId,
+		string $claimToken
+	): bool {
+		$result = pg_query_params(
+			$this->connection(),
+			"SELECT 1 FROM sales_outreach_jobs
+			 WHERE sales_outreach_job_id = $1
+			   AND status = 'PROCESSING'
+			   AND claim_token = $2",
+			[$jobId, $claimToken]
+		);
+		if ($result === false) {
+			throw new \RuntimeException(
+				'OUTREACH_JOB_FENCE_UNVERIFIABLE'
+			);
+		}
+		return pg_num_rows($result) === 1;
+	}
+
 	public function markCompleted(
 		int $jobId,
 		string $claimToken,
@@ -291,7 +356,11 @@ class SalesOutreachJobRepository
 			 FROM sales_contact_suppressions"
 		);
 		if ($result === false) {
-			return [];
+			// Fail closed: an unverifiable suppression list
+			// is never an empty suppression list.
+			throw new \RuntimeException(
+				'OUTREACH_SUPPRESSION_UNVERIFIABLE'
+			);
 		}
 		$emails = [];
 		while ($row = pg_fetch_assoc($result)) {
@@ -331,6 +400,8 @@ class SalesOutreachJobRepository
 				'status' => null,
 				'attempts' => 0,
 				'sales_message_id' => null,
+				'kind' => null,
+				'target_message_id' => null,
 				'last_error' => null,
 			];
 		}
@@ -341,6 +412,9 @@ class SalesOutreachJobRepository
 			'status' => (string)$job['status'],
 			'attempts' => (int)$job['attempts'],
 			'sales_message_id' => $job['sales_message_id'],
+			'kind' => $job['kind'] ?? 'INITIAL',
+			'target_message_id' =>
+				$job['target_message_id'] ?? null,
 			'last_error' => $job['last_error'] ?? null,
 			'created_at' => $job['created_at'] ?? null,
 			'updated_at' => $job['updated_at'] ?? null,

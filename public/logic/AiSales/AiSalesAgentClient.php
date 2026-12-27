@@ -347,6 +347,13 @@ class AiSalesAgentClient
 						static fn ($ref) => (string)$ref,
 						$data["claim_refs"]
 					))
+					: [],
+			"assertions" =>
+				is_array($data["assertions"] ?? null)
+					? array_values(array_filter(
+						$data["assertions"],
+						static fn ($a) => is_array($a)
+					))
 					: []
 		];
 	}

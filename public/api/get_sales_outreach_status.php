@@ -41,8 +41,12 @@ try {
 			"job" => SalesOutreachJobRepository::publicView($job),
 		],
 	];
-} catch (Throwable $e) {
+} catch (InvalidArgumentException $e) {
 	$response["message"] = $e->getMessage();
+} catch (Throwable $e) {
+	error_log("[AI Sales] outreach status failed: "
+		. (new ReflectionClass($e))->getShortName());
+	$response["message"] = "Could not load outreach status.";
 }
 echo json_encode($response);
 exit;

@@ -3024,6 +3024,27 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		int $conversationId,
 		?int $sourceId = null
 	): int {
+		if ($sourceId === null) {
+			// Approved reply fixture: legacy no-source
+			// initial drafts are now fail-closed at send.
+			$source = pg_query_params(
+				self::$connection,
+				'INSERT INTO sales_messages ' .
+				'(conversation_id, direction, sender_type, ' .
+				'subject, message, status, ' .
+				'provider_message_id) VALUES ' .
+				'($1, \'INBOUND\', \'CONTACT\', ' .
+				'\'Hello\', \'Inbound body.\', ' .
+				'\'RECEIVED\', $2) ' .
+				'RETURNING sales_message_id',
+				[
+					$conversationId,
+					'<inbound-' . bin2hex(random_bytes(6))
+						. '@example.com>',
+				]
+			);
+			$sourceId = (int)pg_fetch_result($source, 0, 0);
+		}
 		$result = pg_query_params(
 			self::$connection,
 			'INSERT INTO sales_messages ' .
@@ -3031,7 +3052,8 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			'subject, message, status, approved, ' .
 			'source_inbound_message_id) VALUES ' .
 			'($1, \'OUTBOUND\', \'AI\', \'Re: Hello\', ' .
-			'\'Draft body.\', \'APPROVED\', TRUE, $2) ' .
+			'\'Draft body. Reply to opt out.\', ' .
+			'\'APPROVED\', TRUE, $2) ' .
 			'RETURNING sales_message_id',
 			[$conversationId, $sourceId]
 		);
@@ -3079,7 +3101,13 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				'sales_contact_id' => 1,
 				'sales_company_id' => 1,
 				'email' => 'contact@example.com',
-				'do_not_contact' => false
+				'do_not_contact' => false,
+				'verification_status' => 'OFFICIAL_PUBLISHED',
+				'channel_provenance' => json_encode([
+					'email' => [
+						'status' => 'OFFICIAL_PUBLISHED',
+					],
+				]),
 			]);
 
 		return new \App\AiSales\SalesMessageService(
@@ -9586,5 +9614,144 @@ WORKER
 			[$conversationId]
 		);
 		$this->assertFalse($duplicate);
+	}
+
+	public function testOutreachScopeFencingAndRegeneration(): void
+	{
+		$userId = $this->insertReturningId(
+			"INSERT INTO users (name) VALUES ('Admin') "
+			. "RETURNING user_id"
+		);
+		$companyId = $this->insertReturningId(
+			"INSERT INTO sales_companies (company_name) "
+			. "VALUES ('Scope Co') RETURNING sales_company_id"
+		);
+		$contactId = $this->insertReturningId(
+			"INSERT INTO sales_contacts "
+			. "(sales_company_id, email, is_primary) VALUES ("
+			. $companyId . ", 'scope@example.com', TRUE) "
+			. "RETURNING sales_contact_id"
+		);
+		$leadId = $this->insertReturningId(
+			"INSERT INTO sales_leads "
+			. "(sales_company_id, primary_contact_id) VALUES ("
+			. $companyId . ", " . $contactId . ") "
+			. "RETURNING sales_lead_id"
+		);
+		$conversationId = $this->insertReturningId(
+			"INSERT INTO sales_conversations "
+			. "(sales_lead_id, sales_contact_id, channel) VALUES ("
+			. $leadId . ", " . $contactId . ", 'EMAIL') "
+			. "RETURNING conversation_id"
+		);
+		$conversation2Id = $this->insertReturningId(
+			"INSERT INTO sales_conversations "
+			. "(sales_lead_id, sales_contact_id, channel) VALUES ("
+			. $leadId . ", " . $contactId . ", 'EMAIL') "
+			. "RETURNING conversation_id"
+		);
+		$jobs = new \App\AiSales\SalesOutreachJobRepository(
+			self::$connection
+		);
+		$messages = new SalesMessageRepository();
+		// Initial job + fenced persistence.
+		$job = $jobs->enqueue(
+			$userId, $companyId, $conversationId, $contactId,
+			'scope-1', ['language' => 'en']
+		);
+		$claimed = $jobs->claimNext();
+		$this->assertNotNull($claimed);
+		$data = [
+			'conversation_id' => $conversationId,
+			'direction' => 'OUTBOUND',
+			'sender_type' => 'AI',
+			'subject' => 'Hello',
+			'message' => 'Hello. Reply to opt out.',
+			'status' => 'PENDING_APPROVAL',
+			'ai_generated' => true,
+			'approved' => false,
+			'outreach_kind' => 'INITIAL',
+			'outreach_company_id' => $companyId,
+			'outreach_recipient_contact_id' => $contactId,
+			'outreach_channel' => 'EMAIL',
+			'outreach_assertions' => '[]',
+			'updated_at' => '2026-12-27 10:00:00',
+		];
+		// Late/wrong token persists nothing.
+		$this->assertNull($messages->createOutreachDraftFenced(
+			$data,
+			(int)$claimed['sales_outreach_job_id'],
+			'wrong-token'
+		));
+		$messageId = $messages->createOutreachDraftFenced(
+			$data,
+			(int)$claimed['sales_outreach_job_id'],
+			(string)$claimed['claim_token']
+		);
+		$this->assertNotNull($messageId);
+		$done = $jobs->findForUser(
+			(int)$claimed['sales_outreach_job_id'], $userId
+		);
+		$this->assertSame('COMPLETED', $done['status']);
+		// Duplicate scope across conversations is rejected
+		// by the partial unique index.
+		$duplicate = @pg_query_params(
+			self::$connection,
+			"INSERT INTO sales_messages (conversation_id, "
+			. "direction, sender_type, message, status, "
+			. "outreach_kind, outreach_company_id, "
+			. "outreach_recipient_contact_id, "
+			. "outreach_channel) VALUES "
+			. "($1,'OUTBOUND','AI','Dup','PENDING_APPROVAL',"
+			. "'INITIAL',$2,$3,'EMAIL')",
+			[$conversation2Id, $companyId, $contactId]
+		);
+		$this->assertFalse($duplicate);
+		// Regeneration job: manual edit after enqueue wins.
+		$draft = $messages->findById($messageId);
+		$expected = (string)$draft['updated_at'];
+		$regen = $jobs->enqueue(
+			$userId, $companyId, $conversationId, $contactId,
+			'regen-1', ['language' => 'en'],
+			'REGENERATE', $messageId, $expected
+		);
+		$this->assertSame('REGENERATE', $regen['kind']);
+		$this->assertTrue($messages->editDraft(
+			$messageId,
+			'Manual edit. Reply to opt out.',
+			$expected,
+			'Manual subject'
+		));
+		$claimedRegen = $jobs->claimNext();
+		$this->assertNotNull($claimedRegen);
+		$this->assertFalse(
+			$messages->replaceOutreachDraftFenced(
+				$messageId,
+				'Regenerated',
+				'Regenerated. Reply to opt out.',
+				$expected,
+				['hash' => 'abc'],
+				[],
+				'test-model',
+				[],
+				(int)$claimedRegen['sales_outreach_job_id'],
+				(string)$claimedRegen['claim_token']
+			)
+		);
+		$preserved = $messages->findById($messageId);
+		$this->assertSame(
+			'Manual edit. Reply to opt out.',
+			$preserved['message']
+		);
+		// Migration 007 is idempotent on the dump schema.
+		$migration = file_get_contents(
+			dirname(__DIR__, 3)
+			. '/.conf/postgresql/migrations/'
+			. '007_ai_sales_personalized_outreach.sql'
+		);
+		$this->assertNotFalse($migration);
+		$this->assertNotFalse(
+			pg_query(self::$connection, $migration)
+		);
 	}
 }

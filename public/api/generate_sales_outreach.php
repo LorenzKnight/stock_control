@@ -63,12 +63,25 @@ try {
 			}
 		}
 	}
-	if ($contact === null) {
-		throw new Exception("Primary sales contact not found.");
+	if ($contact === null
+		|| (int)($contact["sales_company_id"] ?? 0)
+			!== $companyId) {
+		throw new Exception("Sales contact not found for company.");
 	}
+	$confirmation = SalesOutreachPolicy::operatorConfirmation(
+		$userId,
+		$company,
+		$contact,
+		!empty($input["operator_confirmed_eligibility"])
+	);
 	$jobs = new SalesOutreachJobRepository();
 	$eligibility = SalesOutreachPolicy::eligibility(
-		$company, $contact, $jobs->suppressedEmails()
+		$company,
+		$contact,
+		$jobs->suppressedEmails(),
+		false,
+		$confirmation,
+		true
 	);
 	if (!$eligibility["eligible"]) {
 		http_response_code(422);
@@ -108,7 +121,10 @@ try {
 		(int)$conversation["conversation_id"],
 		(int)$contact["sales_contact_id"],
 		$requestKey,
-		["language" => $resolvedLanguage]
+		[
+			"language" => $resolvedLanguage,
+			"operator_confirmation" => $confirmation,
+		]
 	);
 	http_response_code(202);
 	$response = [
@@ -123,8 +139,13 @@ try {
 			"language" => $resolvedLanguage,
 		],
 	];
-} catch (Throwable $e) {
+} catch (InvalidArgumentException $e) {
 	$response["message"] = $e->getMessage();
+} catch (Throwable $e) {
+	error_log("[AI Sales] generate outreach failed: "
+		. (new ReflectionClass($e))->getShortName());
+	$response["message"] =
+		"Could not queue outreach generation.";
 }
 echo json_encode($response);
 exit;

@@ -49,7 +49,7 @@ final class SalesProductKnowledge
 			],
 			'plans_usd_per_month_total' => [
 				'Starter' => 15,
-				'Professional' => 25,
+				'Basic' => 25,
 				'Business' => 40,
 				'Growth' => 60,
 				'Scale' => 85,
@@ -65,6 +65,17 @@ final class SalesProductKnowledge
 					. 'discounts or performance statistics.',
 			],
 		];
+	}
+
+	/** Canonical hash of the complete knowledge base. */
+	public static function hash(): string
+	{
+		return hash(
+			'sha256',
+			json_encode(
+				SalesOutreachPolicy::canonicalize(self::all())
+			) ?: ''
+		);
 	}
 
 	/**

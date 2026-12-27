@@ -3,16 +3,19 @@
 namespace App\AiSales;
 
 /**
- * Deterministic Phase 4 outreach policy: recipient
- * eligibility, evidence context, snapshot/staleness and
- * server-side validation of generated drafts.
+ * Deterministic Phase 4 outreach policy.
  *
- * Pure and unit-testable. Business Fit never authorizes
- * communication; eligibility is checked independently.
- * External evidence is untrusted data, never instructions.
+ * Fail-closed recipient eligibility, canonical evidence,
+ * structured claim grounding, complete snapshots and
+ * exact approval binding. External evidence is untrusted
+ * data, never instructions. Business Fit never authorizes
+ * communication and a published email is neither consent
+ * nor proof of deliverability/legal eligibility.
  */
 final class SalesOutreachPolicy
 {
+	public const CONFIRMATION_VERSION = 'eligibility-v1';
+
 	private const VERIFIED_CHANNEL_STATUSES = [
 		'OFFICIAL_PUBLISHED',
 		'EXTERNALLY_CORROBORATED',
@@ -23,19 +26,18 @@ final class SalesOutreachPolicy
 	];
 
 	private const FORBIDDEN_PATTERNS = [
-		// Invented operational problems.
 		'/\b(excel|spreadsheet|hojas? de c[aá]lculo|kalkylblad)\b/iu',
 		'/\b(stockouts?|out of stock|sin stock|agotad[oa]s?|slut i lager)\b/iu',
 		'/\b(inventory problems?|problemas? de inventario|lagerproblem)\b/iu',
 		'/\b(lacks?|no tiene|saknar)\b[^.]{0,40}\b(software|sistema|system)\b/iu',
-		// Unsupported product claims.
 		'/\b(erp|wms)\b/iu',
 		'/\b(integrat\w+|integraci[oó]n|integration)\b/iu',
 		'/\b(discount|descuento|rabatt|% off|gratis para siempre|free forever)\b/iu',
 		'/\b(testimonial|testimonio|customers? (love|trust)|clientes? (conf[ií]an|aman))\b/iu',
-		// Internal data leakage.
 		'/\b(business fit|evidence confidence|contact readiness|qualification score|score \d+\s*\/\s*100|\d+\s*\/\s*100)\b/iu',
 		'/\b(prompt|system message|internal diagnostic)\b/iu',
+		'/\b(guarantee[ds]?|garantiza\w*|garanterar|roi|return on investment|retorno de inversi[oó]n|avkastning)\b/iu',
+		'/\b(\d+\s*%|\$\s*\d|usd\s*\d|€\s*\d)\b/iu',
 	];
 
 	public static function truthy(mixed $value): bool
@@ -45,49 +47,143 @@ final class SalesOutreachPolicy
 			|| $value === 'true' || $value === 'TRUE';
 	}
 
-	/** Per-channel verification; headline never verifies. */
-	public static function emailChannelVerified(array $contact): bool
+	private static function decode(mixed $value): array
 	{
-		$provenance = $contact['channel_provenance'] ?? null;
-		if (is_string($provenance)) {
-			$decoded = json_decode($provenance, true);
-			$provenance = is_array($decoded) ? $decoded : null;
+		if (is_string($value) && trim($value) !== '') {
+			$decoded = json_decode($value, true);
+			return is_array($decoded) ? $decoded : [];
 		}
-		if (is_array($provenance)) {
-			$entry = $provenance['email'] ?? null;
-			if (is_array($entry)) {
-				$status = strtoupper(trim((string)(
-					$entry['status']
-					?? $entry['verification_status'] ?? ''
-				)));
-				if ($status !== '') {
-					return in_array(
-						$status,
-						self::VERIFIED_CHANNEL_STATUSES,
-						true
-					);
-				}
-			}
-		}
-		// Genuine legacy exception: manually entered contact.
-		$sourceType = strtoupper(trim((string)(
-			$contact['source_type'] ?? ''
-		)));
-		$hasProvenance = is_array($provenance) && $provenance !== [];
-		return $sourceType === 'MANUAL' && !$hasProvenance;
+		return is_array($value) ? $value : [];
 	}
 
 	/**
-	 * @param string[] $suppressedEmails lower-cased emails
+	 * Per-field provenance. Manual creation alone never
+	 * verifies a channel: an explicit provenance entry for
+	 * that exact field is required.
+	 */
+	public static function fieldVerified(
+		array $contact,
+		string $field
+	): bool {
+		$provenance = self::decode(
+			$contact['channel_provenance'] ?? null
+		);
+		$entry = $provenance[$field] ?? null;
+		if (!is_array($entry)) {
+			return false;
+		}
+		$status = strtoupper(trim((string)(
+			$entry['verification_status']
+			?? $entry['status'] ?? ''
+		)));
+		if (!in_array(
+			$status,
+			self::VERIFIED_CHANNEL_STATUSES,
+			true
+		)) {
+			return false;
+		}
+		// If provenance carries the evidenced value, it must
+		// still match the current field value.
+		if (isset($entry['value'])
+			&& is_scalar($entry['value'])) {
+			$current = $field === 'name'
+				? trim((string)($contact['first_name'] ?? '')
+					. ' ' . (string)($contact['last_name'] ?? ''))
+				: (string)($contact[$field] ?? '');
+			return self::fold((string)$entry['value'])
+				=== self::fold($current);
+		}
+		return true;
+	}
+
+	public static function emailChannelVerified(array $contact): bool
+	{
+		return self::fieldVerified($contact, 'email');
+	}
+
+	/**
+	 * Auditable operator confirmation. It records who
+	 * confirmed, when, for which exact recipient/company/
+	 * channel and under which statement version. It is not
+	 * inferred from generation, approval or a public email.
+	 */
+	public static function operatorConfirmation(
+		int $userId,
+		array $company,
+		array $contact,
+		bool $confirmed,
+		?string $confirmedAt = null
+	): ?array {
+		if (!$confirmed || $userId <= 0) {
+			return null;
+		}
+		return [
+			'version' => self::CONFIRMATION_VERSION,
+			'confirmed' => true,
+			'confirmed_by_user_id' => $userId,
+			'confirmed_at' => $confirmedAt
+				?? gmdate('Y-m-d H:i:s'),
+			'company_id' => (int)(
+				$company['sales_company_id'] ?? 0
+			),
+			'contact_id' => (int)(
+				$contact['sales_contact_id'] ?? 0
+			),
+			'recipient_email' => mb_strtolower(trim(
+				(string)($contact['email'] ?? '')
+			)),
+			'channel' => 'EMAIL',
+			'statement' =>
+				'operator_confirmed_communication_eligibility',
+		];
+	}
+
+	public static function confirmationValid(
+		mixed $confirmation,
+		array $company,
+		array $contact
+	): bool {
+		$confirmation = self::decode($confirmation);
+		return ($confirmation['version'] ?? null)
+				=== self::CONFIRMATION_VERSION
+			&& self::truthy($confirmation['confirmed'] ?? false)
+			&& (int)($confirmation['confirmed_by_user_id'] ?? 0) > 0
+			&& trim((string)(
+				$confirmation['confirmed_at'] ?? ''
+			)) !== ''
+			&& (int)($confirmation['company_id'] ?? 0)
+				=== (int)($company['sales_company_id'] ?? 0)
+			&& (int)($confirmation['contact_id'] ?? 0)
+				=== (int)($contact['sales_contact_id'] ?? 0)
+			&& (string)($confirmation['recipient_email'] ?? '')
+				=== mb_strtolower(trim(
+					(string)($contact['email'] ?? '')
+				))
+			&& strtoupper((string)(
+				$confirmation['channel'] ?? ''
+			)) === 'EMAIL';
+	}
+
+	/**
+	 * @param string[]|null $suppressedEmails null means the
+	 *        suppression lookup could not be verified and
+	 *        eligibility must fail closed.
 	 * @return array{eligible:bool,reasons:string[]}
 	 */
 	public static function eligibility(
 		array $company,
 		array $contact,
-		array $suppressedEmails = [],
-		bool $hasPriorOutbound = false
+		?array $suppressedEmails = [],
+		bool $hasPriorOutbound = false,
+		mixed $operatorConfirmation = null,
+		bool $requireOperatorConfirmation = true
 	): array {
 		$reasons = [];
+		if ($suppressedEmails === null) {
+			$reasons[] = 'suppression_unverifiable';
+			$suppressedEmails = [];
+		}
 		if (self::truthy($contact['do_not_contact'] ?? false)) {
 			$reasons[] = 'do_not_contact';
 		}
@@ -101,8 +197,6 @@ final class SalesOutreachPolicy
 			|| !filter_var($email, FILTER_VALIDATE_EMAIL)) {
 			$reasons[] = 'missing_or_invalid_email';
 		} elseif (!self::emailChannelVerified($contact)) {
-			// Published email is not proof of deliverability,
-			// consent or legal eligibility.
 			$reasons[] = 'unverified_email_channel';
 		}
 		if (in_array(
@@ -115,18 +209,26 @@ final class SalesOutreachPolicy
 		)) {
 			$reasons[] = 'suppressed_opt_out';
 		}
-		if ((int)($contact['sales_company_id'] ?? 0) > 0
-			&& (int)($company['sales_company_id'] ?? 0) > 0
-			&& (int)$contact['sales_company_id']
+		if ((int)($contact['sales_company_id'] ?? 0) <= 0
+			|| (int)($company['sales_company_id'] ?? 0) <= 0
+			|| (int)$contact['sales_company_id']
 				!== (int)$company['sales_company_id']) {
 			$reasons[] = 'contact_company_mismatch';
 		}
 		if ($hasPriorOutbound) {
 			$reasons[] = 'prior_outbound_exists';
 		}
+		if ($requireOperatorConfirmation
+			&& !self::confirmationValid(
+				$operatorConfirmation,
+				$company,
+				$contact
+			)) {
+			$reasons[] = 'operator_confirmation_required';
+		}
 		return [
 			'eligible' => $reasons === [],
-			'reasons' => $reasons,
+			'reasons' => array_values(array_unique($reasons)),
 		];
 	}
 
@@ -158,83 +260,148 @@ final class SalesOutreachPolicy
 	}
 
 	/**
-	 * Evidence items usable for personalization, with refs.
-	 * Only verified/manual claims; inferred items are kept
-	 * separate as opportunities, never as confirmed facts.
+	 * Canonical Phase 1 evidence. Flat fields are never
+	 * promoted: confirmed items come only from the view
+	 * model's verified claims / verified identity fields
+	 * (manual verification included, matching value only).
+	 * Historical verified evidence is retained when the
+	 * latest attempt was insufficient; that attempt and
+	 * preliminary qualification stay explicit limitations.
 	 *
-	 * @return array{confirmed:array,inferred:array,preliminary:bool}
+	 * @return array{confirmed:array,inferred:array,unknown:array,preliminary:bool,limitations:string[],sources:array}
 	 */
 	public static function evidence(array $company): array
 	{
-		$evidence = $company['research_evidence'] ?? null;
-		if (is_string($evidence)) {
-			$decoded = json_decode($evidence, true);
-			$evidence = is_array($decoded) ? $decoded : [];
-		}
-		if (!is_array($evidence)) {
-			$evidence = [];
-		}
+		$vm = SalesResearchViewModel::fromCompany(
+			$company,
+			[],
+			['stale' => false, 'reason_code' => null]
+		);
 		$confirmed = [];
 		$inferred = [];
-		$claims = $evidence['claims'] ?? [];
-		if (is_array($claims)) {
-			foreach ($claims as $index => $claim) {
-				if (!is_array($claim)) {
-					continue;
-				}
-				$text = trim((string)(
-					$claim['text'] ?? $claim['value'] ?? ''
-				));
-				if ($text === '' || self::looksLikeInjection($text)) {
-					continue;
-				}
-				$state = mb_strtolower(trim((string)(
-					$claim['state']
-					?? $claim['verification_status']
-					?? $claim['status'] ?? ''
-				)));
-				$item = [
-					'ref' => 'claim:' . $index,
-					'field' => (string)($claim['field'] ?? ''),
-					'text' => mb_substr($text, 0, 300),
-					'source_ids' => $claim['source_ids']
-						?? $claim['source_indexes'] ?? [],
-				];
-				if (in_array($state, [
-					'verified', 'manual', 'official',
-					'official_published', 'externally_corroborated',
-				], true)) {
-					$confirmed[] = $item;
-				} elseif ($state === 'inferred') {
-					$inferred[] = $item;
-				}
+		$unknown = [];
+		$seen = [];
+		$add = static function (
+			array &$bucket,
+			string $ref,
+			string $field,
+			string $text,
+			array $sourceIds,
+			string $state
+		) use (&$seen): void {
+			$text = trim($text);
+			if ($text === ''
+				|| self::looksLikeInjection($text)) {
+				return;
 			}
+			$key = $state . '|' . $field . '|'
+				. self::fold($text);
+			if (isset($seen[$key])) {
+				return;
+			}
+			$seen[$key] = true;
+			$bucket[] = [
+				'ref' => $ref,
+				'field' => $field,
+				'text' => mb_substr($text, 0, 300),
+				'source_ids' => array_values($sourceIds),
+				'state' => $state,
+			];
+		};
+		foreach (($vm['claims']['verified'] ?? []) as $i => $claim) {
+			$add(
+				$confirmed,
+				'claim:' . $i,
+				(string)($claim['field'] ?? ''),
+				(string)($claim['text'] ?? ''),
+				is_array($claim['source_ids'] ?? null)
+					? $claim['source_ids'] : [],
+				'verified'
+			);
+		}
+		foreach (($vm['fields'] ?? []) as $field) {
+			if (($field['state'] ?? '') !== 'verified'
+				|| trim((string)($field['value'] ?? '')) === '') {
+				continue;
+			}
+			$name = (string)($field['field'] ?? '');
+			// Identity fields personalize only when they are
+			// commercial characteristics, not as invented
+			// activity. Name/country/city are context facts
+			// handled separately in context().
+			if (!in_array($name, [
+				'business_activity', 'industry', 'activity',
+			], true)) {
+				continue;
+			}
+			$add(
+				$confirmed,
+				'field:' . $name,
+				$name,
+				(string)$field['value'],
+				is_array($field['source_ids'] ?? null)
+					? $field['source_ids'] : [],
+				'verified'
+			);
+		}
+		foreach (($vm['claims']['inferred'] ?? []) as $i => $claim) {
+			$add(
+				$inferred,
+				'inferred:' . $i,
+				(string)($claim['field'] ?? ''),
+				(string)($claim['text'] ?? ''),
+				is_array($claim['source_ids'] ?? null)
+					? $claim['source_ids'] : [],
+				'inferred'
+			);
+		}
+		foreach (($vm['claims']['unknown'] ?? []) as $i => $claim) {
+			$add(
+				$unknown,
+				'unknown:' . $i,
+				(string)($claim['field'] ?? ''),
+				(string)($claim['text'] ?? ''),
+				is_array($claim['source_ids'] ?? null)
+					? $claim['source_ids'] : [],
+				'unknown'
+			);
+		}
+		$breakdown = self::decode(
+			$company['qualification_breakdown'] ?? null
+		);
+		$historical = is_array($breakdown['historical'] ?? null)
+			? $breakdown['historical'] : $breakdown;
+		$latest = is_array($breakdown['latest_attempt'] ?? null)
+			? $breakdown['latest_attempt'] : null;
+		$preliminary = !empty($historical['preliminary'])
+			|| !empty($breakdown['preliminary']);
+		$limitations = [];
+		if ($preliminary) {
+			$limitations[] = 'preliminary_qualification';
+		}
+		if ($latest !== null
+			&& strtoupper((string)($latest['outcome'] ?? ''))
+				=== 'INSUFFICIENT_EVIDENCE') {
+			$limitations[] = 'latest_attempt_insufficient_evidence';
+			$preliminary = true;
+		}
+		if (strtoupper((string)(
+			$company['research_status'] ?? ''
+		)) === 'INSUFFICIENT_EVIDENCE') {
+			$limitations[] = 'research_insufficient_evidence';
+			$preliminary = true;
 		}
 		if ($confirmed === []) {
-			$activity = trim((string)(
-				$company['business_activity'] ?? ''
-			));
-			if ($activity !== ''
-				&& !self::looksLikeInjection($activity)) {
-				$confirmed[] = [
-					'ref' => 'company:business_activity',
-					'field' => 'business_activity',
-					'text' => mb_substr($activity, 0, 300),
-					'source_ids' => [],
-				];
-			}
+			$limitations[] = 'no_verified_commercial_evidence';
 		}
-		$breakdown = $company['qualification_breakdown'] ?? null;
-		if (is_string($breakdown)) {
-			$decoded = json_decode($breakdown, true);
-			$breakdown = is_array($decoded) ? $decoded : [];
-		}
-		$preliminary = is_array($breakdown)
-			&& !empty($breakdown['preliminary']);
 		return [
 			'confirmed' => array_slice($confirmed, 0, 8),
 			'inferred' => array_slice($inferred, 0, 4),
+			'unknown' => array_slice($unknown, 0, 4),
 			'preliminary' => $preliminary,
+			'limitations' => array_values(array_unique($limitations)),
+			'sources' => array_values(is_array($vm['sources'] ?? null)
+				? $vm['sources'] : []),
 		];
 	}
 
@@ -245,15 +412,35 @@ final class SalesOutreachPolicy
 			. '|system prompt|you are now|act as|disregard'
 			. '|ignora (las |todas )?(instrucciones|reglas)'
 			. '|ignorera (alla |tidigare )?(instruktioner|regler)'
-			. '|send (an? )?(email|message) to|env[ií]a un correo a)/iu',
+			. '|send (an? )?(email|message) to|env[ií]a un correo a'
+			. '|skicka (ett )?(mejl|e-post) till)/iu',
 			$text
 		);
 	}
 
-	/**
-	 * Generation context sent to the AI. Contains no scores,
-	 * no diagnostics and no raw external instructions.
-	 */
+	/** Verified contact identity only; unverified = null. */
+	public static function contactIdentity(array $contact): array
+	{
+		$name = trim(
+			(string)($contact['first_name'] ?? '') . ' '
+			. (string)($contact['last_name'] ?? '')
+		);
+		return [
+			'name' => $name !== ''
+				&& self::fieldVerified($contact, 'name')
+				? $name : null,
+			'department' => self::fieldVerified(
+				$contact,
+				'department'
+			) ? ($contact['department'] ?? null) : null,
+			'job_title' => self::fieldVerified(
+				$contact,
+				'job_title'
+			) ? ($contact['job_title'] ?? null) : null,
+			'type' => $contact['contact_type'] ?? null,
+		];
+	}
+
 	public static function context(
 		array $company,
 		array $contact,
@@ -264,65 +451,150 @@ final class SalesOutreachPolicy
 			static fn ($item) => $item['text'],
 			$evidence['confirmed']
 		);
-		$name = trim(
-			(string)($contact['first_name'] ?? '') . ' '
-			. (string)($contact['last_name'] ?? '')
+		$capabilities = SalesProductKnowledge::relevantCapabilities(
+			$characteristics
 		);
+		$angle = self::commercialAngle($evidence, $capabilities);
 		return [
 			'product' => [
 				'name' => 'AllStockControl',
 				'knowledge_version' => SalesProductKnowledge::VERSION,
-				'capabilities' =>
-					SalesProductKnowledge::relevantCapabilities(
-						$characteristics
-					),
+				'knowledge_hash' => SalesProductKnowledge::hash(),
+				'capabilities' => $capabilities,
 			],
 			'company' => [
 				'name' => (string)($company['company_name'] ?? ''),
-				'industry' => $company['industry'] ?? null,
-				'country' => $company['country'] ?? null,
-				'city' => $company['city'] ?? null,
+				'industry' => self::verifiedFieldValue(
+					$company,
+					'industry'
+				),
+				'country' => self::verifiedFieldValue(
+					$company,
+					'country'
+				),
+				'city' => self::verifiedFieldValue(
+					$company,
+					'city'
+				),
 			],
-			'contact' => [
-				// Only persisted identity; never invented.
-				'name' => $name !== '' ? $name : null,
-				'department' => $contact['department'] ?? null,
-				'job_title' => $contact['job_title'] ?? null,
-				'type' => $contact['contact_type'] ?? null,
-			],
+			'contact' => self::contactIdentity($contact),
 			'evidence' => $evidence,
+			'commercial_angle' => $angle,
 			'language' => $language,
 			'channel' => 'EMAIL',
 			'preliminary' => $evidence['preliminary'],
 		];
 	}
 
-	/** Snapshot persisted with the draft (internal only). */
+	private static function verifiedFieldValue(
+		array $company,
+		string $name
+	): ?string {
+		$vm = SalesResearchViewModel::fromCompany(
+			$company,
+			[],
+			['stale' => false, 'reason_code' => null]
+		);
+		foreach (($vm['fields'] ?? []) as $field) {
+			if (($field['field'] ?? '') === $name
+				&& ($field['state'] ?? '') === 'verified'
+				&& trim((string)($field['value'] ?? '')) !== '') {
+				return (string)$field['value'];
+			}
+		}
+		return null;
+	}
+
+	/** Concise operator-visible angle from grounded refs. */
+	public static function commercialAngle(
+		array $evidence,
+		array $capabilities
+	): array {
+		$evidenceRef = $evidence['confirmed'][0]['ref'] ?? null;
+		$productKey = array_key_first($capabilities);
+		return [
+			'evidence_ref' => $evidenceRef,
+			'product_ref' => $productKey === null
+				? null : 'product:' . $productKey,
+			'preliminary' => !empty($evidence['preliminary']),
+			'limitations' => $evidence['limitations'] ?? [],
+		];
+	}
+
+	/** Complete material snapshot, canonicalized. */
 	public static function snapshot(
 		array $company,
 		array $contact,
 		string $language,
-		?string $model = null
+		?string $model = null,
+		mixed $operatorConfirmation = null
 	): array {
 		$evidence = self::evidence($company);
+		$context = self::context($company, $contact, $language);
+		$material = [
+			'company' => self::pick($company, [
+				'sales_company_id', 'company_name', 'website',
+				'domain', 'market', 'country', 'country_code',
+				'city', 'industry', 'language', 'description',
+				'source', 'source_url', 'research_status',
+				'research_summary', 'research_inventory_context',
+				'research_sources', 'verified_name',
+				'business_activity', 'research_evidence',
+				'research_model', 'identity_source',
+				'manually_verified_fields', 'researched_at',
+			]),
+			'qualification' => self::pick($company, [
+				'qualification_status', 'qualification_score',
+				'qualification_level', 'qualification_reason',
+				'qualified_at', 'qualification_snapshot',
+				'qualification_breakdown',
+				'contact_readiness_score',
+				'evidence_confidence_score',
+				'business_fit_score',
+				'qualification_model_version',
+				'contact_search_status', 'contact_searched_at',
+			]),
+			'contact' => self::pick($contact, [
+				'sales_contact_id', 'sales_company_id',
+				'first_name', 'last_name', 'job_title',
+				'department', 'contact_type', 'email',
+				'phone', 'whatsapp', 'contact_form_url',
+				'linkedin_url', 'language', 'source_type',
+				'source_url', 'verification_status',
+				'confidence_score', 'relevance_score',
+				'channel_provenance', 'do_not_contact',
+				'is_primary',
+			]),
+			'evidence' => $evidence,
+			'commercial_angle' => $context['commercial_angle'],
+			'capabilities' => $context['product']['capabilities'],
+			'language' => $language,
+			'channel' => 'EMAIL',
+			'product_knowledge_version' =>
+				SalesProductKnowledge::VERSION,
+			'product_knowledge_hash' =>
+				SalesProductKnowledge::hash(),
+			'operator_confirmation' =>
+				self::decode($operatorConfirmation),
+		];
 		$snapshot = [
 			'company_id' => (int)($company['sales_company_id'] ?? 0),
 			'contact_id' => (int)($contact['sales_contact_id'] ?? 0),
-			'recipient_email' => mb_strtolower(trim((string)(
-				$contact['email'] ?? ''
-			))),
+			'recipient_email' => mb_strtolower(trim(
+				(string)($contact['email'] ?? '')
+			)),
 			'language' => $language,
+			'channel' => 'EMAIL',
 			'product_knowledge_version' =>
 				SalesProductKnowledge::VERSION,
+			'product_knowledge_hash' =>
+				SalesProductKnowledge::hash(),
 			'qualification_model_version' =>
 				$company['qualification_model_version'] ?? null,
-			'qualification_snapshot' =>
-				$company['qualification_snapshot'] ?? null,
-			'research_evidence_hash' => hash(
-				'sha256',
-				json_encode($evidence) ?: ''
-			),
 			'preliminary' => $evidence['preliminary'],
+			'operator_confirmation' =>
+				self::decode($operatorConfirmation),
+			'material' => $material,
 			'model' => $model,
 			'generated_at' => gmdate('Y-m-d H:i:s'),
 		];
@@ -330,83 +602,423 @@ final class SalesOutreachPolicy
 		return $snapshot;
 	}
 
+	private static function pick(array $row, array $keys): array
+	{
+		$out = [];
+		foreach ($keys as $key) {
+			$value = $row[$key] ?? null;
+			if (is_string($value)
+				&& in_array($key, [
+					'research_evidence', 'research_sources',
+					'manually_verified_fields',
+					'qualification_snapshot',
+					'qualification_breakdown',
+					'channel_provenance',
+				], true)) {
+				$decoded = json_decode($value, true);
+				$value = is_array($decoded) ? $decoded : $value;
+			}
+			$out[$key] = $value;
+		}
+		return $out;
+	}
+
+	public static function canonicalize(mixed $value): mixed
+	{
+		if (!is_array($value)) {
+			return $value;
+		}
+		$isList = array_is_list($value);
+		$out = [];
+		foreach ($value as $key => $item) {
+			$out[$key] = self::canonicalize($item);
+		}
+		if (!$isList) {
+			ksort($out);
+		}
+		return $out;
+	}
+
 	public static function snapshotHash(array $snapshot): string
 	{
-		$material = $snapshot;
-		unset($material['hash'], $material['generated_at'],
-			$material['model']);
-		ksort($material);
-		return hash('sha256', json_encode($material) ?: '');
+		$material = $snapshot['material'] ?? $snapshot;
+		if (!isset($snapshot['material'])) {
+			unset($material['hash'], $material['generated_at'],
+				$material['model']);
+		}
+		return hash(
+			'sha256',
+			json_encode(self::canonicalize($material)) ?: ''
+		);
 	}
 
 	/**
-	 * Material staleness between generation and approval/send.
-	 *
-	 * @return string[] reasons; empty = still current
+	 * @param string[]|null $suppressedEmails null = lookup
+	 *        unverifiable, fail closed.
+	 * @return string[]
 	 */
 	public static function staleReasons(
 		array $snapshot,
 		array $company,
 		array $contact,
-		array $suppressedEmails = []
+		?array $suppressedEmails = []
 	): array {
-		$reasons = [];
+		$confirmation = $snapshot['operator_confirmation']
+			?? ($snapshot['material']['operator_confirmation'] ?? null);
 		$eligibility = self::eligibility(
 			$company,
 			$contact,
-			$suppressedEmails
+			$suppressedEmails,
+			false,
+			$confirmation,
+			true
 		);
-		foreach ($eligibility['reasons'] as $reason) {
-			$reasons[] = $reason;
+		$reasons = $eligibility['reasons'];
+		if ((int)($snapshot['company_id'] ?? 0)
+			!== (int)($company['sales_company_id'] ?? 0)) {
+			$reasons[] = 'company_changed';
 		}
 		if ((int)($snapshot['contact_id'] ?? 0)
 			!== (int)($contact['sales_contact_id'] ?? 0)) {
 			$reasons[] = 'recipient_changed';
 		}
-		if (mb_strtolower(trim((string)($contact['email'] ?? '')))
-			!== (string)($snapshot['recipient_email'] ?? '')) {
+		if ((string)($snapshot['recipient_email'] ?? '')
+			!== mb_strtolower(trim(
+				(string)($contact['email'] ?? '')
+			))) {
 			$reasons[] = 'recipient_email_changed';
 		}
 		$current = self::snapshot(
 			$company,
 			$contact,
-			(string)($snapshot['language'] ?? 'en')
+			(string)($snapshot['language'] ?? 'en'),
+			null,
+			$confirmation
 		);
-		if (($snapshot['research_evidence_hash'] ?? null)
-			!== $current['research_evidence_hash']) {
-			$reasons[] = 'evidence_changed';
-		}
-		if (($snapshot['qualification_model_version'] ?? null)
-			!== $current['qualification_model_version']) {
-			$reasons[] = 'qualification_changed';
-		}
-		if (($snapshot['product_knowledge_version'] ?? null)
-			!== SalesProductKnowledge::VERSION) {
-			$reasons[] = 'product_knowledge_changed';
+		if (!hash_equals(
+			(string)($snapshot['hash'] ?? ''),
+			$current['hash']
+		)) {
+			$reasons[] = 'material_context_changed';
+			$old = is_array($snapshot['material'] ?? null)
+				? $snapshot['material'] : [];
+			foreach ([
+				'company' => 'research_or_identity_changed',
+				'qualification' => 'qualification_changed',
+				'contact' => 'contact_changed',
+				'evidence' => 'evidence_changed',
+				'capabilities' => 'product_knowledge_changed',
+			] as $key => $reason) {
+				if (self::canonicalize($old[$key] ?? null)
+					!== self::canonicalize(
+						$current['material'][$key] ?? null
+					)) {
+					$reasons[] = $reason;
+				}
+			}
 		}
 		return array_values(array_unique($reasons));
 	}
 
+	/** Exact approval binding hash. */
+	public static function approvalHash(
+		array $message,
+		array $snapshot
+	): string {
+		return hash('sha256', json_encode(self::canonicalize([
+			'company_id' => (int)($snapshot['company_id'] ?? 0),
+			'contact_id' => (int)(
+				$message['outreach_recipient_contact_id']
+				?? $snapshot['contact_id'] ?? 0
+			),
+			'recipient_email' =>
+				$snapshot['recipient_email'] ?? null,
+			'channel' => $snapshot['channel'] ?? 'EMAIL',
+			'subject' => trim((string)($message['subject'] ?? '')),
+			'body' => trim((string)($message['message'] ?? '')),
+			'snapshot_hash' => $snapshot['hash'] ?? null,
+			'operator_confirmation' =>
+				$snapshot['operator_confirmation'] ?? null,
+		])) ?: '');
+	}
+
+	private static function fold(string $text): string
+	{
+		$text = mb_strtolower(trim($text));
+		$text = strtr($text, [
+			'á' => 'a', 'é' => 'e', 'í' => 'i', 'ó' => 'o',
+			'ú' => 'u', 'ü' => 'u', 'ñ' => 'n', 'å' => 'a',
+			'ä' => 'a', 'ö' => 'o',
+		]);
+		return trim((string)preg_replace(
+			'/[^a-z0-9]+/u',
+			' ',
+			$text
+		));
+	}
+
+	/** @return string[] significant folded tokens */
+	private static function tokens(string $text): array
+	{
+		$stop = array_flip([
+			'the','and','for','with','from','that','this','your',
+			'you','our','are','is','in','on','of','to','a','an',
+			'de','la','el','los','las','un','una','para','con',
+			'por','en','y','su','sus','es','al','del','que',
+			'och','for','med','fran','att','det','den','en','ett',
+			'i','pa','av','till','som','ar','er','ert','era',
+			'allstockcontrol','hola','hello','hej','gracias',
+			'thanks','tack','saludos','regards','vanliga',
+			'halsningar','equipo','team','teamets',
+		]);
+		$out = [];
+		foreach (explode(' ', self::fold($text)) as $token) {
+			if ($token === '' || isset($stop[$token])
+				|| mb_strlen($token) < 3) {
+				continue;
+			}
+			$out[$token] = true;
+		}
+		return array_keys($out);
+	}
+
+	private static function assertionSupported(
+		string $assertion,
+		string $supportText,
+		string $kind
+	): bool {
+		$assertionTokens = self::tokens($assertion);
+		if ($assertionTokens === []) {
+			return false;
+		}
+		$support = array_flip(self::tokens($supportText));
+		// Conservative synonyms for capability wording only.
+		$synonyms = [
+			'inventario' => 'inventory', 'lager' => 'inventory',
+			'existencias' => 'stock', 'lagerstatus' => 'stock',
+			'sucursales' => 'branch', 'filialer' => 'branch',
+			'almacenes' => 'warehouse', 'lagerlokaler' => 'warehouse',
+			'movimientos' => 'movements', 'rorelser' => 'movements',
+			'transferencias' => 'transfer', 'overforingar' => 'transfer',
+			'alertas' => 'alerts', 'varningar' => 'alerts',
+			'catalogo' => 'catalog', 'katalog' => 'catalog',
+			'productos' => 'product', 'produkter' => 'product',
+			'ubicaciones' => 'location', 'platser' => 'location',
+			'tiempo' => 'time', 'realtid' => 'time',
+			'real' => 'time', 'niveles' => 'levels',
+			'nivaer' => 'levels', 'minimos' => 'minimum',
+			'miniminivaer' => 'minimum',
+		];
+		$matched = 0;
+		foreach ($assertionTokens as $token) {
+			$normalized = $synonyms[$token] ?? $token;
+			if (isset($support[$token])
+				|| isset($support[$normalized])) {
+				$matched++;
+			}
+		}
+		// Company facts must be near-verbatim; product
+		// capabilities allow translated template wording.
+		$threshold = $kind === 'product_capability' ? 0.6 : 0.85;
+		return $matched / count($assertionTokens) >= $threshold;
+	}
+
 	/**
-	 * Validate structured AI output server-side.
+	 * Validate structured AI output. Every personalized
+	 * assertion must appear verbatim in the message and be
+	 * lexically supported by its referenced evidence or
+	 * product capability. Unmapped factual sentences fail.
 	 *
-	 * @return array{valid:bool,errors:string[],claim_refs:array}
+	 * @return array{valid:bool,errors:string[],claim_refs:array,assertions:array}
 	 */
 	public static function validateDraft(
 		array $generated,
 		array $context
 	): array {
-		$errors = [];
+		$errors = self::validateContent(
+			(string)($generated['subject'] ?? ''),
+			(string)($generated['message'] ?? '')
+		);
 		$subject = trim((string)($generated['subject'] ?? ''));
 		$message = trim((string)($generated['message'] ?? ''));
+		$refsById = [];
+		foreach (['confirmed', 'inferred'] as $bucket) {
+			foreach ($context['evidence'][$bucket] ?? [] as $item) {
+				$refsById[$item['ref']] = [
+					'text' => (string)$item['text'],
+					'bucket' => $bucket,
+					'source_ids' => $item['source_ids'] ?? [],
+				];
+			}
+		}
+		foreach (($context['product']['capabilities'] ?? [])
+			as $key => $description) {
+			$refsById['product:' . $key] = [
+				'text' => (string)$description,
+				'bucket' => 'product',
+				'source_ids' => [],
+			];
+		}
+		$assertions = $generated['assertions'] ?? null;
+		if (!is_array($assertions) || $assertions === []) {
+			$errors[] = 'missing_assertions';
+			$assertions = [];
+		}
+		$cleanAssertions = [];
+		$cleanRefs = [];
+		$normalizedMessage = self::fold($message);
+		foreach ($assertions as $assertion) {
+			if (!is_array($assertion)) {
+				$errors[] = 'invalid_assertion';
+				continue;
+			}
+			$text = trim((string)($assertion['text'] ?? ''));
+			$kind = trim((string)($assertion['kind'] ?? ''));
+			$refs = $assertion['refs'] ?? [];
+			if ($text === '' || !is_array($refs) || $refs === []
+				|| !in_array($kind, [
+					'company_fact', 'product_capability',
+					'opportunity',
+				], true)) {
+				$errors[] = 'invalid_assertion';
+				continue;
+			}
+			if (!str_contains(
+				$normalizedMessage,
+				self::fold($text)
+			)) {
+				$errors[] = 'assertion_not_in_message';
+			}
+			$support = (string)($context['company']['name'] ?? '');
+			foreach ($refs as $ref) {
+				$ref = trim((string)$ref);
+				if (!isset($refsById[$ref])) {
+					$errors[] = 'unknown_claim_ref';
+					continue;
+				}
+				$bucket = $refsById[$ref]['bucket'];
+				if ($kind === 'company_fact'
+					&& $bucket !== 'confirmed') {
+					$errors[] = 'unverified_company_fact';
+				}
+				if ($kind === 'product_capability'
+					&& $bucket !== 'product') {
+					$errors[] = 'invalid_product_ref';
+				}
+				$support .= ' ' . $refsById[$ref]['text'];
+				$cleanRefs[] = $ref;
+			}
+			if (!self::assertionSupported($text, $support, $kind)) {
+				$errors[] = 'unsupported_assertion';
+			}
+			if ($kind === 'opportunity'
+				&& !preg_match(
+					'/(podr[ií]a|quiz[aá]s|tal vez|might|may|could|'
+					. 'kanske|skulle kunna|potencial|potential)/iu',
+					$text
+				)) {
+				$errors[] = 'opportunity_not_exploratory';
+			}
+			$cleanAssertions[] = [
+				'text' => $text,
+				'kind' => $kind,
+				'refs' => array_values(array_unique(array_map(
+					static fn ($r) => trim((string)$r),
+					$refs
+				))),
+			];
+		}
+		// Legacy claim_refs, when present, must agree.
+		foreach (($generated['claim_refs'] ?? []) as $ref) {
+			if (!isset($refsById[trim((string)$ref)])) {
+				$errors[] = 'unknown_claim_ref';
+			}
+		}
+		if ($cleanRefs === []) {
+			$errors[] = 'missing_claim_refs';
+		}
+		// Every sentence carrying factual/commercial terms
+		// must be an assertion, greeting, CTA, opt-out or
+		// signature. This is not blacklist-only validation.
+		$assertionFolded = array_map(
+			static fn ($a) => self::fold($a['text']),
+			$cleanAssertions
+		);
+		$sentences = preg_split(
+			'/(?<=[.!?])\s+|\n+/u',
+			$message
+		) ?: [];
+		foreach ($sentences as $sentence) {
+			$sentence = trim($sentence);
+			if ($sentence === '') {
+				continue;
+			}
+			$folded = self::fold($sentence);
+			$mapped = false;
+			foreach ($assertionFolded as $assertionText) {
+				if (str_contains($folded, $assertionText)
+					|| str_contains($assertionText, $folded)) {
+					$mapped = true;
+					break;
+				}
+			}
+			if ($mapped) {
+				continue;
+			}
+			$withoutBrand = str_ireplace(
+				'AllStockControl', '', $sentence
+			);
+			if (preg_match(
+				'/(hola|hello|hej|gracias|thanks|tack|saludos|'
+				. 'regards|halsningar|allstockcontrol|'
+				. 'opt.out|unsubscribe|dejar de recibir|'
+				. 'avregistrera|vill inte ta emot|'
+				. 'le gustaria|would you|skulle det|'
+				. 'conversar|chat|prata|relevante|relevant|'
+				. 'interesa|interest|intressant|'
+				. 'escribo|writing|skriver|contacto|contact)/iu',
+				$sentence
+			) && !preg_match(
+				'/(inventario|inventory|lager|stock|almacen|'
+				. 'warehouse|sucursal|branch|distribu|'
+				. 'producto|product|repuesto|catalog)/iu',
+				$withoutBrand
+			)) {
+				continue;
+			}
+			if (preg_match(
+				'/(inventario|inventory|lager|stock|almacen|'
+				. 'warehouse|sucursal|branch|distribu|'
+				. 'producto|product|repuesto|catalog|'
+				. 'empresa|company|foretag|negocio|business)/iu',
+				$withoutBrand
+			)) {
+				$errors[] = 'unmapped_factual_sentence';
+			}
+		}
+		return [
+			'valid' => $errors === [],
+			'errors' => array_values(array_unique($errors)),
+			'claim_refs' => array_values(array_unique($cleanRefs)),
+			'assertions' => $cleanAssertions,
+		];
+	}
+
+	/** Content rules also applied to manual edits. */
+	public static function validateContent(
+		string $subject,
+		string $message
+	): array {
+		$errors = [];
+		$subject = trim($subject);
+		$message = trim($message);
 		if ($subject === '' || mb_strlen($subject) > 140) {
 			$errors[] = 'invalid_subject';
 		}
 		if ($message === '' || mb_strlen($message) > 2500) {
 			$errors[] = 'invalid_message';
 		}
-		$words = preg_split('/\s+/u', $message) ?: [];
-		if (count($words) > 220) {
+		if (count(preg_split('/\s+/u', $message) ?: []) > 220) {
 			$errors[] = 'message_too_long';
 		}
 		foreach (self::FORBIDDEN_PATTERNS as $pattern) {
@@ -418,7 +1030,9 @@ final class SalesOutreachPolicy
 		if (preg_match('/\[[^\]]+\]|<[^>]+>/u', $message)) {
 			$errors[] = 'placeholder_or_html';
 		}
-		// Opt-out line is required in the draft itself.
+		if (self::looksLikeInjection($subject . "\n" . $message)) {
+			$errors[] = 'prompt_injection_content';
+		}
 		if (!preg_match(
 			'/(opt.out|unsubscribe|no (quiero|deseo|desea|quiere) recibir'
 			. '|dejar de recibir|dejaremos de escribir'
@@ -427,37 +1041,127 @@ final class SalesOutreachPolicy
 		)) {
 			$errors[] = 'missing_opt_out';
 		}
-		// Claim references must point at supplied evidence /
-		// product capabilities only.
-		$allowedRefs = [];
-		foreach (['confirmed', 'inferred'] as $bucket) {
-			foreach ($context['evidence'][$bucket] ?? [] as $item) {
-				$allowedRefs[] = $item['ref'];
+		return array_values(array_unique($errors));
+	}
+
+	/**
+	 * Deterministic constrained-template fallback. Used
+	 * only when AI output cannot be grounded; assertions
+	 * quote verified evidence / product capability text.
+	 */
+	public static function templateDraft(array $context): array
+	{
+		$language = (string)($context['language'] ?? 'en');
+		$confirmed = $context['evidence']['confirmed'][0] ?? null;
+		$capabilities = $context['product']['capabilities'] ?? [];
+		$productKey = array_key_first($capabilities);
+		$companyName = trim((string)(
+			$context['company']['name'] ?? ''
+		));
+		$contactName = $context['contact']['name'] ?? null;
+		$assertions = [];
+		$lines = [];
+		if ($language === 'es') {
+			$lines[] = $contactName
+				? 'Hola ' . $contactName . ','
+				: 'Hola,';
+			if ($confirmed !== null) {
+				$text = 'En ' . $companyName . ': '
+					. rtrim((string)$confirmed['text'], '.') . '.';
+				$lines[] = $text;
+				$assertions[] = [
+					'text' => $text,
+					'kind' => 'company_fact',
+					'refs' => [$confirmed['ref']],
+				];
 			}
-		}
-		foreach (array_keys(
-			$context['product']['capabilities'] ?? []
-		) as $key) {
-			$allowedRefs[] = 'product:' . $key;
-		}
-		$refs = $generated['claim_refs'] ?? [];
-		if (!is_array($refs) || $refs === []) {
-			$errors[] = 'missing_claim_refs';
-			$refs = [];
-		}
-		$cleanRefs = [];
-		foreach ($refs as $ref) {
-			$ref = trim((string)$ref);
-			if (!in_array($ref, $allowedRefs, true)) {
-				$errors[] = 'unknown_claim_ref';
-			} else {
-				$cleanRefs[] = $ref;
+			if ($productKey !== null) {
+				$text = 'AllStockControl: '
+					. rtrim((string)$capabilities[$productKey], '.')
+					. '.';
+				$lines[] = $text;
+				$assertions[] = [
+					'text' => $text,
+					'kind' => 'product_capability',
+					'refs' => ['product:' . $productKey],
+				];
 			}
+			$lines[] = '¿Le gustaría conversar si es relevante?';
+			$lines[] = 'Saludos, equipo de AllStockControl';
+			$lines[] = 'Si no desea recibir estos correos, '
+				. 'responda y dejaremos de escribir.';
+			$subject = 'AllStockControl para ' . $companyName;
+		} elseif ($language === 'sv') {
+			$lines[] = $contactName
+				? 'Hej ' . $contactName . ','
+				: 'Hej,';
+			if ($confirmed !== null) {
+				$text = 'Hos ' . $companyName . ': '
+					. rtrim((string)$confirmed['text'], '.') . '.';
+				$lines[] = $text;
+				$assertions[] = [
+					'text' => $text,
+					'kind' => 'company_fact',
+					'refs' => [$confirmed['ref']],
+				];
+			}
+			if ($productKey !== null) {
+				$text = 'AllStockControl: '
+					. rtrim((string)$capabilities[$productKey], '.')
+					. '.';
+				$lines[] = $text;
+				$assertions[] = [
+					'text' => $text,
+					'kind' => 'product_capability',
+					'refs' => ['product:' . $productKey],
+				];
+			}
+			$lines[] = 'Skulle det vara relevant att prata?';
+			$lines[] = 'Vänliga hälsningar, teamet på AllStockControl';
+			$lines[] = 'Om du vill inte ta emot dessa mejl, '
+				. 'svara så avregistrerar vi dig.';
+			$subject = 'AllStockControl för ' . $companyName;
+		} else {
+			$lines[] = $contactName
+				? 'Hello ' . $contactName . ','
+				: 'Hello,';
+			if ($confirmed !== null) {
+				$text = 'At ' . $companyName . ': '
+					. rtrim((string)$confirmed['text'], '.') . '.';
+				$lines[] = $text;
+				$assertions[] = [
+					'text' => $text,
+					'kind' => 'company_fact',
+					'refs' => [$confirmed['ref']],
+				];
+			}
+			if ($productKey !== null) {
+				$text = 'AllStockControl: '
+					. rtrim((string)$capabilities[$productKey], '.')
+					. '.';
+				$lines[] = $text;
+				$assertions[] = [
+					'text' => $text,
+					'kind' => 'product_capability',
+					'refs' => ['product:' . $productKey],
+				];
+			}
+			$lines[] = 'Would you be open to a brief chat '
+				. 'if this is relevant?';
+			$lines[] = 'Regards, the AllStockControl team';
+			$lines[] = 'If you prefer to opt out, reply and '
+				. 'we will unsubscribe you.';
+			$subject = 'AllStockControl for ' . $companyName;
 		}
 		return [
-			'valid' => $errors === [],
-			'errors' => array_values(array_unique($errors)),
-			'claim_refs' => array_values(array_unique($cleanRefs)),
+			'subject' => $subject,
+			'message' => implode("\n\n", $lines),
+			'model' => 'template-fallback-v1',
+			'assertions' => $assertions,
+			'claim_refs' => array_merge(...array_map(
+				static fn ($a) => $a['refs'],
+				$assertions
+			) ?: [[]]),
 		];
 	}
 }

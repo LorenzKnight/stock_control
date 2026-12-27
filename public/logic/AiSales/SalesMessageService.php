@@ -22,6 +22,8 @@ class SalesMessageService
 
 	private SalesOperationalNotifier $notifier;
 
+	private $suppressionProvider;
+
 	public function __construct(
 		SalesMessageRepository $repository,
 		SalesConversationRepository $conversationRepository,
@@ -31,7 +33,8 @@ class SalesMessageService
 		?AiSalesAgentClient $aiSalesAgentClient = null,
 		?SalesEmailSender $emailSender = null,
 		?callable $adminAuthorizer = null,
-		?SalesOperationalNotifier $notifier = null
+		?SalesOperationalNotifier $notifier = null,
+		?callable $suppressionProvider = null
 	) {
 		$this->repository =
 			$repository;
@@ -71,6 +74,43 @@ class SalesMessageService
 
 		$this->notifier = $notifier
 			?? new SalesOperationalNotifier();
+		$this->suppressionProvider = $suppressionProvider;
+	}
+
+	public function setSuppressionProvider(
+		?callable $provider
+	): void {
+		$this->suppressionProvider = $provider;
+	}
+
+	/** Fail closed: lookup failure is never empty. */
+	private function suppressedEmails(): array
+	{
+		try {
+			$emails = $this->suppressionProvider !== null
+				? ($this->suppressionProvider)()
+				: (new SalesOutreachJobRepository())
+					->suppressedEmails();
+		} catch (\Throwable $e) {
+			throw new \RuntimeException(
+				'OUTREACH_STALE: suppression_unverifiable',
+				0,
+				$e
+			);
+		}
+		if (!is_array($emails)) {
+			throw new \RuntimeException(
+				'OUTREACH_STALE: suppression_unverifiable'
+			);
+		}
+		return $emails;
+	}
+
+	private function isInitialLike(array $message): bool
+	{
+		return ($message['outreach_kind'] ?? null) === 'INITIAL'
+			|| (empty($message['outreach_kind'])
+				&& empty($message['source_inbound_message_id']));
 	}
 
 	public function getMessagesByConversation(
@@ -192,7 +232,8 @@ class SalesMessageService
 
 	public function sendMessage(
 		int $salesMessageId,
-		string $expectedUpdatedAt
+		string $expectedUpdatedAt,
+		?array $operatorConfirmation = null
 	): array {
 		if ($salesMessageId <= 0) {
 			throw new \InvalidArgumentException(
@@ -239,8 +280,6 @@ class SalesMessageService
 				"Message must be approved before sending."
 			);
 		}
-
-		$this->assertOutreachCurrent($message);
 
 		$conversationId =
 			(int)($message["conversation_id"] ?? 0);
@@ -301,6 +340,11 @@ class SalesMessageService
 				"Sales email sender is required for EMAIL conversations."
 			);
 		}
+
+		$outreach = $this->assertOutreachCurrent(
+			$message,
+			$operatorConfirmation
+		);
 
 		$providerMessageId =
 			null;
@@ -391,6 +435,45 @@ class SalesMessageService
 				);
 			}
 
+
+			// Every send path, including legacy drafts and
+			// replies, rechecks suppression/restrictions.
+			$sendEligibility = SalesOutreachPolicy::eligibility(
+				['sales_company_id' => $leadCompanyId],
+				$contact,
+				$this->suppressedEmails(),
+				false,
+				$outreach['snapshot']['operator_confirmation']
+					?? $operatorConfirmation,
+				$this->isInitialLike($message)
+			);
+			$sendReasons = $sendEligibility['reasons'];
+			if (!$this->isInitialLike($message)
+				&& !empty($message['source_inbound_message_id'])) {
+				// A reply to a received inbound message has
+				// its email channel evidenced by that inbound
+				// message; suppression/restrictions still apply.
+				$sendReasons = array_values(array_diff(
+					$sendReasons,
+					['unverified_email_channel']
+				));
+			}
+			if ($sendReasons !== []) {
+				throw new \RuntimeException(
+					'OUTREACH_STALE: '
+					. implode(',', $sendReasons)
+				);
+			}
+			if ($this->isInitialLike($message)
+				&& (mb_strtolower($email) !== (string)(
+					$outreach['snapshot']['recipient_email'] ?? ''
+				) || $salesContactId !== (int)(
+					$outreach['snapshot']['contact_id'] ?? 0
+				))) {
+				throw new \RuntimeException(
+					'OUTREACH_STALE: smtp_recipient_mismatch'
+				);
+			}
 
 			$subject =
 				trim(
@@ -489,6 +572,29 @@ class SalesMessageService
 			// Atomic claim: only one concurrent request
 			// can send this approved message. No
 			// transaction is held during SMTP delivery.
+			// Recheck immediately before the protected
+			// claim/SMTP operation with fresh state.
+			$freshMessage = $this->repository
+				->findById($salesMessageId);
+			if ($freshMessage === null
+				|| (string)($freshMessage['updated_at'] ?? '')
+					!== $expectedUpdatedAt) {
+				throw new \RuntimeException(
+					'OUTREACH_STALE: message_changed'
+				);
+			}
+			$outreach = $this->assertOutreachCurrent(
+				$freshMessage,
+				$operatorConfirmation
+			);
+			if ($this->isInitialLike($freshMessage)
+				&& mb_strtolower($email) !== (string)(
+					$outreach['snapshot']['recipient_email'] ?? ''
+				)) {
+				throw new \RuntimeException(
+					'OUTREACH_STALE: smtp_recipient_mismatch'
+				);
+			}
 			$claimToken = bin2hex(random_bytes(16));
 
 			// Generate and persist the Message-ID with
@@ -512,7 +618,12 @@ class SalesMessageService
 					$expectedUpdatedAt,
 					$providerMessageId,
 					$inReplyTo,
-					$references
+					$references,
+					$this->isInitialLike($message)
+						? (string)($message[
+							'outreach_approved_hash'
+						] ?? '')
+						: null
 				)
 			) {
 				$sourceId = (int)($message[
@@ -1035,7 +1146,11 @@ class SalesMessageService
 		int $conversationId,
 		?int $timeout = null,
 		?string $operatorLanguage = null,
-		array $suppressedEmails = []
+		?array $suppressedEmails = null,
+		?array $operatorConfirmation = null,
+		?array $fence = null,
+		?int $expectedContactId = null,
+		?int $expectedCompanyId = null
 	): array {
 		if ($conversationId <= 0) {
 			throw new \InvalidArgumentException(
@@ -1166,6 +1281,41 @@ class SalesMessageService
 		}
 
 
+		if (($expectedContactId !== null
+				&& $expectedContactId !== $salesContactId)
+			|| ($expectedCompanyId !== null
+				&& $expectedCompanyId !== $salesCompanyId)
+			|| strtoupper((string)(
+				$conversation['channel'] ?? 'EMAIL'
+			)) !== 'EMAIL') {
+			throw new DraftGenerationDefinitiveException(
+				'OUTREACH_IDENTITY_MISMATCH'
+			);
+		}
+		$scopeExisting = $this->repository
+			->findInitialOutreachScope(
+				$salesCompanyId,
+				$salesContactId
+			);
+		if ($scopeExisting !== null) {
+			return [
+				'sales_message_id' => (int)(
+					$scopeExisting['sales_message_id'] ?? 0
+				),
+				'conversation_id' => (int)(
+					$scopeExisting['conversation_id']
+					?? $conversationId
+				),
+				'sales_lead_id' => $salesLeadId,
+				'status' => (string)(
+					$scopeExisting['status']
+					?? 'PENDING_APPROVAL'
+				),
+				'ai_model' => $scopeExisting['ai_model'] ?? null,
+				'created' => false,
+			];
+		}
+
 		/*
 		 * Prevent duplicate initial outreach.
 		 */
@@ -1232,7 +1382,12 @@ class SalesMessageService
 
 
 		$eligibility = SalesOutreachPolicy::eligibility(
-			$company, $contact, $suppressedEmails
+			$company,
+			$contact,
+			$suppressedEmails ?? $this->suppressedEmails(),
+			false,
+			$operatorConfirmation,
+			true
 		);
 		if (!$eligibility['eligible']) {
 			throw new DraftGenerationDefinitiveException(
@@ -1257,6 +1412,16 @@ class SalesMessageService
 			$generatedOutreach, $context
 		);
 		if (!$validation['valid']) {
+			// Conservative constrained-template fallback:
+			// never persist ungrounded AI assertions.
+			$generatedOutreach = SalesOutreachPolicy::templateDraft(
+				$context
+			);
+			$validation = SalesOutreachPolicy::validateDraft(
+				$generatedOutreach, $context
+			);
+		}
+		if (!$validation['valid']) {
 			throw new DraftGenerationDefinitiveException(
 				'OUTREACH_INVALID_DRAFT: '
 				. implode(',', $validation['errors'])
@@ -1264,7 +1429,8 @@ class SalesMessageService
 		}
 		$snapshot = SalesOutreachPolicy::snapshot(
 			$company, $contact, $language,
-			$generatedOutreach['model'] ?? null
+			$generatedOutreach['model'] ?? null,
+			$operatorConfirmation
 		);
 
 		$now =
@@ -1273,9 +1439,7 @@ class SalesMessageService
 			);
 
 
-		$salesMessageId =
-			$this->repository
-				->createAiDraft([
+		$draftData = [
 					"conversation_id" =>
 						$conversationId,
 
@@ -1314,10 +1478,27 @@ class SalesMessageService
 				"outreach_product_knowledge_version" =>
 					SalesProductKnowledge::VERSION,
 				"outreach_snapshot_hash" => $snapshot['hash'],
+				"outreach_company_id" => $salesCompanyId,
+				"outreach_channel" => "EMAIL",
+				"outreach_assertions" =>
+					json_encode($validation['assertions']),
+				"outreach_approved_hash" => null,
 
 				"updated_at" =>
 						$now
-				]);
+			];
+		$salesMessageId = $fence !== null
+			? $this->repository->createOutreachDraftFenced(
+				$draftData,
+				(int)($fence['job_id'] ?? 0),
+				(string)($fence['claim_token'] ?? '')
+			)
+			: $this->repository->createAiDraft($draftData);
+		if ($salesMessageId === null || $salesMessageId <= 0) {
+			throw new DraftGenerationDefinitiveException(
+				'OUTREACH_JOB_FENCED'
+			);
+		}
 
 
 		$this->conversationRepository
@@ -2080,64 +2261,206 @@ class SalesMessageService
     }
 
 
-	private function assertOutreachCurrent(array $message): void
+	private function outreachContext(array $message): array
 	{
-		if (($message['outreach_kind'] ?? null) !== 'INITIAL') {
-			return;
-		}
-		$snapshot = $message['outreach_snapshot'] ?? null;
-		if (is_string($snapshot)) {
-			$decoded = json_decode($snapshot, true);
-			$snapshot = is_array($decoded) ? $decoded : null;
-		}
-		if (!is_array($snapshot)) {
+		$conversation = $this->conversationRepository
+			->findById((int)($message['conversation_id'] ?? 0));
+		if ($conversation === null) {
 			throw new \RuntimeException(
-				'OUTREACH_STALE: missing_snapshot'
+				'OUTREACH_STALE: conversation_missing'
 			);
 		}
-		$conversation = $this->conversationRepository
-			->findById((int)$message['conversation_id']);
-		$lead = $conversation === null ? null
-			: $this->leadRepository->findById(
-				(int)($conversation['sales_lead_id'] ?? 0));
+		$lead = $this->leadRepository->findById(
+			(int)($conversation['sales_lead_id'] ?? 0)
+		);
+		if ($lead === null) {
+			throw new \RuntimeException(
+				'OUTREACH_STALE: lead_missing'
+			);
+		}
 		$this->companyRepository ??=
 			new SalesCompanyRepository();
 		$this->contactRepository ??=
 			new SalesContactRepository();
-		$company = $lead === null ? null
-			: $this->companyRepository->findById(
-				(int)($lead['sales_company_id'] ?? 0));
-		$contact = $this->contactRepository->findById(
-			(int)($message['outreach_recipient_contact_id']
-				?? $conversation['sales_contact_id'] ?? 0));
+		$company = $this->companyRepository->findById(
+			(int)($lead['sales_company_id'] ?? 0)
+		);
+		$contactId = (int)(
+			$message['outreach_recipient_contact_id']
+			?? $conversation['sales_contact_id']
+			?? $lead['primary_contact_id'] ?? 0
+		);
+		$contact = $contactId > 0
+			? $this->contactRepository->findById($contactId)
+			: null;
 		if ($company === null || $contact === null) {
 			throw new \RuntimeException(
 				'OUTREACH_STALE: recipient_missing'
 			);
 		}
-		try {
-			$suppressed = (new SalesOutreachJobRepository())
-				->suppressedEmails();
-		} catch (\Throwable $e) {
-			$suppressed = [];
+		if (strtoupper((string)(
+			$conversation['channel'] ?? 'EMAIL'
+		)) !== 'EMAIL') {
+			throw new \RuntimeException(
+				'OUTREACH_STALE: channel_changed'
+			);
+		}
+		return [$conversation, $lead, $company, $contact];
+	}
+
+	/**
+	 * Fail-closed currentness for approve/send. Initial
+	 * and legacy no-kind/no-source drafts require a
+	 * complete snapshot (or explicit legacy confirmation
+	 * at approval) and exact approval binding. Replies
+	 * still recheck suppression/restrictions at send.
+	 *
+	 * @return array{snapshot:array,approval_hash:?string,company:array,contact:array}
+	 */
+	private function assertOutreachCurrent(
+		array $message,
+		?array $operatorConfirmation = null
+	): array {
+		if (!$this->isInitialLike($message)) {
+			return [
+				'snapshot' => [],
+				'approval_hash' => null,
+				'company' => [],
+				'contact' => [],
+			];
+		}
+		[, , $company, $contact] =
+			$this->outreachContext($message);
+		$snapshot = $message['outreach_snapshot'] ?? null;
+		if (is_string($snapshot)) {
+			$decoded = json_decode($snapshot, true);
+			$snapshot = is_array($decoded) ? $decoded : null;
+		}
+		$contentErrors = SalesOutreachPolicy::validateContent(
+			(string)($message['subject'] ?? ''),
+			(string)($message['message'] ?? '')
+		);
+		if ($contentErrors !== []) {
+			throw new \RuntimeException(
+				'OUTREACH_STALE: invalid_content:'
+				. implode(',', $contentErrors)
+			);
+		}
+		if (!is_array($snapshot)
+			|| empty($snapshot['material'])) {
+			// Legacy initial draft: only an explicit,
+			// auditable confirmation at approval can bind
+			// it to a fresh complete snapshot. Sending an
+			// already-approved legacy draft without that
+			// binding is blocked for re-approval.
+			if (($message['status'] ?? '') !== 'PENDING_APPROVAL'
+				|| $operatorConfirmation === null) {
+				throw new \RuntimeException(
+					'OUTREACH_STALE: missing_snapshot'
+				);
+			}
+			$language = SalesOutreachPolicy::language(
+				$message['outreach_language'] ?? null,
+				$contact,
+				$company
+			);
+			$snapshot = SalesOutreachPolicy::snapshot(
+				$company,
+				$contact,
+				$language,
+				$message['ai_model'] ?? null,
+				$operatorConfirmation
+			);
+		} elseif ($operatorConfirmation !== null
+			&& ($message['status'] ?? '') === 'PENDING_APPROVAL'
+			&& SalesOutreachPolicy::confirmationValid(
+				$operatorConfirmation,
+				$company,
+				$contact
+			)) {
+			// A fresh explicit confirmation at approval
+			// replaces the generation confirmation only
+			// when every other material input is current;
+			// staleReasons below uses the stored snapshot,
+			// so verify with the stored one first.
+			$reasons = SalesOutreachPolicy::staleReasons(
+				$snapshot,
+				$company,
+				$contact,
+				$this->suppressedEmails()
+			);
+			$reasons = array_values(array_diff($reasons, [
+				'operator_confirmation_required',
+				'material_context_changed',
+			]));
+			if ($reasons !== []) {
+				throw new \RuntimeException(
+					'OUTREACH_STALE: ' . implode(',', $reasons)
+				);
+			}
+			$snapshot = SalesOutreachPolicy::snapshot(
+				$company,
+				$contact,
+				(string)($snapshot['language'] ?? 'en'),
+				$snapshot['model'] ?? null,
+				$operatorConfirmation
+			);
+			return [
+				'snapshot' => $snapshot,
+				'approval_hash' =>
+					SalesOutreachPolicy::approvalHash(
+						$message,
+						$snapshot
+					),
+				'company' => $company,
+				'contact' => $contact,
+			];
 		}
 		$reasons = SalesOutreachPolicy::staleReasons(
-			$snapshot, $company, $contact, $suppressed
+			$snapshot,
+			$company,
+			$contact,
+			$this->suppressedEmails()
 		);
 		if ($reasons !== []) {
 			throw new \RuntimeException(
 				'OUTREACH_STALE: ' . implode(',', $reasons)
 			);
 		}
+		$approvalHash = SalesOutreachPolicy::approvalHash(
+			$message,
+			$snapshot
+		);
+		if (($message['status'] ?? '') === 'APPROVED') {
+			$stored = (string)(
+				$message['outreach_approved_hash'] ?? ''
+			);
+			if ($stored === ''
+				|| !hash_equals($stored, $approvalHash)) {
+				throw new \RuntimeException(
+					'OUTREACH_STALE: approval_binding_mismatch'
+				);
+			}
+		}
+		return [
+			'snapshot' => $snapshot,
+			'approval_hash' => $approvalHash,
+			'company' => $company,
+			'contact' => $contact,
+		];
 	}
 
-	/** Explicit regeneration of an initial outreach draft.
-	 * Manual edits are replaced only on this explicit action;
-	 * approval is invalidated by replaceOutreachDraft. */
+	/**
+	 * Async regeneration worker entry. Manual edits are
+	 * preserved until fenced persistence succeeds; a late
+	 * worker cannot overwrite edits/approval/newer draft.
+	 */
 	public function regenerateInitialOutreach(
 		int $salesMessageId,
 		string $expectedUpdatedAt,
-		array $suppressedEmails = []
+		?array $suppressedEmails = null,
+		?array $operatorConfirmation = null,
+		?array $fence = null
 	): bool {
 		$draft = $this->repository->findById($salesMessageId);
 		if ($draft === null
@@ -2149,27 +2472,35 @@ class SalesMessageService
 				!== $expectedUpdatedAt) {
 			return false;
 		}
-		$conversationId = (int)$draft['conversation_id'];
-		$conversation = $this->conversationRepository
-			->findById($conversationId);
-		$lead = $conversation === null ? null
-			: $this->leadRepository->findById(
-				(int)($conversation['sales_lead_id'] ?? 0));
-		$this->companyRepository ??=
-			new SalesCompanyRepository();
-		$this->contactRepository ??=
-			new SalesContactRepository();
-		$company = $lead === null ? null
-			: $this->companyRepository->findById(
-				(int)($lead['sales_company_id'] ?? 0));
-		$contact = $this->contactRepository->findById(
-			(int)($draft['outreach_recipient_contact_id']
-				?? $conversation['sales_contact_id'] ?? 0));
-		if ($company === null || $contact === null) {
-			return false;
+		[$conversation, $lead, $company, $contact] =
+			$this->outreachContext($draft);
+		if ($fence !== null
+			&& ((int)($fence['company_id'] ?? 0)
+				!== (int)$company['sales_company_id']
+			|| (int)($fence['conversation_id'] ?? 0)
+				!== (int)$conversation['conversation_id']
+			|| (int)($fence['contact_id'] ?? 0)
+				!== (int)$contact['sales_contact_id']
+			|| (int)($fence['target_message_id'] ?? 0)
+				!== $salesMessageId)) {
+			throw new DraftGenerationDefinitiveException(
+				'OUTREACH_IDENTITY_MISMATCH'
+			);
 		}
+		$snapshot = $draft['outreach_snapshot'] ?? null;
+		if (is_string($snapshot)) {
+			$decoded = json_decode($snapshot, true);
+			$snapshot = is_array($decoded) ? $decoded : [];
+		}
+		$confirmation = $operatorConfirmation
+			?? ($snapshot['operator_confirmation'] ?? null);
 		$eligibility = SalesOutreachPolicy::eligibility(
-			$company, $contact, $suppressedEmails
+			$company,
+			$contact,
+			$suppressedEmails ?? $this->suppressedEmails(),
+			false,
+			$confirmation,
+			true
 		);
 		if (!$eligibility['eligible']) {
 			throw new DraftGenerationDefinitiveException(
@@ -2191,30 +2522,56 @@ class SalesMessageService
 			$generated, $context
 		);
 		if (!$validation['valid']) {
+			$generated = SalesOutreachPolicy::templateDraft(
+				$context
+			);
+			$validation = SalesOutreachPolicy::validateDraft(
+				$generated, $context
+			);
+		}
+		if (!$validation['valid']) {
 			throw new DraftGenerationDefinitiveException(
 				'OUTREACH_INVALID_DRAFT: '
 				. implode(',', $validation['errors'])
 			);
 		}
-		$snapshot = SalesOutreachPolicy::snapshot(
+		$newSnapshot = SalesOutreachPolicy::snapshot(
 			$company, $contact, $language,
-			$generated['model'] ?? null
+			$generated['model'] ?? null,
+			$confirmation
 		);
+		if ($fence !== null) {
+			return $this->repository
+				->replaceOutreachDraftFenced(
+					$salesMessageId,
+					(string)($generated['subject'] ?? ''),
+					(string)$generated['message'],
+					$expectedUpdatedAt,
+					$newSnapshot,
+					$validation['claim_refs'],
+					$generated['model'] ?? null,
+					$validation['assertions'],
+					(int)($fence['job_id'] ?? 0),
+					(string)($fence['claim_token'] ?? '')
+				);
+		}
 		return $this->repository->replaceOutreachDraft(
 			$salesMessageId,
 			(string)($generated['subject'] ?? ''),
 			(string)$generated['message'],
 			$expectedUpdatedAt,
-			$snapshot,
+			$newSnapshot,
 			$validation['claim_refs'],
-			$generated['model'] ?? null
+			$generated['model'] ?? null,
+			$validation['assertions']
 		);
 	}
 
     public function approveMessage(
 		int $salesMessageId,
 		int $approvedByUserId,
-		string $expectedUpdatedAt
+		string $expectedUpdatedAt,
+		?array $operatorConfirmation = null
 	): void {
 		if ($salesMessageId <= 0) {
 			throw new \InvalidArgumentException(
@@ -2257,11 +2614,15 @@ class SalesMessageService
 			);
 		}
 
-		$this->assertOutreachCurrent($message);
+		$outreach = $this->assertOutreachCurrent(
+			$message,
+			$operatorConfirmation
+		);
 		$this->repository->approve(
 			$salesMessageId,
 			$approvedByUserId,
-			$expectedUpdatedAt
+			$expectedUpdatedAt,
+			$outreach['approval_hash']
 		);
 	}
 	public function regenerateDraft(
