@@ -382,9 +382,14 @@ class SalesOutreachJobRepository
 		$conn = $this->connection();
 		if (pg_transaction_status($conn) !== PGSQL_TRANSACTION_IDLE || !pg_query($conn,'BEGIN')) return false;
 		try {
-			// Same recipient lock as claimForSend: suppression
-			// and final send gate cannot interleave.
-			pg_query_params($conn,"SELECT pg_advisory_xact_lock(6958, hashtext($1))",[$email]);
+			// Same recipient lock (6958) as claimForSend
+			// and approve, taken alone here, which fits
+			// the global order 6954 -> 6958 -> 6955:
+			// suppression and the final send gate cannot
+			// interleave. A failed acquisition must not
+			// fall through to the insert unserialized.
+			$recipientLock = pg_query_params($conn,"SELECT pg_advisory_xact_lock(6958, hashtext($1))",[$email]);
+			if ($recipientLock === false) throw new \RuntimeException('suppress lock failed');
 			$result = pg_query_params($conn,"INSERT INTO sales_contact_suppressions (email, reason, sales_company_id, sales_contact_id, created_by) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (lower(email)) DO UPDATE SET reason=EXCLUDED.reason, sales_company_id=COALESCE(EXCLUDED.sales_company_id,sales_contact_suppressions.sales_company_id), sales_contact_id=COALESCE(EXCLUDED.sales_contact_id,sales_contact_suppressions.sales_contact_id), created_by=COALESCE(EXCLUDED.created_by,sales_contact_suppressions.created_by)",[$email,$reason,$companyId,$contactId,$userId]);
 			if ($result === false) throw new \RuntimeException('suppress failed');
 			if ($contactId !== null && $contactId > 0) {

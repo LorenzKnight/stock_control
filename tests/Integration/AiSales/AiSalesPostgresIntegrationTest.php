@@ -9777,4 +9777,432 @@ WORKER
 		$this->assertTrue($jobs->suppressEmail('atomic@example.com','OPT_OUT',$companyId,$contactId,$userId));
 		$this->assertFalse($messages->claimForSend($messageId,'tok',(string)$reloaded['updated_at'],null,null,null,str_repeat('b',64),'atomic@example.com'));
 	}
+
+	/**
+	 * Regression: approve() used to take the conversation
+	 * lock (6955) before the recipient lock (6958), while
+	 * claimForSend() takes 6954 -> 6958 -> 6955. With the
+	 * recipient lock held by a third session, a claim
+	 * queued first on 6958 and an approval queued second
+	 * deadlocked under the old order (approval held 6955
+	 * while waiting for 6958; the claim then held 6958
+	 * while waiting for 6955). The global order is now
+	 * 6954 -> 6958 -> 6955 everywhere, so an approval
+	 * waiting on 6958 must not yet hold 6955, and both
+	 * orders plus suppression-first must complete.
+	 */
+	public function testApproveClaimSuppressionLockOrdering(): void
+	{
+		$config = self::validateTestDatabaseConfig([
+			'AI_SALES_PG_TESTS' => getenv('AI_SALES_PG_TESTS'),
+			'AI_SALES_PG_HOST' => getenv('AI_SALES_PG_HOST'),
+			'AI_SALES_PG_PORT' => getenv('AI_SALES_PG_PORT'),
+			'AI_SALES_PG_DB' => getenv('AI_SALES_PG_DB'),
+			'AI_SALES_PG_USER' => getenv('AI_SALES_PG_USER'),
+			'AI_SALES_PG_PASSWORD' =>
+				getenv('AI_SALES_PG_PASSWORD'),
+		]);
+		$dsn = 'host=' . self::escapeConnectionValue($config['host'])
+			. ' port=' . self::escapeConnectionValue($config['port'])
+			. ' dbname=' . self::escapeConnectionValue($config['dbname'])
+			. ' user=' . self::escapeConnectionValue($config['user'])
+			. ' password=' . self::escapeConnectionValue($config['password'])
+			. ' connect_timeout=5';
+		$root = dirname(__DIR__, 3);
+		$workerCode = str_replace(
+			'__ROOT__',
+			var_export($root, true),
+			<<<'WORKER'
+<?php
+require __ROOT__ . '/vendor/autoload.php';
+require __ROOT__ . '/public/logic/global_arrays.php';
+require __ROOT__ . '/public/inc/functions.php';
+$GLOBALS['sql'] = pg_connect(getenv('LOCK_DSN'), PGSQL_CONNECT_FORCE_NEW);
+if (!$GLOBALS['sql']) { fwrite(STDERR, "connect failed\n"); exit(2); }
+$db = pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT current_database()'), 0, 0);
+if ($db !== 'allstockcontrol_test') { fwrite(STDERR, "wrong db\n"); exit(2); }
+pg_query($GLOBALS['sql'], "SET statement_timeout = '25s'");
+pg_query($GLOBALS['sql'], "SET lock_timeout = '20s'");
+file_put_contents(getenv('LOCK_PID_FILE'), (string)pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT pg_backend_pid()'), 0, 0));
+try {
+	$mode = getenv('LOCK_MODE');
+	if ($mode === 'approve') {
+		$snapshot = json_decode((string)getenv('LOCK_SNAPSHOT'), true);
+		try {
+			(new App\AiSales\SalesMessageRepository())->approve(
+				(int)getenv('LOCK_APPROVE_ID'),
+				(int)getenv('LOCK_USER_ID'),
+				'2026-12-27 10:00:00',
+				str_repeat('b', 64),
+				$snapshot
+			);
+			echo 'APPROVED';
+		} catch (RuntimeException $e) {
+			if (str_contains($e->getMessage(), 'suppressed_opt_out')) {
+				echo 'SUPPRESSED';
+			} else {
+				throw $e;
+			}
+		}
+	} elseif ($mode === 'claim') {
+		$repository = new App\AiSales\SalesMessageRepository();
+		try {
+			echo $repository->claimForSend(
+				(int)getenv('LOCK_CLAIM_ID'),
+				'lock-order-token',
+				'2026-12-27 10:00:00',
+				null, null, null,
+				str_repeat('b', 64),
+				(string)getenv('LOCK_EMAIL')
+			) ? 'CLAIMED' : 'REJECTED';
+		} finally {
+			$repository->releaseSendLock((int)getenv('LOCK_CLAIM_ID'));
+		}
+	} else {
+		$jobs = new App\AiSales\SalesOutreachJobRepository($GLOBALS['sql']);
+		echo $jobs->suppressEmail(
+			(string)getenv('LOCK_EMAIL'), 'OPT_OUT',
+			(int)getenv('LOCK_COMPANY_ID'),
+			(int)getenv('LOCK_CONTACT_ID'),
+			(int)getenv('LOCK_USER_ID')
+		) ? 'SUPPRESSED_OK' : 'SUPPRESS_FAILED';
+	}
+} catch (Throwable $e) {
+	fwrite(STDERR, get_class($e) . ': ' . $e->getMessage() . "\n");
+	exit(3);
+}
+WORKER
+		);
+		$worker = tempnam(sys_get_temp_dir(), 'lockworker-');
+		$this->assertNotFalse($worker);
+		$this->assertNotFalse(file_put_contents($worker, $workerCode));
+
+		$lockCount = function (string $sql, array $params): int {
+			$result = pg_query_params(self::$connection, $sql, $params);
+			$this->assertNotFalse($result, pg_last_error(self::$connection));
+			return (int)pg_fetch_result($result, 0, 0);
+		};
+		// Advisory locks with a two-integer key appear in
+		// pg_locks as classid=namespace, objid=key (oid),
+		// objsubid=2.
+		$advisory = static fn (bool $granted): string =>
+			'SELECT COUNT(*) FROM pg_locks WHERE locktype = \'advisory\' '
+			. 'AND classid = $1 AND objid = $2 AND objsubid = 2 '
+			. 'AND database = (SELECT oid FROM pg_database '
+			. 'WHERE datname = current_database()) AND pid = $3 '
+			. 'AND granted = ' . ($granted ? 'TRUE' : 'FALSE');
+
+		foreach (['claim-first', 'approve-first', 'suppress-first'] as $scenarioIndex => $scenario) {
+			// Explicit high ids: identities restart every
+			// test, and an earlier test may still hold a
+			// session advisory lock on a low message id.
+			$idBase = 910000 + $scenarioIndex * 100;
+			$email = 'lockorder-' . $scenario . '@example.com';
+			$userId = $this->insertReturningId(
+				"INSERT INTO users (name) VALUES ('Admin') RETURNING user_id"
+			);
+			$companyId = $this->insertReturningId(
+				"INSERT INTO sales_companies (company_name) VALUES ('Lock Co') RETURNING sales_company_id"
+			);
+			$contactId = $this->insertReturningId(
+				'INSERT INTO sales_contacts (sales_company_id,email,is_primary) VALUES ('
+				. $companyId . ",'" . $email . "',TRUE) RETURNING sales_contact_id"
+			);
+			$leadId = $this->insertReturningId(
+				'INSERT INTO sales_leads (sales_company_id,primary_contact_id) VALUES ('
+				. $companyId . ',' . $contactId . ') RETURNING sales_lead_id'
+			);
+			$conversationId = $this->insertReturningId(
+				'INSERT INTO sales_conversations (conversation_id,sales_lead_id,sales_contact_id,channel) VALUES ('
+				. $idBase . ',' . $leadId . ',' . $contactId . ",'EMAIL') RETURNING conversation_id"
+			);
+			$approveId = $this->insertReturningId(
+				'INSERT INTO sales_messages (sales_message_id,conversation_id,direction,sender_type,subject,message,status,outreach_kind,updated_at) VALUES ('
+				. ($idBase + 1) . ',' . $conversationId . ",'OUTBOUND','AI','Subject','Hello. Reply to opt out.','PENDING_APPROVAL','INITIAL','2026-12-27 10:00:00') RETURNING sales_message_id"
+			);
+			$claimId = $this->insertReturningId(
+				'INSERT INTO sales_messages (sales_message_id,conversation_id,direction,sender_type,subject,message,status,approved,outreach_approved_hash,updated_at) VALUES ('
+				. ($idBase + 2) . ',' . $conversationId . ",'OUTBOUND','AI','Subject','Hello. Reply to opt out.','APPROVED',TRUE,'"
+				. str_repeat('b', 64) . "','2026-12-27 10:00:00') RETURNING sales_message_id"
+			);
+			$snapshot = [
+				'company_id' => $companyId,
+				'contact_id' => $contactId,
+				'recipient_email' => $email,
+				'channel' => 'EMAIL',
+				'language' => 'en',
+				'product_knowledge_version' => 'product-v1',
+				'hash' => str_repeat('a', 64),
+				'operator_confirmation' => [
+					'version' => 'eligibility-v1', 'confirmed' => true,
+				],
+				'material' => ['x' => 1],
+			];
+			$recipientObjid = (int)pg_fetch_result(pg_query_params(
+				self::$connection,
+				'SELECT (hashtext($1)::bigint + 4294967296) % 4294967296',
+				[$email]
+			), 0, 0);
+
+			$holder = self::connect();
+			$processes = [];
+			$holderLocked = false;
+			try {
+				// Third session holds the recipient lock so
+				// both real methods queue on 6958 in a
+				// controlled order.
+				$held = pg_query_params(
+					$holder,
+					'SELECT pg_advisory_lock(6958, hashtext($1))',
+					[$email]
+				);
+				$this->assertNotFalse($held);
+				$holderLocked = true;
+
+				$spawn = function (string $mode) use (
+					$worker, $dsn, $approveId, $claimId, $userId,
+					$companyId, $contactId, $email, $snapshot,
+					&$processes
+				): void {
+					// A pid file from a previous scenario
+					// would identify the wrong backend.
+					@unlink($worker . '-' . $mode . '.pid');
+					$outFile = tempnam(sys_get_temp_dir(), 'lockout-');
+					$errFile = tempnam(sys_get_temp_dir(), 'lockerr-');
+					$this->assertNotFalse($outFile);
+					$this->assertNotFalse($errFile);
+					$env = array_merge(getenv() ?: [], [
+						'LOCK_DSN' => $dsn,
+						'LOCK_MODE' => $mode,
+						'LOCK_PID_FILE' => $worker . '-' . $mode . '.pid',
+						'LOCK_APPROVE_ID' => (string)$approveId,
+						'LOCK_CLAIM_ID' => (string)$claimId,
+						'LOCK_USER_ID' => (string)$userId,
+						'LOCK_COMPANY_ID' => (string)$companyId,
+						'LOCK_CONTACT_ID' => (string)$contactId,
+						'LOCK_EMAIL' => $email,
+						'LOCK_SNAPSHOT' => json_encode($snapshot),
+					]);
+					$process = proc_open(
+						[PHP_BINARY, $worker],
+						[
+							0 => ['file', '/dev/null', 'r'],
+							1 => ['file', $outFile, 'w'],
+							2 => ['file', $errFile, 'w'],
+						],
+						$pipes, null, $env
+					);
+					$this->assertIsResource($process, 'spawn ' . $mode);
+					$processes[$mode] = [
+						'process' => $process, 'out' => $outFile,
+						'err' => $errFile, 'exit' => null, 'pid' => 0,
+					];
+				};
+				$readPid = function (string $mode) use ($worker, &$processes): int {
+					$deadline = microtime(true) + 10;
+					while (microtime(true) < $deadline) {
+						$file = $worker . '-' . $mode . '.pid';
+						if (is_file($file) && filesize($file) > 0) {
+							$pid = (int)file_get_contents($file);
+							if ($pid > 0) {
+								$processes[$mode]['pid'] = $pid;
+								return $pid;
+							}
+						}
+						usleep(50_000);
+					}
+					$this->fail('No backend pid for ' . $mode . ' worker.');
+				};
+				$waitFor = function (callable $condition, string $what) use (&$processes): void {
+					$deadline = microtime(true) + 10;
+					while (microtime(true) < $deadline) {
+						if ($condition()) {
+							return;
+						}
+						foreach ($processes as $mode => $info) {
+							$status = proc_get_status($info['process']);
+							if (!$status['running'] && $info['exit'] === null) {
+								$processes[$mode]['exit'] = $status['exitcode'];
+								$this->fail(
+									$mode . ' worker exited ('
+									. $status['exitcode'] . ') before '
+									. $what . '. stdout: '
+									. (string)file_get_contents($info['out'])
+									. ' stderr: '
+									. (string)file_get_contents($info['err'])
+								);
+							}
+						}
+						usleep(50_000);
+					}
+					$this->fail('Timed out waiting for ' . $what);
+				};
+				$waitWaitingOnRecipient = function (string $mode) use (
+					$spawn, $readPid, $waitFor, $lockCount,
+					$advisory, $recipientObjid
+				): int {
+					$spawn($mode);
+					$pid = $readPid($mode);
+					$waitFor(
+						fn(): bool => $lockCount(
+							$advisory(false), [6958, $recipientObjid, $pid]
+						) >= 1,
+						$mode . ' worker to wait on 6958 in pg_locks'
+					);
+					return $pid;
+				};
+
+				if ($scenario === 'claim-first') {
+					$claimPid = $waitWaitingOnRecipient('claim');
+					// Claim holds only the send lock while
+					// queued on the recipient lock.
+					$this->assertSame(1, $lockCount(
+						$advisory(true), [6954, $claimId, $claimPid]
+					));
+					$this->assertSame(0, $lockCount(
+						$advisory(true), [6955, $conversationId, $claimPid]
+					));
+					$approvePid = $waitWaitingOnRecipient('approve');
+				} elseif ($scenario === 'approve-first') {
+					$approvePid = $waitWaitingOnRecipient('approve');
+					$claimPid = $waitWaitingOnRecipient('claim');
+				} else {
+					$suppressPid = $waitWaitingOnRecipient('suppress');
+					$approvePid = $waitWaitingOnRecipient('approve');
+					$claimPid = 0;
+				}
+				// Core regression assertion: an approval
+				// queued on the recipient lock must not
+				// already hold the conversation lock. The
+				// old 6955 -> 6958 order fails here (and
+				// deadlocks in the claim-first order).
+				$this->assertSame(
+					0,
+					$lockCount($advisory(true), [6955, $conversationId, $approvePid]),
+					'approve() must take 6958 before 6955'
+				);
+				if ($claimPid > 0) {
+					$this->assertNotSame($claimPid, $approvePid);
+				}
+
+				$released = pg_query_params(
+					$holder,
+					'SELECT pg_advisory_unlock(6958, hashtext($1))',
+					[$email]
+				);
+				$this->assertNotFalse($released);
+				$this->assertSame('t', pg_fetch_result($released, 0, 0));
+				$holderLocked = false;
+
+				$deadline = microtime(true) + 15;
+				foreach (array_keys($processes) as $mode) {
+					while ($processes[$mode]['exit'] === null) {
+						$status = proc_get_status($processes[$mode]['process']);
+						if (!$status['running']) {
+							$processes[$mode]['exit'] = $status['exitcode'];
+							break;
+						}
+						if (microtime(true) >= $deadline) {
+							$this->fail($mode . ' worker did not finish in 15s (deadlock?).');
+						}
+						usleep(50_000);
+					}
+				}
+				$outputs = [];
+				foreach ($processes as $mode => $info) {
+					$outputs[$mode] = trim((string)file_get_contents($info['out']));
+					$this->assertSame(
+						0, $info['exit'],
+						$mode . ' worker failed. stderr: '
+						. (string)file_get_contents($info['err'])
+					);
+				}
+				$statusOf = fn (int $id): string => (string)pg_fetch_result(
+					pg_query_params(
+						self::$connection,
+						'SELECT status FROM sales_messages WHERE sales_message_id = $1',
+						[$id]
+					), 0, 0
+				);
+				if ($scenario === 'suppress-first') {
+					$this->assertSame('SUPPRESSED_OK', $outputs['suppress']);
+					$this->assertSame('SUPPRESSED', $outputs['approve']);
+					$this->assertSame('PENDING_APPROVAL', $statusOf($approveId));
+					// The approved draft can no longer be
+					// claimed for this suppressed recipient,
+					// and the failed claim releases its locks.
+					$repository = new SalesMessageRepository();
+					$this->assertFalse($repository->claimForSend(
+						$claimId, 'lock-order-token',
+						'2026-12-27 10:00:00', null, null, null,
+						str_repeat('b', 64), $email
+					));
+					$this->assertSame('APPROVED', $statusOf($claimId));
+				} else {
+					$this->assertSame('APPROVED', $outputs['approve']);
+					$this->assertSame('CLAIMED', $outputs['claim']);
+					$this->assertSame('APPROVED', $statusOf($approveId));
+					$this->assertSame('SENDING', $statusOf($claimId));
+				}
+				// Every advisory lock is free afterwards.
+				foreach ([6954, 6955] as $namespace) {
+					$key = $namespace === 6954 ? $claimId : $conversationId;
+					$try = pg_query_params(
+						self::$connection,
+						'SELECT pg_try_advisory_lock($1, $2)',
+						[$namespace, $key]
+					);
+					$this->assertSame('t', pg_fetch_result($try, 0, 0),
+						'lock ' . $namespace . ' leaked');
+					$unlock = pg_query_params(
+						self::$connection,
+						'SELECT pg_advisory_unlock($1, $2)',
+						[$namespace, $key]
+					);
+					$this->assertSame('t', pg_fetch_result($unlock, 0, 0));
+				}
+				$tryRecipient = pg_query_params(
+					self::$connection,
+					'SELECT pg_try_advisory_lock(6958, hashtext($1))',
+					[$email]
+				);
+				$this->assertSame('t', pg_fetch_result($tryRecipient, 0, 0),
+					'recipient lock leaked');
+				$unlockRecipient = pg_query_params(
+					self::$connection,
+					'SELECT pg_advisory_unlock(6958, hashtext($1))',
+					[$email]
+				);
+				$this->assertSame('t', pg_fetch_result($unlockRecipient, 0, 0));
+			} finally {
+				if ($holderLocked) {
+					@pg_query_params(
+						$holder,
+						'SELECT pg_advisory_unlock(6958, hashtext($1))',
+						[$email]
+					);
+				}
+				pg_close($holder);
+				foreach ($processes as $mode => $info) {
+					$status = proc_get_status($info['process']);
+					if ($status['running']) {
+						proc_terminate($info['process']);
+						$deadline = microtime(true) + 5;
+						while (microtime(true) < $deadline
+							&& proc_get_status($info['process'])['running']) {
+							usleep(50_000);
+						}
+						if (proc_get_status($info['process'])['running']) {
+							proc_terminate($info['process'], 9);
+						}
+					}
+					proc_close($info['process']);
+					@unlink($info['out']);
+					@unlink($info['err']);
+					@unlink($worker . '-' . $mode . '.pid');
+				}
+			}
+		}
+		@unlink($worker);
+	}
 }

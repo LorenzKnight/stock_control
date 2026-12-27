@@ -2,6 +2,25 @@
 
 namespace App\AiSales;
 
+/**
+ * Global advisory lock acquisition order (never invert):
+ *
+ *   6954 message send (session, try-lock)
+ *   -> 6958 recipient (session in claimForSend,
+ *      transaction-scoped in approve/suppression)
+ *   -> 6955 conversation (transaction-scoped)
+ *
+ * Inbound reception takes its message-id lock before
+ * 6955 and never acquires 6954/6958 afterwards, so it
+ * cannot form a cycle with approval, claim or
+ * suppression. The remaining namespaces (6953 draft,
+ * 6956 discard/retry, 6957 qualification, 6961 outreach
+ * scope) are each acquired alone, never nested inside
+ * the locks above. Every acquisition result is checked;
+ * transaction-scoped locks release on COMMIT/ROLLBACK,
+ * and the session locks are released by
+ * releaseSendLock() on every non-confirmed path.
+ */
 class SalesMessageRepository
 {
     private static array $heldSendLocks = [];
@@ -248,6 +267,19 @@ class SalesMessageRepository
 
 			$conversationId = (int)$message["data"]["conversation_id"];
 
+			// Global lock order: recipient (6958) before
+			// conversation (6955), matching claimForSend()
+			// (6954 -> 6958 -> 6955) and suppression
+			// (6958 alone). Taking 6955 first here could
+			// deadlock against a claim holding the
+			// recipient session lock and waiting for 6955.
+			if (is_array($outreachSnapshot) && $outreachSnapshot !== []) {
+				$recipientEmail = mb_strtolower(trim((string)($outreachSnapshot['recipient_email'] ?? '')));
+				if ($recipientEmail === '') throw new \RuntimeException('OUTREACH_STALE: missing_recipient');
+				$recipientLock = pg_query_params($conn, "SELECT pg_advisory_xact_lock(6958, hashtext($1))", [$recipientEmail]);
+				if ($recipientLock === false) throw new \RuntimeException('OUTREACH_STALE: suppression_unverifiable');
+			}
+
 			// Serialize with inbound reception (6955).
 			$convLock = pg_query_params(
 				$conn,
@@ -262,9 +294,10 @@ class SalesMessageRepository
 			}
 
 			if (is_array($outreachSnapshot) && $outreachSnapshot !== []) {
-				$recipientEmail = mb_strtolower(trim((string)($outreachSnapshot['recipient_email'] ?? '')));
-				if ($recipientEmail === '') throw new \RuntimeException('OUTREACH_STALE: missing_recipient');
-				pg_query_params($conn, "SELECT pg_advisory_xact_lock(6958, hashtext($1))", [$recipientEmail]);
+				// Suppression is checked only while holding
+				// the recipient lock, so a concurrent
+				// suppressEmail() cannot interleave between
+				// this check and the approval transition.
 				$suppressed = pg_query_params($conn, "SELECT 1 FROM sales_contact_suppressions WHERE lower(email)=$1", [$recipientEmail]);
 				if ($suppressed === false) throw new \RuntimeException('OUTREACH_STALE: suppression_unverifiable');
 				if (pg_num_rows($suppressed) > 0) throw new \RuntimeException('OUTREACH_STALE: suppressed_opt_out');
@@ -816,6 +849,7 @@ class SalesMessageRepository
         }
         if (!$alive) {
             unset(self::$heldSendLocks[$salesMessageId]);
+            unset(self::$heldRecipientLocks[$salesMessageId]);
         }
     }
 
@@ -857,6 +891,15 @@ class SalesMessageRepository
 		self::$heldSendLocks[$salesMessageId] = $conn;
 		$recipientEmail = $recipientEmail !== null ? mb_strtolower(trim($recipientEmail)) : null;
 		if ($recipientEmail !== null && $recipientEmail !== '') {
+			// Global lock order 6954 -> 6958 -> 6955:
+			// the recipient session lock is taken before
+			// the conversation lock inside the claim
+			// transaction and is held throughout SMTP
+			// delivery, so suppression cannot interleave
+			// between the in-claim suppression check and
+			// the send. approve() takes 6958 before 6955
+			// for the same reason; inverting either side
+			// deadlocks.
 			$rlock = pg_query_params($conn, "SELECT pg_advisory_lock(6958, hashtext($1))", [$recipientEmail]);
 			if ($rlock === false) { $this->releaseSendLock($salesMessageId); return false; }
 			self::$heldRecipientLocks[$salesMessageId] = $recipientEmail;
@@ -1044,6 +1087,32 @@ class SalesMessageRepository
             );
             return;
         }
+        // Release the recipient lock first and verify
+        // it: dropping the registry entry on an
+        // unconfirmed unlock would leak the session
+        // lock and block suppression/approval for this
+        // recipient until the connection closes. On
+        // failure both references are kept so a later
+        // releaseSendLock() can retry.
+        if (isset(self::$heldRecipientLocks[$salesMessageId])) {
+            $recipientResult = pg_query_params(
+                $lockConnection,
+                "SELECT pg_advisory_unlock(6958, hashtext($1))",
+                [self::$heldRecipientLocks[$salesMessageId]]
+            );
+            if (
+                $recipientResult === false ||
+                pg_fetch_result($recipientResult, 0, 0) !== 't'
+            ) {
+                error_log(
+                    'releaseSendLock: recipient ' .
+                    'pg_advisory_unlock did not confirm ' .
+                    'release; keeping lock references.'
+                );
+                return;
+            }
+            unset(self::$heldRecipientLocks[$salesMessageId]);
+        }
         $result = pg_query_params(
             $lockConnection,
             "SELECT pg_advisory_unlock(6954, $1)",
@@ -1059,7 +1128,6 @@ class SalesMessageRepository
             );
             return;
         }
-        if (isset(self::$heldRecipientLocks[$salesMessageId])) { pg_query_params($lockConnection, "SELECT pg_advisory_unlock(6958, hashtext($1))", [self::$heldRecipientLocks[$salesMessageId]]); unset(self::$heldRecipientLocks[$salesMessageId]); }
         unset(self::$heldSendLocks[$salesMessageId]);
     }
 

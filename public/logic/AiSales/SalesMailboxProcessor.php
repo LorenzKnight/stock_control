@@ -299,6 +299,10 @@ class SalesMailboxProcessor
 
             // Serialize with send claim per conversation
             // (namespace 6955, acquired after message lock).
+            // Global order is 6954 -> 6958 -> 6955 for
+            // claim/approval/suppression; reception never
+            // acquires 6954/6958 after 6955, so holding the
+            // message-id lock before 6955 cannot cycle.
             $convLock = pg_query_params(
                 $sql,
                 "SELECT pg_advisory_xact_lock(6955, $1)",
