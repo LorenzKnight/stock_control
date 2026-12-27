@@ -3219,11 +3219,7 @@ final class SalesMessageServiceTest extends TestCase
 					"Hi Anna, I don't currently have verified pricing information in the provided context.",
 
 				"model" =>
-					"test-model",
-
-				"claim_refs" => [
-					"product:real_time_movements"
-				]
+					"test-model"
 			]);
 
 
@@ -5012,7 +5008,11 @@ final class SalesMessageServiceTest extends TestCase
 					"Hi Anna, AllStockControl helps companies manage inventory and stock operations from one system. Reply to opt out of future emails.",
 
 				"model" =>
-					"test-model"
+					"test-model",
+
+				"claim_refs" => [
+					"product:real_time_movements"
+				]
 			]);
 
 

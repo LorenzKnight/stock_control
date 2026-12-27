@@ -420,8 +420,9 @@ final class SalesOutreachPolicy
 		}
 		// Opt-out line is required in the draft itself.
 		if (!preg_match(
-			'/(opt.out|unsubscribe|no (quiero|deseo) recibir'
-			. '|dejar de recibir|avregistrera|vill inte ta emot)/iu',
+			'/(opt.out|unsubscribe|no (quiero|deseo|desea|quiere) recibir'
+			. '|dejar de recibir|dejaremos de escribir'
+			. '|avregistrera|vill inte ta emot)/iu',
 			$message
 		)) {
 			$errors[] = 'missing_opt_out';
