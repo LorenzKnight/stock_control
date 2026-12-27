@@ -76,3 +76,4 @@ assert(source.includes('regenerate_outreach'));
 assert(source.includes('register-sales-suppression') || source.includes('register_sales_suppression.php'));
 assert(source.includes('register-suppression-btn'));
 console.log('AiSalesOutreachTest OK');
+// CI retrigger after syntax-check timeout (no behavior change).
