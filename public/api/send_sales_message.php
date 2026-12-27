@@ -4,6 +4,7 @@ use App\AiSales\SalesConversationRepository;
 use App\AiSales\SalesLeadRepository;
 use App\AiSales\SalesMessageService;
 use App\AiSales\SalesContactRepository;
+use App\AiSales\SalesCompanyRepository;
 use App\AiSales\SalesEmailSender;
 
 require_once('../inc/cors.php');
@@ -89,7 +90,7 @@ try {
 			$messageRepository,
 			$conversationRepository,
 			$leadRepository,
-			null,
+			new SalesCompanyRepository(),
 			$contactRepository,
 			null,
 			$emailSender

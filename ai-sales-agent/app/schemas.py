@@ -8,6 +8,14 @@ class SalesAgentRequest(BaseModel):
     context: dict[str, Any]
 
 
+class SalesAssertion(BaseModel):
+    text: str = Field(min_length=1)
+    kind: Literal[
+        "company_fact", "product_capability", "opportunity"
+    ]
+    refs: list[str] = Field(min_length=1)
+
+
 class SalesReply(BaseModel):
     subject: str | None = Field(
         default=None
@@ -25,6 +33,14 @@ class SalesReply(BaseModel):
         default=False
     )
 
+    claim_refs: list[str] = Field(
+        default_factory=list
+    )
+
+    assertions: list[SalesAssertion] = Field(
+        default_factory=list
+    )
+
 
 class SalesAgentResponse(BaseModel):
     subject: str | None
@@ -32,6 +48,12 @@ class SalesAgentResponse(BaseModel):
     model: str
     missing_information: list[str]
     requires_human_input: bool
+    claim_refs: list[str] = Field(
+        default_factory=list
+    )
+    assertions: list[SalesAssertion] = Field(
+        default_factory=list
+    )
 
 
 class CompanySearchCriteria(BaseModel):

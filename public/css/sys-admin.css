@@ -3166,3 +3166,67 @@
 	color: #475569;
 	overflow-wrap: anywhere;
 }
+
+/* Phase 4 outreach panel + review (existing card design) */
+.ai-sales-outreach-panel {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px 14px;
+	min-width: 0;
+}
+.ai-sales-outreach-panel label,
+.ai-sales-outreach-confirm {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+	font-size: 12px;
+	line-height: 1.45;
+	overflow-wrap: anywhere;
+}
+.ai-sales-outreach-panel select {
+	max-width: 100%;
+	min-width: 0;
+}
+.ai-sales-outreach-status {
+	flex-basis: 100%;
+	margin: 0;
+	font-size: 12px;
+	overflow-wrap: anywhere;
+}
+.ai-sales-outreach-review {
+	display: grid;
+	gap: 6px;
+	min-width: 0;
+	margin: 10px 0;
+	font-size: 12px;
+	line-height: 1.5;
+	overflow-wrap: anywhere;
+}
+.ai-sales-outreach-review ul {
+	margin: 4px 0 0;
+	padding-left: 18px;
+}
+@media (max-width: 640px) {
+	.ai-sales-outreach-panel,
+	.ai-sales-outreach-panel label {
+		align-items: stretch;
+		flex-direction: column;
+	}
+	.ai-sales-outreach-confirm {
+		align-items: flex-start;
+		flex-direction: row;
+	}
+}
+.ai-sales-outreach-panel .ai-sales-outreach-confirm {
+	flex-direction: row;
+	align-items: flex-start;
+}
+.ai-sales-draft-toolbar__primary {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px 12px;
+	min-width: 0;
+}

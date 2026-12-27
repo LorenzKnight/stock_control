@@ -15,6 +15,16 @@ $response = [
 ];
 
 try {
+	if (($_SERVER["REQUEST_METHOD"] ?? "") !== "GET") {
+		throw new Exception("Method not allowed.");
+	}
+	$authUser = requireAuth();
+	$userId = (int)($authUser["user_id"] ?? 0);
+	if ($userId <= 0
+		|| (!check_user_permission($userId, "root_access")
+			&& !check_user_permission($userId, "system_admin"))) {
+		throw new Exception("Permission denied.");
+	}
 	$search = trim($_GET["search"] ?? '');
 
 	$repository = new SalesCompanyRepository();
@@ -186,6 +196,25 @@ try {
 		"qualification_history_failed" => tr("ai_sales_qualification_history_failed", "qualification_history_failed"),
 		"qualification_history_current" => tr("ai_sales_qualification_history_current", "qualification_history_current"),
 		"qualification_history_historical" => tr("ai_sales_qualification_history_historical", "qualification_history_historical"),
+		"outreach_title" => tr("ai_sales_outreach_title", "outreach_title"),
+		"outreach_generate" => tr("ai_sales_outreach_generate", "outreach_generate"),
+		"outreach_queued" => tr("ai_sales_outreach_queued", "outreach_queued"),
+		"outreach_processing" => tr("ai_sales_outreach_processing", "outreach_processing"),
+		"outreach_completed" => tr("ai_sales_outreach_completed", "outreach_completed"),
+		"outreach_failed" => tr("ai_sales_outreach_failed", "outreach_failed"),
+		"outreach_ineligible" => tr("ai_sales_outreach_ineligible", "outreach_ineligible"),
+		"outreach_language" => tr("ai_sales_outreach_language", "outreach_language"),
+		"outreach_evidence_refs" => tr("ai_sales_outreach_evidence_refs", "outreach_evidence_refs"),
+		"outreach_recipient" => tr("ai_sales_outreach_recipient", "outreach_recipient"),
+		"outreach_channel" => tr("ai_sales_outreach_channel", "outreach_channel"),
+		"outreach_angle" => tr("ai_sales_outreach_angle", "outreach_angle"),
+		"outreach_product_refs" => tr("ai_sales_outreach_product_refs", "outreach_product_refs"),
+		"outreach_confirm_eligibility" => tr("ai_sales_outreach_confirm_eligibility", "outreach_confirm_eligibility"),
+		"outreach_subject" => tr("ai_sales_outreach_subject", "outreach_subject"),
+		"outreach_stale_reasons" => tr("ai_sales_outreach_stale_reasons", "outreach_stale_reasons"),
+		"outreach_approve_exact" => tr("ai_sales_outreach_approve_exact", "outreach_approve_exact"),
+		"outreach_send_exact" => tr("ai_sales_outreach_send_exact", "outreach_send_exact"),
+		"outreach_regen_queued" => tr("ai_sales_outreach_regen_queued", "outreach_regen_queued"),
 		"qualification_criterion_clamp_adjustment" => tr("ai_sales_qualification_criterion_clamp_adjustment", "qualification_criterion_clamp_adjustment"),
 		"qualification_criterion_conflict_penalty" => tr("ai_sales_qualification_criterion_conflict_penalty", "qualification_criterion_conflict_penalty"),
 		"qualification_criterion_corroboration" => tr("ai_sales_qualification_criterion_corroboration", "qualification_criterion_corroboration"),
@@ -564,7 +593,9 @@ try {
 	];
 
 } catch (Throwable $e) {
-	$response["message"] = $e->getMessage();
+	error_log("[AI Sales] read endpoint failed: "
+		. (new ReflectionClass($e))->getShortName());
+	$response["message"] = "Could not load sales data.";
 }
 
 echo json_encode($response);

@@ -4,6 +4,10 @@ use App\AiSales\SalesConversationRepository;
 use App\AiSales\SalesLeadRepository;
 use App\AiSales\SalesMessageService;
 use App\AiSales\SalesAiDraftJobRepository;
+use App\AiSales\SalesCompanyRepository;
+use App\AiSales\SalesContactRepository;
+use App\AiSales\SalesOutreachJobRepository;
+use App\AiSales\SalesOutreachPolicy;
 
 require_once('../logic/stock_be.php');
 require_once('../logic/mini_language_switcher.php');
@@ -47,9 +51,108 @@ try {
 			$conversationId
 		);
 
+	$conversation = $conversationRepository
+		->findById($conversationId);
+	$lead = $conversation !== null
+		? $leadRepository->findById(
+			(int)($conversation["sales_lead_id"] ?? 0)
+		) : null;
+	$company = $lead !== null
+		? (new SalesCompanyRepository())->findById(
+			(int)($lead["sales_company_id"] ?? 0)
+		) : null;
+	try {
+		$suppressed = (new SalesOutreachJobRepository())
+			->suppressedEmails();
+	} catch (Throwable $e) {
+		$suppressed = null; // fail closed in review state
+	}
 	foreach ($messages as &$m) {
-		$m["can_regenerate"] = !empty($m["source_inbound_message_id"]);
+		$isInitialLike =
+			($m["outreach_kind"] ?? null) === "INITIAL"
+			|| (empty($m["outreach_kind"])
+				&& empty($m["source_inbound_message_id"])
+				&& ($m["direction"] ?? "") === "OUTBOUND");
+		$m["can_regenerate"] =
+			!empty($m["source_inbound_message_id"])
+			|| ($m["outreach_kind"] ?? null) === "INITIAL";
 		$m["can_send"] = empty($m["possibly_stale"]);
+		$snapshot = $m["outreach_snapshot"] ?? null;
+		if (is_string($snapshot)) {
+			$decoded = json_decode($snapshot, true);
+			$snapshot = is_array($decoded) ? $decoded : null;
+		}
+		if ($isInitialLike && $company !== null) {
+			$contactId = (int)(
+				$m["outreach_recipient_contact_id"]
+				?? $conversation["sales_contact_id"]
+				?? $lead["primary_contact_id"] ?? 0
+			);
+			$contact = $contactId > 0
+				? (new SalesContactRepository())
+					->findById($contactId) : null;
+			if ($contact !== null) {
+				$identity = SalesOutreachPolicy::contactIdentity(
+					$contact
+				);
+				$stale = is_array($snapshot)
+					&& !empty($snapshot["material"])
+					? SalesOutreachPolicy::staleReasons(
+						$snapshot, $company, $contact,
+						$suppressed
+					)
+					: ["missing_snapshot"];
+				$material = $snapshot["material"] ?? [];
+				$m["outreach_review"] = [
+					"recipient_name" => $identity["name"],
+					"recipient_email" =>
+						$snapshot["recipient_email"]
+						?? $contact["email"] ?? null,
+					"recipient_contact_id" => $contactId,
+					"company_id" => (int)($snapshot["company_id"] ?? $contact["sales_company_id"] ?? 0),
+					"channel" => $snapshot["channel"] ?? "EMAIL",
+					"language" =>
+						$m["outreach_language"]
+						?? $snapshot["language"] ?? null,
+					"commercial_angle" =>
+						$material["commercial_angle"] ?? null,
+					"evidence" =>
+						$material["evidence"]["confirmed"] ?? [],
+					"limitations" =>
+						$material["evidence"]["limitations"] ?? [],
+					"preliminary" =>
+						!empty($snapshot["preliminary"]),
+					"product_refs" => array_map(
+						static fn ($k) => "product:" . $k,
+						array_keys(
+							$material["capabilities"] ?? []
+						)
+					),
+					"stale_reasons" => $stale,
+					"eligible" => $stale === [],
+				];
+				if ($stale !== []) {
+					$m["possibly_stale"] = true;
+					$m["can_send"] = false;
+				}
+			}
+		}
+		// Snapshot/approval hash are internal; expose only
+		// the bounded review data above.
+		unset(
+			$m["outreach_snapshot"],
+			$m["outreach_snapshot_hash"],
+			$m["outreach_approved_hash"]
+		);
+		foreach (["outreach_claim_refs", "outreach_assertions"]
+			as $jsonKey) {
+			if (isset($m[$jsonKey])
+				&& is_string($m[$jsonKey])) {
+				$m[$jsonKey] = json_decode(
+					$m[$jsonKey], true
+				) ?: [];
+			}
+		}
 	}
 	unset($m);
 	$response = [
@@ -107,7 +210,12 @@ try {
 	];
 
 } catch (Throwable $e) {
-	$response["message"] = $e->getMessage();
+	error_log("[AI Sales] get messages failed: "
+		. (new ReflectionClass($e))->getShortName());
+	$response["message"] =
+		$e->getMessage() === "Permission denied."
+			? "Permission denied."
+			: "Could not load sales messages.";
 }
 
 echo json_encode($response);

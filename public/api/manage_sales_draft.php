@@ -4,6 +4,10 @@ use App\AiSales\SalesConversationRepository;
 use App\AiSales\SalesLeadRepository;
 use App\AiSales\SalesMessageRepository;
 use App\AiSales\SalesMessageService;
+use App\AiSales\SalesCompanyRepository;
+use App\AiSales\SalesContactRepository;
+use App\AiSales\SalesOutreachJobRepository;
+use App\AiSales\SalesOutreachPolicy;
 
 require_once('../inc/cors.php');
 require_once('../logic/stock_be.php');
@@ -45,6 +49,40 @@ try {
 					"Invalid draft edit."
 				);
 			}
+			$existing = $repository->findById($salesMessageId);
+			if ($existing === null) {
+				throw new InvalidArgumentException(
+					"Sales message not found."
+				);
+			}
+			$isInitialLike =
+				($existing["outreach_kind"] ?? null) === "INITIAL"
+				|| (empty($existing["outreach_kind"])
+					&& empty(
+						$existing["source_inbound_message_id"]
+					));
+			if ($isInitialLike) {
+				$subject = isset($_POST["subject"])
+					? trim((string)$_POST["subject"])
+					: trim((string)($existing["subject"] ?? ""));
+				$errors = SalesOutreachPolicy::validateContent(
+					$subject,
+					$message
+				);
+				if ($errors !== []) {
+					throw new InvalidArgumentException(
+						"Invalid outreach content: "
+						. implode(",", $errors)
+					);
+				}
+			}
+			$retained = null;
+			if ($isInitialLike) {
+				$assertions = $existing["outreach_assertions"] ?? [];
+				if (is_string($assertions)) { $d=json_decode($assertions,true); $assertions=is_array($d)?$d:[]; }
+				$retained=[];
+				foreach ((array)$assertions as $a) if (is_array($a) && trim((string)($a["text"]??"")) !== "" && str_contains(mb_strtolower($message), mb_strtolower(trim((string)$a["text"])))) $retained[]=$a;
+			}
 			$ok = $repository->editDraft(
 				$salesMessageId,
 				$message,
@@ -52,7 +90,11 @@ try {
 					? $_POST["expected_updated_at"]
 					: throw new InvalidArgumentException(
 						"expected_updated_at is required."
-					)
+					),
+				isset($_POST["subject"])
+					? trim((string)$_POST["subject"])
+					: null,
+				$retained
 			);
 			break;
 
@@ -127,6 +169,110 @@ try {
 			);
 			break;
 
+		case "regenerate_outreach":
+			$expectedUpdatedAt =
+				($_POST["expected_updated_at"] ?? "") !== ""
+					? $_POST["expected_updated_at"]
+					: throw new InvalidArgumentException(
+						"expected_updated_at is required."
+					);
+			$message = $repository->findById($salesMessageId);
+			if ($message === null
+				|| ($message["outreach_kind"] ?? null)
+					!== "INITIAL"
+				|| !in_array($message["status"] ?? "", [
+					"PENDING_APPROVAL", "APPROVED", "DRAFT",
+				], true)
+				|| (string)($message["updated_at"] ?? "")
+					!== $expectedUpdatedAt) {
+				throw new InvalidArgumentException(
+					"Outreach draft cannot be regenerated "
+					. "in its current state."
+				);
+			}
+			$conversation = (new SalesConversationRepository())
+				->findById((int)$message["conversation_id"]);
+			$lead = $conversation !== null
+				? (new SalesLeadRepository())->findById(
+					(int)$conversation["sales_lead_id"]
+				) : null;
+			$company = $lead !== null
+				? (new SalesCompanyRepository())->findById(
+					(int)$lead["sales_company_id"]
+				) : null;
+			$contactId = (int)(
+				$message["outreach_recipient_contact_id"]
+				?? $conversation["sales_contact_id"]
+				?? $lead["primary_contact_id"] ?? 0
+			);
+			$contact = $contactId > 0
+				? (new SalesContactRepository())
+					->findById($contactId) : null;
+			if ($conversation === null || $lead === null
+				|| $company === null || $contact === null
+				|| (int)$contact["sales_company_id"]
+					!== (int)$company["sales_company_id"]
+				|| strtoupper((string)(
+					$conversation["channel"] ?? ""
+				)) !== "EMAIL") {
+				throw new InvalidArgumentException(
+					"Outreach recipient identity mismatch."
+				);
+			}
+			$confirmation =
+				SalesOutreachPolicy::operatorConfirmation(
+					$userId,
+					$company,
+					$contact,
+					!empty(
+						$_POST["operator_confirmed_eligibility"]
+					)
+				);
+			$jobs = new SalesOutreachJobRepository();
+			$eligibility = SalesOutreachPolicy::eligibility(
+				$company,
+				$contact,
+				$jobs->suppressedEmails(),
+				false,
+				$confirmation,
+				true
+			);
+			if (!$eligibility["eligible"]) {
+				throw new InvalidArgumentException(
+					"Recipient is not eligible: "
+					. implode(",", $eligibility["reasons"])
+				);
+			}
+			$requestKey = trim((string)(
+				$_POST["request_key"] ?? ""
+			));
+			if ($requestKey === ""
+				|| strlen($requestKey) > 128) {
+				$requestKey = "regen-" . $salesMessageId
+					. "-" . bin2hex(random_bytes(8));
+			}
+			$job = $jobs->enqueue(
+				$userId,
+				(int)$company["sales_company_id"],
+				(int)$conversation["conversation_id"],
+				$contactId,
+				$requestKey,
+				[
+					"language" =>
+						$message["outreach_language"] ?? null,
+					"operator_confirmation" => $confirmation,
+				],
+				"REGENERATE",
+				$salesMessageId,
+				$expectedUpdatedAt
+			);
+			$ok = true;
+			$extraData = [
+				"job" =>
+					SalesOutreachJobRepository::publicView($job),
+			];
+			break;
+
 		default:
 			throw new InvalidArgumentException(
 				"Unknown action."
@@ -168,7 +314,8 @@ try {
 
 	$response = [
 		"success" => true,
-		"message" => "Done."
+		"message" => "Done.",
+		"data" => $extraData ?? null,
 	];
 } catch (InvalidArgumentException $e) {
 	$response["message"] = $e->getMessage();

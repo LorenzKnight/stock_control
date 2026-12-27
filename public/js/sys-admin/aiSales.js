@@ -5449,6 +5449,7 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 					</h3>
 
 					<p>${escapeHtml(researchTr('no_opportunity', 'No sales opportunity found.'))}</p>
+					${aiSalesOutreachPanelHtml(salesCompanyId)}
 				`;
 
 				return;
@@ -5573,6 +5574,10 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 				`).join('')}
 			`;
 
+			leadsContainer.insertAdjacentHTML(
+				'beforeend',
+				aiSalesOutreachPanelHtml(salesCompanyId)
+			);
 			const conversationsPanel =
 				document.getElementById(
 					'ai-sales-conversations-panel'
@@ -6101,6 +6106,15 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 							}
 
 							<p class="ai-sales-message-text">${escapeHtml(message.message || '')}</p>
+						${message.outreach_review ? `<div class="ai-sales-outreach-review ai-sales-operational-panel ai-sales-operational-panel--info">
+							<div><strong>${escapeHtml(trd.outreach_recipient||'Recipient')}:</strong> ${escapeHtml(message.outreach_review.recipient_name || '')} &lt;${escapeHtml(message.outreach_review.recipient_email || '')}&gt;</div>
+							<div><strong>${escapeHtml(trd.outreach_channel||'Channel')}:</strong> ${escapeHtml(message.outreach_review.channel || 'EMAIL')} · <strong>${escapeHtml(trd.outreach_language||'Language')}:</strong> ${escapeHtml(message.outreach_review.language || '')}</div>
+							<div><strong>${escapeHtml(trd.outreach_angle||'Commercial angle')}:</strong> ${escapeHtml([message.outreach_review.commercial_angle?.evidence_ref, message.outreach_review.commercial_angle?.product_ref].filter(Boolean).join(' → '))}${message.outreach_review.preliminary ? ' (preliminary)' : ''}</div>
+							<div><strong>${escapeHtml(trd.outreach_evidence_refs||'Evidence')}:</strong><ul>${(message.outreach_review.evidence||[]).map(ev => `<li>${escapeHtml(ev.ref)}: ${escapeHtml(ev.text)}</li>`).join('')}</ul></div>
+							<div><strong>${escapeHtml(trd.outreach_product_refs||'Product')}:</strong> ${escapeHtml((message.outreach_review.product_refs||[]).join(', '))}</div>
+							<div><strong>${escapeHtml(trd.outreach_stale_reasons||'Eligibility')}:</strong> ${escapeHtml((message.outreach_review.stale_reasons||[]).join(', ') || 'OK')}</div>
+							<button type="button" class="neutral-btn register-suppression-btn" data-company-id="${message.outreach_review.company_id||''}" data-contact-id="${message.outreach_review.recipient_contact_id||''}">${escapeHtml(trd.outreach_register_opt_out||'Register opt-out / do not contact')}</button>${(message.outreach_assertions||[]).length ? `<div><strong>Assertions:</strong><ul>${message.outreach_assertions.map(a => `<li>${escapeHtml(a.kind)} [${escapeHtml((a.refs||[]).join(', '))}]: ${escapeHtml(a.text)}</li>`).join('')}</ul></div>` : ''}
+						</div>` : ''}
 
 							<div class="ai-sales-message-meta">
 
@@ -6194,9 +6208,9 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 								message.status === 'PENDING_APPROVAL'
 								? `
 									<div class="ai-sales-message-actions ai-sales-draft-toolbar"><div class="ai-sales-draft-toolbar__primary">
-										<button type="button" class="button-style-agree approve-sales-message-btn" ${message.possibly_stale ? 'disabled' : ''} data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.approve||'Approve')}</button></div><div class="ai-sales-draft-toolbar__secondary">
+										<button type="button" class="button-style-agree approve-sales-message-btn" ${message.possibly_stale ? 'disabled' : ''} data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(message.outreach_review ? (trd.outreach_approve_exact||'Approve reviewed recipient, subject and content') : (trd.approve||'Approve'))}</button>${message.outreach_review ? `<label class="ai-sales-outreach-confirm"><input type="checkbox" class="ai-sales-outreach-confirm-checkbox" data-message-id="${message.sales_message_id}"> ${escapeHtml(trd.outreach_confirm_eligibility||'I confirm this recipient may be contacted by email')}</label>` : ''}</div><div class="ai-sales-draft-toolbar__secondary">
 										<button type="button" class="neutral-btn edit-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.edit||'Edit')}</button>
-										${message.can_regenerate ? `<button type="button" class="neutral-btn regenerate-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.regenerate||'Regenerate')}</button>` : `<span class="bubble bubble-warning">${escapeHtml(trd.legacy_no_source||'')}</span>`}
+										${message.can_regenerate ? `<button type="button" class="neutral-btn regenerate-sales-message-btn" data-outreach-kind="${message.outreach_kind || ''}" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.regenerate||'Regenerate')}</button>` : `<span class="bubble bubble-warning">${escapeHtml(trd.legacy_no_source||'')}</span>`}
 										<button type="button" class="neutral-btn discard-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.discard||'Discard')}</button>
 										</div>${message.possibly_stale ? `<div class="ai-sales-operational-panel ai-sales-operational-panel--warning ai-sales-stale-alert" role="alert">${escapeHtml(trd.stale_warning||'')}</div>` : ''}</div>
 								`
@@ -6216,7 +6230,7 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 												class="button-style-agree send-sales-message-btn" ${message.possibly_stale ? 'hidden disabled' : ''}
 												data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}"
 											>
-												${escapeHtml(trd.send||'Send')}
+												${escapeHtml(message.outreach_review ? (trd.outreach_send_exact||'Send approved email') : (trd.send||'Send'))}
 											</button>
 										</div>
 									`
@@ -8750,7 +8764,9 @@ document.addEventListener('click', async (e) => {
 		const textEl = container.querySelector('.ai-sales-message-text');
 		const editor = document.createElement('div');
 		editor.className = 'ai-sales-draft-editor-wrap';
+		const subjectEl = container.querySelector('.ai-sales-message-subject');
 		editor.innerHTML =
+			'<input type="text" class="form-input-style ai-sales-draft-subject-editor" style="width:100%;box-sizing:border-box;margin-bottom:8px" value="">' +
 			'<textarea class="form-input-style ai-sales-draft-editor" rows="8" style="width:100%;box-sizing:border-box" ' +
 			'data-message-id="' + editBtn.dataset.messageId + '"></textarea>' +
 			'<div style="display:flex;gap:8px;margin-top:8px">' +
@@ -8760,7 +8776,9 @@ document.addEventListener('click', async (e) => {
 		const _tb=container.querySelector('.ai-sales-draft-toolbar'); if(_tb)_tb.style.display='none'; container.querySelectorAll('.ai-sales-draft-toolbar button').forEach(b => { b.dataset.wasDisabled=b.disabled?'1':'0'; b.disabled=true; });
 		aiSalesEditingMessageId =
 			editBtn.dataset.messageId;
-		const ta=editor.querySelector('textarea'); ta.value = textEl ? textEl.textContent : ''; ta.focus();
+		const ta=editor.querySelector('textarea'); ta.value = textEl ? textEl.textContent : '';
+		const subj=editor.querySelector('.ai-sales-draft-subject-editor'); if (subj) subj.value = subjectEl ? subjectEl.textContent.trim() : '';
+		ta.focus();
 		return;
 	}
 	const saveBtn = e.target.closest(
@@ -8776,6 +8794,7 @@ document.addEventListener('click', async (e) => {
 			action: 'edit',
 			sales_message_id: textarea.dataset.messageId,
 			message: textarea.value,
+			subject: editor.querySelector('.ai-sales-draft-subject-editor')?.value || '',
 			expected_updated_at:
 				editButton?.dataset.updatedAt || ''
 		});
@@ -8845,19 +8864,42 @@ document.addEventListener('click', async (e) => {
 		}
 		const _card = regenBtn.closest('.ai-sales-message');
 		const _text = _card?.querySelector('.ai-sales-message-text');
+		const _isOutreach = regenBtn.dataset.outreachKind === 'INITIAL';
 		const _gen = document.createElement('div');
-		_gen.innerHTML = window.__aiSalesGeneratingHtml(window.__aiSalesTranslations || {});
-		if (_text) { _text.style.display = 'none'; _text.after(_gen); }
+		_gen.className = 'ai-sales-outreach-regen-status';
+		_gen.setAttribute?.('role', 'status');
+		if (_isOutreach) {
+			// Async regeneration preserves the current
+			// (possibly manually edited) draft until the
+			// fenced job succeeds.
+			_gen.textContent = (window.__aiSalesTranslations||{}).outreach_regen_queued || 'Regeneration queued; current draft is preserved.';
+			_text?.after(_gen);
+		} else {
+			_gen.innerHTML = window.__aiSalesGeneratingHtml(window.__aiSalesTranslations || {});
+			if (_text) { _text.style.display = 'none'; _text.after(_gen); }
+		}
 		let _r;
 		try {
-			_r = await aiSalesManageDraft({
-				action: 'regenerate',
+			const _fields = {
+				action: _isOutreach ? 'regenerate_outreach' : 'regenerate',
 				sales_message_id: regenBtn.dataset.messageId,
 				expected_updated_at: regenBtn.dataset.updatedAt || ''
-			});
+			};
+			if (_isOutreach) {
+				_fields.request_key = 'regen-' + regenBtn.dataset.messageId + '-' + (window.crypto?.randomUUID ? crypto.randomUUID() : Date.now());
+				if (_card?.querySelector('.ai-sales-outreach-confirm-checkbox')?.checked) {
+					_fields.operator_confirmed_eligibility = '1';
+				}
+			}
+			_r = await aiSalesManageDraft(_fields);
+			if (_isOutreach && _r?.success && _r.data?.job?.sales_outreach_job_id) {
+				await window.__aiSalesPollOutreachJob?.(
+					_r.data.job.sales_outreach_job_id, _gen
+				);
+			}
 		} finally {
 			_gen.remove();
-			if (_text) _text.style.removeProperty('display');
+			if (!_isOutreach && _text) _text.style.removeProperty('display');
 			window.__aiSalesActiveRegen.delete(_regenConvId);
 		}
 		if (_r && _r.success) {
@@ -8912,3 +8954,192 @@ document.addEventListener('click', async (e) => {
 		} finally { panel?.querySelectorAll('button').forEach(b => b.disabled = b.dataset.wasDisabled==='1'); }
 	}
 });
+
+
+// Phase 4: initial outreach panel (Sales Opportunity card).
+// Recipient selection among company contacts, explicit
+// operator eligibility confirmation, async generation with
+// durable-job polling and refresh recovery. Generation
+// never approves or sends.
+function aiSalesOutreachPanelHtml(salesCompanyId) {
+	const tr = window.__aiSalesTranslations || {};
+	const esc = (v) => String(v ?? '').replace(/[&<>"']/g,
+		c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+	return `<div class="ai-sales-outreach-panel" data-company-id="${salesCompanyId}" style="margin-top:12px">
+		<div class="ai-sales-info-row"><span>${esc(tr.outreach_title || 'Initial outreach')}</span></div>
+		<label>${esc(tr.outreach_recipient || 'Recipient')}
+			<select class="ai-sales-outreach-recipient" data-company-id="${salesCompanyId}" style="max-width:100%"></select>
+		</label>
+		<label>${esc(tr.outreach_language || 'Language')}
+			<select class="ai-sales-outreach-language" data-company-id="${salesCompanyId}">
+				<option value="">${esc(tr.language_automatic || 'Automatic')}</option>
+				<option value="es">ES</option><option value="en">EN</option><option value="sv">SV</option>
+			</select>
+		</label>
+		<span>${esc(tr.outreach_channel || 'Channel')}: EMAIL</span>
+		<label class="ai-sales-outreach-confirm">
+			<input type="checkbox" class="ai-sales-outreach-confirm-checkbox">
+			${esc(tr.outreach_confirm_eligibility || 'I confirm this recipient may be contacted by email for this outreach')}
+		</label>
+		<button type="button" class="button-style-agree generate-outreach-btn" data-company-id="${salesCompanyId}">${esc(tr.outreach_generate || 'Generate initial outreach')}</button>
+		<p class="ai-sales-outreach-status" data-company-id="${salesCompanyId}" role="status"></p>
+	</div>`;
+}
+async function aiSalesHydrateOutreachPanel(panel) {
+	if (!panel || panel.dataset.hydrated) return;
+	panel.dataset.hydrated = '1';
+	const companyId = Number(panel.dataset.companyId);
+	const select = panel.querySelector('.ai-sales-outreach-recipient');
+	const statusEl = panel.querySelector('.ai-sales-outreach-status');
+	const tr = window.__aiSalesTranslations || {};
+	try {
+		const response = await fetch(
+			'api/get_sales_contacts.php?sales_company_id=' + companyId,
+			{headers: {'Accept': 'application/json'}}
+		);
+		const data = await response.json();
+		const contacts = (data.data || []).filter(c => c.email);
+		if (select) {
+			select.innerHTML = contacts.map(c => {
+				const name = [c.first_name, c.last_name]
+					.filter(Boolean).join(' ');
+				const label = (name ? name + ' ' : '')
+					+ '<' + c.email + '>'
+					+ (c.is_primary === true || c.is_primary === 't'
+						|| c.is_primary === 1 ? ' *' : '');
+				const opt = document.createElement('option');
+				opt.value = c.sales_contact_id;
+				opt.textContent = label;
+				if (c.is_primary === true || c.is_primary === 't'
+					|| c.is_primary === 1) opt.selected = true;
+				return opt.outerHTML;
+			}).join('');
+		}
+		// Refresh recovery: durable latest job for company.
+		const poll = await fetch(
+			'api/get_sales_outreach_status.php?sales_company_id='
+				+ companyId,
+			{headers: {'Accept': 'application/json'}}
+		);
+		const pollData = await poll.json();
+		const job = pollData.data?.job;
+		if (job?.has_job && statusEl) {
+			if (job.status === 'PENDING'
+				|| job.status === 'PROCESSING') {
+				statusEl.textContent =
+					tr.outreach_processing || 'Generating...';
+				aiSalesPollOutreachJob(job.sales_outreach_job_id, statusEl);
+			} else if (job.status === 'FAILED') {
+				statusEl.textContent =
+					(tr.outreach_failed || 'Failed.') + ' '
+					+ (job.last_error || '');
+			} else if (job.status === 'COMPLETED') {
+				statusEl.textContent =
+					tr.outreach_completed || 'Draft ready.';
+			}
+		}
+	} catch (e) {
+		if (statusEl) statusEl.textContent =
+			tr.connection_error || 'Connection error.';
+	}
+}
+async function aiSalesPollOutreachJob(jobId, statusEl) {
+	const tr = window.__aiSalesTranslations || {};
+	for (let attempt = 0; attempt < 60; attempt++) {
+		await new Promise(r => setTimeout(r, 3000));
+		try {
+			const poll = await fetch(
+				'api/get_sales_outreach_status.php?sales_outreach_job_id=' + jobId,
+				{headers: {'Accept': 'application/json'}}
+			);
+			const pollData = await poll.json();
+			const job = pollData.data?.job;
+			if (!job) continue;
+			if (job.status === 'PROCESSING' && statusEl) {
+				statusEl.textContent =
+					tr.outreach_processing || 'Generating...';
+			}
+			if (job.status === 'COMPLETED') {
+				if (statusEl) statusEl.textContent =
+					tr.outreach_completed || 'Draft ready.';
+				window.location.reload();
+				return true;
+			}
+			if (job.status === 'FAILED') {
+				if (statusEl) statusEl.textContent =
+					(tr.outreach_failed || 'Failed.') + ' '
+					+ (job.last_error || '');
+				return false;
+			}
+		} catch (e) { /* keep polling durable job */ }
+	}
+	return false;
+}
+window.__aiSalesPollOutreachJob = aiSalesPollOutreachJob;
+document.addEventListener('click', async (e) => {
+	const supBtn = e.target.closest('.register-suppression-btn');
+if (supBtn) { if (!confirm((window.__aiSalesTranslations||{}).outreach_opt_out_confirm || 'Register opt-out? This blocks generation, approval and sending.')) return; supBtn.disabled=true; try { const r=await fetch('api/register_sales_suppression.php',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sales_company_id:Number(supBtn.dataset.companyId),sales_contact_id:Number(supBtn.dataset.contactId),reason:'OPT_OUT'})}); const d=await r.json(); supBtn.textContent=d.success?((window.__aiSalesTranslations||{}).outreach_opt_out_registered||'Opt-out registered'):((window.__aiSalesTranslations||{}).outreach_failed||'Failed.'); if(d.success) setTimeout(()=>location.reload(),600); } catch(_e){ supBtn.disabled=false; } return; }
+const btn = e.target.closest('.generate-outreach-btn');
+	if (!btn || btn.disabled) return;
+	const companyId = Number(btn.dataset.companyId);
+	const panel = btn.closest('.ai-sales-outreach-panel');
+	const statusEl = panel?.querySelector('.ai-sales-outreach-status');
+	const language = panel?.querySelector('.ai-sales-outreach-language')?.value || '';
+	const contactId = Number(
+		panel?.querySelector('.ai-sales-outreach-recipient')?.value || 0
+	);
+	const confirmed = !!panel?.querySelector(
+		'.ai-sales-outreach-confirm-checkbox'
+	)?.checked;
+	const tr = window.__aiSalesTranslations || {};
+	if (!confirmed) {
+		if (statusEl) statusEl.textContent =
+			tr.outreach_confirm_eligibility
+			|| 'Operator confirmation is required.';
+		return;
+	}
+	btn.disabled = true;
+	try {
+		const requestKey = 'outreach-' + companyId + '-' +
+			(window.crypto?.randomUUID ? crypto.randomUUID() : Date.now());
+		const response = await fetch('api/generate_sales_outreach.php', {
+			method: 'POST',
+			headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+			body: JSON.stringify({
+				sales_company_id: companyId,
+				sales_contact_id: contactId || null,
+				language: language || null,
+				request_key: requestKey,
+				operator_confirmed_eligibility: true
+			})
+		});
+		const data = await response.json();
+		if (!data.success) {
+			if (statusEl) statusEl.textContent =
+				(data.data?.reasons?.length
+					? (tr.outreach_ineligible || data.message) +
+						' (' + data.data.reasons.join(', ') + ')'
+					: data.message || tr.outreach_failed || '');
+			return;
+		}
+		const jobId = data.data.job.sales_outreach_job_id;
+		if (statusEl) statusEl.textContent =
+			tr.outreach_queued || 'Queued...';
+		await aiSalesPollOutreachJob(jobId, statusEl);
+	} catch (error) {
+		if (statusEl) statusEl.textContent =
+			tr.connection_error || 'Connection error.';
+	} finally {
+		btn.disabled = false;
+	}
+});
+if (typeof MutationObserver !== 'undefined'
+	&& document.documentElement) {
+	new MutationObserver(() => {
+		document.querySelectorAll('.ai-sales-outreach-panel')
+			.forEach(panel => aiSalesHydrateOutreachPanel(panel));
+	}).observe(
+		document.documentElement,
+		{childList: true, subtree: true}
+	);
+}

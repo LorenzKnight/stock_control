@@ -2,9 +2,29 @@
 
 namespace App\AiSales;
 
+/**
+ * Global advisory lock acquisition order (never invert):
+ *
+ *   6954 message send (session, try-lock)
+ *   -> 6958 recipient (session in claimForSend,
+ *      transaction-scoped in approve/suppression)
+ *   -> 6955 conversation (transaction-scoped)
+ *
+ * Inbound reception takes its message-id lock before
+ * 6955 and never acquires 6954/6958 afterwards, so it
+ * cannot form a cycle with approval, claim or
+ * suppression. The remaining namespaces (6953 draft,
+ * 6956 discard/retry, 6957 qualification, 6961 outreach
+ * scope) are each acquired alone, never nested inside
+ * the locks above. Every acquisition result is checked;
+ * transaction-scoped locks release on COMMIT/ROLLBACK,
+ * and the session locks are released by
+ * releaseSendLock() on every non-confirmed path.
+ */
 class SalesMessageRepository
 {
     private static array $heldSendLocks = [];
+    private static array $heldRecipientLocks = [];
 
     private SalesOperationalNotifier $notifier;
 
@@ -37,6 +57,17 @@ class SalesMessageRepository
 				"approved_at",
 				"provider_message_id",
 				"source_inbound_message_id",
+				"outreach_kind",
+				"outreach_snapshot",
+				"outreach_claim_refs",
+				"outreach_language",
+				"outreach_recipient_contact_id",
+				"outreach_product_knowledge_version",
+				"outreach_snapshot_hash",
+				"outreach_company_id",
+				"outreach_channel",
+				"outreach_assertions",
+				"outreach_approved_hash",
 				"in_reply_to_provider_message_id",
 				"email_references",
 				"sent_at",
@@ -145,6 +176,17 @@ class SalesMessageRepository
 				"approved_at",
 				"provider_message_id",
 				"source_inbound_message_id",
+				"outreach_kind",
+				"outreach_snapshot",
+				"outreach_claim_refs",
+				"outreach_language",
+				"outreach_recipient_contact_id",
+				"outreach_product_knowledge_version",
+				"outreach_snapshot_hash",
+				"outreach_company_id",
+				"outreach_channel",
+				"outreach_assertions",
+				"outreach_approved_hash",
 				"in_reply_to_provider_message_id",
 				"email_references",
 				"sent_at",
@@ -183,7 +225,9 @@ class SalesMessageRepository
 	public function approve(
 		int $salesMessageId,
 		int $approvedByUserId,
-		string $expectedUpdatedAt
+		string $expectedUpdatedAt,
+		?string $approvedHash = null,
+		?array $outreachSnapshot = null
 	): void {
 		$conn = $this->connection();
 
@@ -223,6 +267,19 @@ class SalesMessageRepository
 
 			$conversationId = (int)$message["data"]["conversation_id"];
 
+			// Global lock order: recipient (6958) before
+			// conversation (6955), matching claimForSend()
+			// (6954 -> 6958 -> 6955) and suppression
+			// (6958 alone). Taking 6955 first here could
+			// deadlock against a claim holding the
+			// recipient session lock and waiting for 6955.
+			if (is_array($outreachSnapshot) && $outreachSnapshot !== []) {
+				$recipientEmail = mb_strtolower(trim((string)($outreachSnapshot['recipient_email'] ?? '')));
+				if ($recipientEmail === '') throw new \RuntimeException('OUTREACH_STALE: missing_recipient');
+				$recipientLock = pg_query_params($conn, "SELECT pg_advisory_xact_lock(6958, hashtext($1))", [$recipientEmail]);
+				if ($recipientLock === false) throw new \RuntimeException('OUTREACH_STALE: suppression_unverifiable');
+			}
+
 			// Serialize with inbound reception (6955).
 			$convLock = pg_query_params(
 				$conn,
@@ -236,19 +293,55 @@ class SalesMessageRepository
 				);
 			}
 
+			if (is_array($outreachSnapshot) && $outreachSnapshot !== []) {
+				// Suppression is checked only while holding
+				// the recipient lock, so a concurrent
+				// suppressEmail() cannot interleave between
+				// this check and the approval transition.
+				$suppressed = pg_query_params($conn, "SELECT 1 FROM sales_contact_suppressions WHERE lower(email)=$1", [$recipientEmail]);
+				if ($suppressed === false) throw new \RuntimeException('OUTREACH_STALE: suppression_unverifiable');
+				if (pg_num_rows($suppressed) > 0) throw new \RuntimeException('OUTREACH_STALE: suppressed_opt_out');
+			}
+			// update_table() only supports CURRENT_TIMESTAMP
+			// expressions, so outreach scope columns are only
+			// written when a snapshot is being persisted;
+			// omitting them preserves existing values.
+			$updateData = [
+				"status" => "APPROVED",
+				"approved" => true,
+				"approved_by_user_id" => $approvedByUserId,
+				"approved_at" => [
+					"expression" => "CURRENT_TIMESTAMP"
+				],
+				"outreach_approved_hash" => $approvedHash,
+				"updated_at" => [
+					"expression" => "CURRENT_TIMESTAMP"
+				]
+			];
+			if (is_array($outreachSnapshot) && $outreachSnapshot !== []) {
+				$updateData["outreach_snapshot"] =
+					json_encode($outreachSnapshot);
+				$updateData["outreach_snapshot_hash"] =
+					$outreachSnapshot['hash'] ?? null;
+				$updateData["outreach_company_id"] =
+					isset($outreachSnapshot['company_id'])
+						? (int)$outreachSnapshot['company_id']
+						: null;
+				$updateData["outreach_recipient_contact_id"] =
+					isset($outreachSnapshot['contact_id'])
+						? (int)$outreachSnapshot['contact_id']
+						: null;
+				$updateData["outreach_channel"] =
+					$outreachSnapshot['channel'] ?? null;
+				$updateData["outreach_language"] =
+					$outreachSnapshot['language'] ?? null;
+				$updateData["outreach_product_knowledge_version"] =
+					$outreachSnapshot['product_knowledge_version']
+						?? null;
+			}
 			$result = \update_table(
 				"sales_messages",
-				[
-					"status" => "APPROVED",
-					"approved" => true,
-					"approved_by_user_id" => $approvedByUserId,
-					"approved_at" => [
-						"expression" => "CURRENT_TIMESTAMP"
-					],
-					"updated_at" => [
-						"expression" => "CURRENT_TIMESTAMP"
-					]
-				],
+				$updateData,
 				[
 					"sales_message_id" => $salesMessageId,
 					"conversation_id" => $conversationId,
@@ -756,6 +849,7 @@ class SalesMessageRepository
         }
         if (!$alive) {
             unset(self::$heldSendLocks[$salesMessageId]);
+            unset(self::$heldRecipientLocks[$salesMessageId]);
         }
     }
 
@@ -765,7 +859,9 @@ class SalesMessageRepository
 		string $expectedUpdatedAt,
 		?string $providerMessageId = null,
 		?string $inReplyTo = null,
-		?string $references = null
+		?string $references = null,
+		?string $expectedApprovedHash = null,
+		?string $recipientEmail = null
 	): bool {
 		$this->pruneClosedSendLock($salesMessageId);
 		if (isset(self::$heldSendLocks[$salesMessageId])) {
@@ -793,6 +889,21 @@ class SalesMessageRepository
 		}
 
 		self::$heldSendLocks[$salesMessageId] = $conn;
+		$recipientEmail = $recipientEmail !== null ? mb_strtolower(trim($recipientEmail)) : null;
+		if ($recipientEmail !== null && $recipientEmail !== '') {
+			// Global lock order 6954 -> 6958 -> 6955:
+			// the recipient session lock is taken before
+			// the conversation lock inside the claim
+			// transaction and is held throughout SMTP
+			// delivery, so suppression cannot interleave
+			// between the in-claim suppression check and
+			// the send. approve() takes 6958 before 6955
+			// for the same reason; inverting either side
+			// deadlocks.
+			$rlock = pg_query_params($conn, "SELECT pg_advisory_lock(6958, hashtext($1))", [$recipientEmail]);
+			if ($rlock === false) { $this->releaseSendLock($salesMessageId); return false; }
+			self::$heldRecipientLocks[$salesMessageId] = $recipientEmail;
+		}
 
 		$claimConfirmed = false;
 		$transactionStarted = false;
@@ -848,6 +959,10 @@ class SalesMessageRepository
 				);
 			}
 
+			if ($recipientEmail !== null && $recipientEmail !== '') {
+				$supp = pg_query_params($conn, "SELECT 1 FROM sales_contact_suppressions WHERE lower(email)=$1", [$recipientEmail]);
+				if ($supp === false || pg_num_rows($supp) > 0) { pg_query($conn,'ROLLBACK'); $transactionStarted=false; return false; }
+			}
 			$result = pg_query_params(
 				$conn,
 				"UPDATE sales_messages
@@ -874,6 +989,8 @@ class SalesMessageRepository
 					AND approved = TRUE
 					AND direction = 'OUTBOUND'
 					AND updated_at = $6::timestamp
+					AND ($8::varchar IS NULL
+						OR outreach_approved_hash = $8::varchar)
 					AND NOT EXISTS (
 						SELECT 1
 						FROM sales_messages newer
@@ -894,7 +1011,8 @@ class SalesMessageRepository
 					$inReplyTo,
 					$references,
 					$expectedUpdatedAt,
-					$conversationId
+					$conversationId,
+					$expectedApprovedHash
 				]
 			);
 
@@ -968,6 +1086,32 @@ class SalesMessageRepository
                 'state; keeping lock reference.'
             );
             return;
+        }
+        // Release the recipient lock first and verify
+        // it: dropping the registry entry on an
+        // unconfirmed unlock would leak the session
+        // lock and block suppression/approval for this
+        // recipient until the connection closes. On
+        // failure both references are kept so a later
+        // releaseSendLock() can retry.
+        if (isset(self::$heldRecipientLocks[$salesMessageId])) {
+            $recipientResult = pg_query_params(
+                $lockConnection,
+                "SELECT pg_advisory_unlock(6958, hashtext($1))",
+                [self::$heldRecipientLocks[$salesMessageId]]
+            );
+            if (
+                $recipientResult === false ||
+                pg_fetch_result($recipientResult, 0, 0) !== 't'
+            ) {
+                error_log(
+                    'releaseSendLock: recipient ' .
+                    'pg_advisory_unlock did not confirm ' .
+                    'release; keeping lock references.'
+                );
+                return;
+            }
+            unset(self::$heldRecipientLocks[$salesMessageId]);
         }
         $result = pg_query_params(
             $lockConnection,
@@ -1270,16 +1414,22 @@ class SalesMessageRepository
     public function editDraft(
         int $salesMessageId,
         string $message,
-        string $expectedUpdatedAt
+        string $expectedUpdatedAt,
+        ?string $subject = null,
+        ?array $retainedAssertions = null
     ): bool {
         $result = pg_query_params(
             $this->connection(),
             "UPDATE sales_messages
              SET message = $2,
+                 subject = COALESCE($4, subject),
                  status = 'PENDING_APPROVAL',
                  approved = FALSE,
                  approved_by_user_id = NULL,
                  approved_at = NULL,
+                 outreach_approved_hash = NULL,
+                 outreach_assertions = COALESCE($5::jsonb, outreach_assertions),
+                 outreach_claim_refs = CASE WHEN $5::jsonb IS NULL THEN outreach_claim_refs ELSE COALESCE((SELECT jsonb_agg(DISTINCT ref) FROM jsonb_array_elements($5::jsonb) a, jsonb_array_elements_text(a->'refs') ref), '[]'::jsonb) END,
                  updated_at = CURRENT_TIMESTAMP
              WHERE sales_message_id = $1
                AND direction = 'OUTBOUND'
@@ -1288,7 +1438,52 @@ class SalesMessageRepository
                )
                AND updated_at = $3::timestamp
              RETURNING sales_message_id",
-            [$salesMessageId, $message, $expectedUpdatedAt]
+            [$salesMessageId, $message, $expectedUpdatedAt, $subject, $retainedAssertions === null ? null : (json_encode($retainedAssertions) ?: '[]')]
+        );
+        return $result !== false &&
+            pg_num_rows($result) === 1;
+    }
+
+    /** Replace an initial outreach draft after explicit
+     * regeneration; approval is invalidated. */
+    public function replaceOutreachDraft(
+        int $salesMessageId,
+        string $subject,
+        string $message,
+        string $expectedUpdatedAt,
+        array $snapshot,
+        array $claimRefs,
+        ?string $model,
+        array $assertions = []
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_messages SET
+                subject = $2, message = $3,
+                status = 'PENDING_APPROVAL',
+                approved = FALSE,
+                approved_by_user_id = NULL,
+                approved_at = NULL,
+                ai_model = $7,
+                outreach_snapshot = $5::jsonb,
+                outreach_claim_refs = $6::jsonb,
+                outreach_assertions = $9::jsonb,
+                outreach_approved_hash = NULL,
+                outreach_snapshot_hash = $8,
+                updated_at = CURRENT_TIMESTAMP
+             WHERE sales_message_id = $1
+               AND outreach_kind = 'INITIAL'
+               AND status IN ('PENDING_APPROVAL','APPROVED','DRAFT')
+               AND updated_at = $4::timestamp
+             RETURNING sales_message_id",
+            [
+                $salesMessageId, $subject, $message,
+                $expectedUpdatedAt,
+                json_encode($snapshot) ?: '{}',
+                json_encode($claimRefs) ?: '[]',
+                $model, $snapshot['hash'] ?? null,
+                json_encode($assertions) ?: '[]',
+            ]
         );
         return $result !== false &&
             pg_num_rows($result) === 1;
@@ -1385,6 +1580,228 @@ class SalesMessageRepository
             }
             throw $e;
         }
+    }
+
+    /**
+     * Insert initial draft and complete its job in one
+     * transaction, fenced by the worker claim token and
+     * the company/contact/channel duplicate scope. A late
+     * or fenced-out worker persists nothing.
+     */
+    public function createOutreachDraftFenced(
+        array $data,
+        int $jobId,
+        string $claimToken
+    ): ?int {
+        $conn = $this->connection();
+        if (pg_transaction_status($conn) !== PGSQL_TRANSACTION_IDLE
+            || !pg_query($conn, 'BEGIN ISOLATION LEVEL READ COMMITTED')) {
+            throw new \RuntimeException('Could not begin outreach persistence.');
+        }
+        try {
+            $scope = pg_query_params(
+                $conn,
+                "SELECT pg_advisory_xact_lock(6961, hashtext($1))",
+                [($data['outreach_company_id'] ?? 0) . ':'
+                    . ($data['outreach_recipient_contact_id'] ?? 0)
+                    . ':EMAIL']
+            );
+            if ($scope === false) {
+                throw new \RuntimeException('Could not lock outreach scope.');
+            }
+            $job = pg_query_params(
+                $conn,
+                "SELECT sales_company_id, conversation_id,
+                        sales_contact_id, kind
+                 FROM sales_outreach_jobs
+                 WHERE sales_outreach_job_id = $1
+                   AND status = 'PROCESSING'
+                   AND claim_token = $2
+                 FOR UPDATE",
+                [$jobId, $claimToken]
+            );
+            if ($job === false || pg_num_rows($job) !== 1) {
+                pg_query($conn, 'ROLLBACK');
+                return null;
+            }
+            $jobRow = pg_fetch_assoc($job) ?: [];
+            if (($jobRow['kind'] ?? '') !== 'INITIAL'
+                || (int)$jobRow['sales_company_id']
+                    !== (int)($data['outreach_company_id'] ?? 0)
+                || (int)$jobRow['conversation_id']
+                    !== (int)($data['conversation_id'] ?? 0)
+                || (int)$jobRow['sales_contact_id']
+                    !== (int)($data['outreach_recipient_contact_id'] ?? 0)) {
+                pg_query($conn, 'ROLLBACK');
+                return null;
+            }
+            $existing = pg_query_params(
+                $conn,
+                "SELECT sales_message_id FROM sales_messages
+                 WHERE outreach_kind = 'INITIAL'
+                   AND status <> 'DISCARDED'
+                   AND outreach_company_id = $1
+                   AND outreach_recipient_contact_id = $2
+                   AND outreach_channel = 'EMAIL'
+                 LIMIT 1",
+                [$data['outreach_company_id'],
+                 $data['outreach_recipient_contact_id']]
+            );
+            if ($existing === false) {
+                throw new \RuntimeException('Could not check outreach scope.');
+            }
+            if (pg_num_rows($existing) === 1) {
+                $existingId = (int)pg_fetch_result($existing, 0, 0);
+                $done = pg_query_params(
+                    $conn,
+                    "UPDATE sales_outreach_jobs
+                     SET status = 'COMPLETED', claim_token = NULL,
+                         sales_message_id = $3,
+                         updated_at = CURRENT_TIMESTAMP
+                     WHERE sales_outreach_job_id = $1
+                       AND status = 'PROCESSING'
+                       AND claim_token = $2",
+                    [$jobId, $claimToken, $existingId]
+                );
+                if ($done === false || pg_affected_rows($done) !== 1
+                    || !pg_query($conn, 'COMMIT')) {
+                    throw new \RuntimeException('Could not complete outreach job.');
+                }
+                return $existingId;
+            }
+            $messageId = $this->createAiDraft($data);
+            $done = pg_query_params(
+                $conn,
+                "UPDATE sales_outreach_jobs
+                 SET status = 'COMPLETED', claim_token = NULL,
+                     sales_message_id = $3,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE sales_outreach_job_id = $1
+                   AND status = 'PROCESSING'
+                   AND claim_token = $2",
+                [$jobId, $claimToken, $messageId]
+            );
+            if ($done === false || pg_affected_rows($done) !== 1) {
+                pg_query($conn, 'ROLLBACK');
+                return null;
+            }
+            if (!pg_query($conn, 'COMMIT')) {
+                throw new \RuntimeException('Could not commit outreach draft.');
+            }
+            return $messageId;
+        } catch (\Throwable $e) {
+            @pg_query($conn, 'ROLLBACK');
+            throw $e;
+        }
+    }
+
+    /**
+     * Replace a draft from async regeneration only while
+     * the job claim and exact draft version still hold;
+     * manual edits / approval after enqueue win.
+     */
+    public function replaceOutreachDraftFenced(
+        int $salesMessageId,
+        string $subject,
+        string $message,
+        string $expectedUpdatedAt,
+        array $snapshot,
+        array $claimRefs,
+        ?string $model,
+        array $assertions,
+        int $jobId,
+        string $claimToken
+    ): bool {
+        $conn = $this->connection();
+        if (pg_transaction_status($conn) !== PGSQL_TRANSACTION_IDLE
+            || !pg_query($conn, 'BEGIN ISOLATION LEVEL READ COMMITTED')) {
+            throw new \RuntimeException('Could not begin regeneration persistence.');
+        }
+        try {
+            $job = pg_query_params(
+                $conn,
+                "SELECT kind, target_message_id, expected_updated_at,
+                        sales_company_id, conversation_id,
+                        sales_contact_id
+                 FROM sales_outreach_jobs
+                 WHERE sales_outreach_job_id = $1
+                   AND status = 'PROCESSING'
+                   AND claim_token = $2
+                 FOR UPDATE",
+                [$jobId, $claimToken]
+            );
+            if ($job === false || pg_num_rows($job) !== 1) {
+                pg_query($conn, 'ROLLBACK');
+                return false;
+            }
+            $jobRow = pg_fetch_assoc($job) ?: [];
+            if (($jobRow['kind'] ?? '') !== 'REGENERATE'
+                || (int)($jobRow['target_message_id'] ?? 0)
+                    !== $salesMessageId
+                || strtotime((string)(
+                    $jobRow['expected_updated_at'] ?? ''
+                )) !== strtotime($expectedUpdatedAt)) {
+                pg_query($conn, 'ROLLBACK');
+                return false;
+            }
+            $replaced = $this->replaceOutreachDraft(
+                $salesMessageId, $subject, $message,
+                $expectedUpdatedAt, $snapshot, $claimRefs,
+                $model, $assertions
+            );
+            if (!$replaced) {
+                pg_query($conn, 'ROLLBACK');
+                return false;
+            }
+            $done = pg_query_params(
+                $conn,
+                "UPDATE sales_outreach_jobs
+                 SET status = 'COMPLETED', claim_token = NULL,
+                     sales_message_id = $3,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE sales_outreach_job_id = $1
+                   AND status = 'PROCESSING'
+                   AND claim_token = $2",
+                [$jobId, $claimToken, $salesMessageId]
+            );
+            if ($done === false || pg_affected_rows($done) !== 1) {
+                pg_query($conn, 'ROLLBACK');
+                return false;
+            }
+            if (!pg_query($conn, 'COMMIT')) {
+                throw new \RuntimeException('Could not commit regeneration.');
+            }
+            return true;
+        } catch (\Throwable $e) {
+            @pg_query($conn, 'ROLLBACK');
+            throw $e;
+        }
+    }
+
+    public function findInitialOutreachScope(
+        int $companyId,
+        int $contactId
+    ): ?array {
+        $result = pg_query_params(
+            $this->connection(),
+            "SELECT sales_message_id, conversation_id, status,
+                    ai_model
+             FROM sales_messages
+             WHERE outreach_kind = 'INITIAL'
+               AND status <> 'DISCARDED'
+               AND outreach_company_id = $1
+               AND outreach_recipient_contact_id = $2
+               AND outreach_channel = 'EMAIL'
+             ORDER BY sales_message_id LIMIT 1",
+            [$companyId, $contactId]
+        );
+        if ($result === false) {
+            throw new \RuntimeException(
+                'Could not check initial outreach scope.'
+            );
+        }
+        return pg_num_rows($result) === 1
+            ? (pg_fetch_assoc($result) ?: null) : null;
     }
 
     public function hasNewerInbound(

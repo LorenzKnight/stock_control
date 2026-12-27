@@ -819,6 +819,31 @@ CREATE TABLE IF NOT EXISTS sales_messages (
 	source_inbound_message_id INTEGER NULL
 		REFERENCES sales_messages(sales_message_id)
 		ON DELETE SET NULL,
+	-- Phase 4 outreach metadata (migration 007)
+	outreach_kind VARCHAR(30) NULL
+		CHECK (outreach_kind IS NULL OR outreach_kind IN ('INITIAL')),
+	outreach_snapshot JSONB NULL
+		CHECK (outreach_snapshot IS NULL
+			OR jsonb_typeof(outreach_snapshot) = 'object'),
+	outreach_claim_refs JSONB NULL
+		CHECK (outreach_claim_refs IS NULL
+			OR jsonb_typeof(outreach_claim_refs) = 'array'),
+	outreach_language VARCHAR(10) NULL,
+	outreach_recipient_contact_id INTEGER NULL
+		REFERENCES sales_contacts(sales_contact_id)
+		ON DELETE SET NULL,
+	outreach_product_knowledge_version VARCHAR(64) NULL,
+	outreach_snapshot_hash VARCHAR(64) NULL,
+	outreach_company_id INTEGER NULL
+		REFERENCES sales_companies(sales_company_id)
+		ON DELETE SET NULL,
+	outreach_channel VARCHAR(20) NULL
+		CHECK (outreach_channel IS NULL
+			OR outreach_channel IN ('EMAIL')),
+	outreach_assertions JSONB NULL
+		CHECK (outreach_assertions IS NULL
+			OR jsonb_typeof(outreach_assertions) = 'array'),
+	outreach_approved_hash VARCHAR(64) NULL,
 	status VARCHAR(30) DEFAULT 'DRAFT', -- DRAFT | PENDING_APPROVAL | APPROVED | SENDING | SEND_UNCERTAIN | SENT | DELIVERED | RECEIVED | FAILED
 	ai_generated BOOLEAN DEFAULT FALSE,
 	ai_model VARCHAR(100) NULL,
@@ -1337,3 +1362,102 @@ ON sales_qualification_history (
     qualified_at DESC,
     sales_qualification_history_id DESC
 );
+
+-- AI SALES: Personalized outreach (migration 007;
+-- keep convergent). Columns declared inline above.
+
+CREATE UNIQUE INDEX IF NOT EXISTS
+    idx_sales_messages_initial_outreach_unique
+ON sales_messages (conversation_id)
+WHERE outreach_kind = 'INITIAL'
+  AND status <> 'DISCARDED';
+
+CREATE TABLE IF NOT EXISTS sales_contact_suppressions (
+    sales_contact_suppression_id SERIAL PRIMARY KEY,
+    email VARCHAR(255) NOT NULL,
+    reason VARCHAR(100) NOT NULL DEFAULT 'OPT_OUT',
+    source VARCHAR(100) NULL,
+    sales_company_id INTEGER NULL
+        REFERENCES sales_companies(sales_company_id)
+        ON DELETE SET NULL,
+    sales_contact_id INTEGER NULL
+        REFERENCES sales_contacts(sales_contact_id)
+        ON DELETE SET NULL,
+    created_by INTEGER NULL
+        REFERENCES users(user_id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS
+    idx_sales_contact_suppressions_email_lower
+ON sales_contact_suppressions (lower(email));
+
+CREATE TABLE IF NOT EXISTS sales_outreach_jobs (
+    sales_outreach_job_id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL
+        REFERENCES users(user_id) ON DELETE CASCADE,
+    sales_company_id INTEGER NOT NULL
+        REFERENCES sales_companies(sales_company_id)
+        ON DELETE CASCADE,
+    conversation_id INTEGER NOT NULL
+        REFERENCES sales_conversations(conversation_id)
+        ON DELETE CASCADE,
+    sales_contact_id INTEGER NOT NULL
+        REFERENCES sales_contacts(sales_contact_id)
+        ON DELETE CASCADE,
+    kind VARCHAR(20) NOT NULL DEFAULT 'INITIAL'
+        CHECK (kind IN ('INITIAL', 'REGENERATE')),
+    channel VARCHAR(20) NOT NULL DEFAULT 'EMAIL'
+        CHECK (channel IN ('EMAIL')),
+    target_message_id INTEGER NULL
+        REFERENCES sales_messages(sales_message_id)
+        ON DELETE CASCADE,
+    expected_updated_at TIMESTAMP NULL,
+    request_key VARCHAR(128) NOT NULL,
+    request_payload JSONB NOT NULL DEFAULT '{}'::jsonb
+        CHECK (jsonb_typeof(request_payload) = 'object'),
+    status VARCHAR(20) NOT NULL DEFAULT 'PENDING'
+        CHECK (status IN (
+            'PENDING', 'PROCESSING', 'COMPLETED', 'FAILED'
+        )),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    claimed_at TIMESTAMPTZ NULL,
+    claim_token VARCHAR(64) NULL,
+    sales_message_id INTEGER NULL
+        REFERENCES sales_messages(sales_message_id)
+        ON DELETE SET NULL,
+    last_error TEXT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (user_id, request_key)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS
+    idx_sales_outreach_jobs_active_conversation
+ON sales_outreach_jobs (conversation_id)
+WHERE status IN ('PENDING', 'PROCESSING');
+
+CREATE UNIQUE INDEX IF NOT EXISTS
+    idx_sales_outreach_jobs_active_scope
+ON sales_outreach_jobs (
+    sales_company_id, sales_contact_id, channel
+)
+WHERE status IN ('PENDING', 'PROCESSING');
+
+CREATE UNIQUE INDEX IF NOT EXISTS
+    idx_sales_messages_initial_outreach_scope_unique
+ON sales_messages (
+    outreach_company_id,
+    outreach_recipient_contact_id,
+    outreach_channel
+)
+WHERE outreach_kind = 'INITIAL'
+  AND status <> 'DISCARDED'
+  AND outreach_company_id IS NOT NULL
+  AND outreach_recipient_contact_id IS NOT NULL
+  AND outreach_channel IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_sales_outreach_jobs_pending
+ON sales_outreach_jobs (next_attempt_at)
+WHERE status = 'PENDING';
