@@ -769,7 +769,7 @@ final class SalesOutreachPolicy
 			'i','pa','av','till','som','ar','er','ert','era',
 			'allstockcontrol','hola','hello','hej','gracias',
 			'thanks','tack','saludos','regards','vanliga',
-			'halsningar','equipo','team','teamets','vimos','saw','sag','desde','fran','que','att','that',
+			'halsningar','equipo','team','teamets','vimos','saw','sag','desde','fran','que','att','that','trabaja','arbetar','works','inom','opera','operates',
 		]);
 		$out = [];
 		foreach (explode(' ', self::fold($text)) as $token) {
@@ -788,6 +788,25 @@ final class SalesOutreachPolicy
 		string $kind,
 		array $refs = []
 	): bool {
+		// Canonical product wording is grounded by definition;
+		// check it before lexical matching against the English
+		// capability description, which ES/SV wording cannot pass.
+		if ($kind === 'product_capability') {
+			foreach ($refs as $ref) {
+				if (!str_starts_with((string)$ref, 'product:')) {
+					continue;
+				}
+				$key = substr((string)$ref, 8);
+				foreach (['es', 'en', 'sv'] as $lang) {
+					if (self::fold($assertion) === self::fold(
+						SalesProductKnowledge::capabilityText($key, $lang)
+					)) {
+						return true;
+					}
+				}
+			}
+			return false; // only canonical grounded wording
+		}
 		$assertionTokens = self::tokens($assertion);
 		if ($assertionTokens === []) {
 			return false;
@@ -808,8 +827,16 @@ final class SalesOutreachPolicy
 			'tiempo' => 'time', 'realtid' => 'time',
 			'real' => 'time', 'niveles' => 'levels',
 			'nivaer' => 'levels', 'minimos' => 'minimum',
-			'miniminivaer' => 'minimum', 'distribuye'=>'distributes','distribuidor'=>'distributes','distribuidora'=>'distributes','distribuerar'=>'distributes','grossist'=>'wholesale','mayorista'=>'wholesale','repuestos'=>'parts','reservdelar'=>'parts','automotriz'=>'automotive','automotrices'=>'automotive','fordon'=>'automotive','almacen'=>'warehouse','lagerlokal'=>'warehouse','sucursal'=>'branch','filial'=>'branch','butik'=>'branch','tienda'=>'retail','detaljhandel'=>'retail','importador'=>'importer','importor'=>'importer','trabaja'=>'works','comercio'=>'retail','minorista'=>'retail','detaljhandel'=>'retail','importacion'=>'importer','importing'=>'importer','opera'=>'operates','operates'=>'operates','arbetar'=>'works','vimos'=>'saw','sag'=>'saw',
+			'miniminivaer' => 'minimum', 'distribuye'=>'distributes','distribution'=>'distributes','distribucion'=>'distributes','distribuidor'=>'distributes','distribuidora'=>'distributes','distribuerar'=>'distributes','grossist'=>'wholesale','mayorista'=>'wholesale','repuestos'=>'parts','reservdelar'=>'parts','automotriz'=>'automotive','automotrices'=>'automotive','fordon'=>'automotive','almacen'=>'warehouse','lagerlokal'=>'warehouse','sucursal'=>'branch','filial'=>'branch','butik'=>'branch','tienda'=>'retail','detaljhandel'=>'retail','importador'=>'importer','importor'=>'importer','trabaja'=>'works','comercio'=>'retail','minorista'=>'retail','importacion'=>'importer','import'=>'importer','importing'=>'importer','opera'=>'operates','operates'=>'operates','arbetar'=>'works','vimos'=>'saw','sag'=>'saw',
 		];
+		// Support tokens also count under their normalized
+		// synonym form (e.g. evidence "distribution" supports
+		// the paraphrase verb "distributes").
+		foreach (array_keys($support) as $supportToken) {
+			if (isset($synonyms[$supportToken])) {
+				$support[$synonyms[$supportToken]] = true;
+			}
+		}
 		$matched = 0;
 		foreach ($assertionTokens as $token) {
 			$normalized = $synonyms[$token] ?? $token;
@@ -823,13 +850,6 @@ final class SalesOutreachPolicy
 		if ($matched !== count($assertionTokens)) return false;
 		$neg = '/\\b(no|not|never|nunca|jamas|aldrig|inte|sin|utan)\\b/iu';
 		if ((bool)preg_match($neg,$assertion) !== (bool)preg_match($neg,$supportText)) return false;
-		if ($kind === 'product_capability') {
-			foreach ($refs as $ref) if (str_starts_with((string)$ref,'product:')) {
-				$key=substr((string)$ref,8);
-				foreach (['es','en','sv'] as $lang) if (self::fold($assertion)===self::fold(SalesProductKnowledge::capabilityText($key,$lang))) return true;
-			}
-			return false; // only canonical grounded wording
-		}
 		// Reversed/materially reordered company claims:
 		// supported token positions must not go backwards,
 		// except constrained paraphrases (Vimos/We saw/Vi såg).
@@ -926,7 +946,7 @@ final class SalesOutreachPolicy
 				$support .= ' ' . $refsById[$ref]['text'];
 				$cleanRefs[] = $ref;
 			}
-			if (!self::assertionSupported($text, $support, $kind, is_array($refs)?$refs:[])) {
+			if (!self::assertionSupported($text, $support, $kind, $refs)) {
 				$errors[] = 'unsupported_assertion';
 			}
 			if ($kind === 'opportunity'
@@ -1094,9 +1114,29 @@ final class SalesOutreachPolicy
 		$warehouse = (bool)preg_match('/warehouse|almacen|lagerlokal/u',$evidenceText);
 		$evidenceSentence = null;
 		if ($confirmed !== null && $category !== null) {
-			if ($language==='es') $evidenceSentence = 'Vimos que '.$companyName.($category==='distribution' ? ' distribuye '.($auto?'repuestos automotrices':'productos').($warehouse?' desde un almacén':'') : $category==='retail' ? ' trabaja en comercio minorista' : $category==='import' ? ' trabaja en importación' : ' opera desde un almacén').'.';
-			elseif ($language==='sv') $evidenceSentence = 'Vi såg att '.$companyName.($category==='distribution' ? ' distribuerar '.($auto?'reservdelar till fordon':'produkter').($warehouse?' från en lagerlokal':'') : $category==='retail' ? ' arbetar inom detaljhandel' : $category==='import' ? ' arbetar med import' : ' arbetar från en lagerlokal').'.';
-			else $evidenceSentence = 'We saw that '.$companyName.($category==='distribution' ? ' distributes '.($auto?'automotive parts':'products').($warehouse?' from a warehouse':'') : $category==='retail' ? ' works in retail' : $category==='import' ? ' works in importing' : ' operates from a warehouse').'.';
+			$categoryText = [
+				'es' => [
+					'distribution' => ' distribuye'.($auto ? ' repuestos automotrices' : '').($warehouse ? ' desde un almacén' : ''),
+					'retail' => ' trabaja en comercio minorista',
+					'import' => ' trabaja en importación',
+					'warehouse' => ' opera desde un almacén',
+				],
+				'sv' => [
+					'distribution' => ' distribuerar'.($auto ? ' reservdelar till fordon' : '').($warehouse ? ' från en lagerlokal' : ''),
+					'retail' => ' arbetar inom detaljhandel',
+					'import' => ' arbetar med import',
+					'warehouse' => ' arbetar från en lagerlokal',
+				],
+				'en' => [
+					'distribution' => ' distributes'.($auto ? ' automotive parts' : '').($warehouse ? ' from a warehouse' : ''),
+					'retail' => ' works in retail',
+					'import' => ' works in importing',
+					'warehouse' => ' operates from a warehouse',
+				],
+			];
+			$langKey = isset($categoryText[$language]) ? $language : 'en';
+			$prefix = ['es' => 'Vimos que ', 'sv' => 'Vi såg att ', 'en' => 'We saw that '][$langKey];
+			$evidenceSentence = $prefix.$companyName.$categoryText[$langKey][$category].'.';
 		}
 		if ($language==='es') {
 			$lines[] = $contactName ? 'Hola '.$contactName.',' : 'Hola,';
