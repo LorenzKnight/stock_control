@@ -1,13 +1,8 @@
 <?php
 
-use App\AiSales\SalesCompanyRepository;
-use App\AiSales\SalesContactRepository;
-use App\AiSales\SalesConversationRepository;
-use App\AiSales\SalesConversationService;
-use App\AiSales\SalesLeadRepository;
-use App\AiSales\SalesLeadService;
+use App\AiSales\DraftGenerationDefinitiveException;
+use App\AiSales\SalesInitialOutreachService;
 use App\AiSales\SalesOutreachJobRepository;
-use App\AiSales\SalesOutreachPolicy;
 
 require_once('../inc/cors.php');
 require_once('../logic/stock_be.php');
@@ -43,111 +38,65 @@ try {
 			"sales_company_id and request_key are required."
 		);
 	}
-	$companies = new SalesCompanyRepository();
-	$contacts = new SalesContactRepository();
-	$company = $companies->findById($companyId);
-	if ($company === null) {
-		throw new Exception("Sales company not found.");
-	}
-	$contact = null;
-	if ($contactId > 0) {
-		$contact = $contacts->findById($contactId);
-	} else {
-		$result = $contacts->findByCompanyId($companyId);
-		foreach ($result["data"] ?? [] as $candidate) {
-			if (SalesOutreachPolicy::truthy(
-				$candidate["is_primary"] ?? false
-			)) {
-				$contact = $candidate;
-				break;
-			}
-		}
-	}
-	if ($contact === null
-		|| (int)($contact["sales_company_id"] ?? 0)
-			!== $companyId) {
-		throw new Exception("Sales contact not found for company.");
-	}
-	// Internal draft generation: no communication
-	// eligibility confirmation is required, accepted or
-	// recorded here. The operator confirms explicitly at
-	// draft approval; sending revalidates it. Recipient
-	// restrictions (verified email provenance, ownership,
-	// rejected, do-not-contact, suppression fail-closed)
-	// still block generation.
-	$jobs = new SalesOutreachJobRepository();
-	try {
-		$suppressed = $jobs->suppressedEmails();
-	} catch (Throwable $e) {
-		$suppressed = null; // fail closed below
-	}
-	$eligibility =
-		SalesOutreachPolicy::generationEligibility(
-			$company,
-			$contact,
-			$suppressed
+	// Internal draft generation for the selected recipient:
+	// no communication eligibility confirmation is required,
+	// accepted or recorded here. The operator confirms
+	// explicitly at draft approval; sending revalidates it.
+	// Canonical generation eligibility (verified email
+	// recipient, who need not be the company/lead primary,
+	// plus company lead prerequisites) is enforced by the
+	// service, which creates/reuses lead + EMAIL conversation
+	// and enqueues the job atomically.
+	$result = SalesInitialOutreachService::makeDefault()
+		->queueInitialOutreach(
+			$userId,
+			$companyId,
+			$contactId,
+			$requestKey,
+			$language
 		);
-	if (!$eligibility["eligible"]) {
+	http_response_code(202);
+	$response = [
+		"success" => true,
+		"message" => "Outreach generation queued.",
+		"data" => [
+			"job" => SalesOutreachJobRepository::publicView(
+				$result["job"]
+			),
+			"conversation_id" => $result["conversation_id"],
+			"sales_lead_id" => $result["sales_lead_id"],
+			"sales_contact_id" => $result["sales_contact_id"],
+			"language" => $result["language"],
+			"generation_eligible" => true,
+			"confirmation_required_at_approval" => true,
+		],
+	];
+} catch (DraftGenerationDefinitiveException $e) {
+	$message = $e->getMessage();
+	if (str_starts_with($message, "OUTREACH_INELIGIBLE: ")) {
 		http_response_code(422);
 		$response = [
 			"success" => false,
 			"message" => "Recipient is not eligible for outreach.",
 			"data" => [
 				"generation_eligible" => false,
-				"reasons" => $eligibility["reasons"],
+				"reasons" => array_values(array_filter(
+					explode(
+						",",
+						substr(
+							$message,
+							strlen("OUTREACH_INELIGIBLE: ")
+						)
+					)
+				)),
 			],
 		];
-		echo json_encode($response);
-		exit;
+	} else {
+		error_log("[AI Sales] generate outreach failed: "
+			. (new ReflectionClass($e))->getShortName());
+		$response["message"] =
+			"Could not queue outreach generation.";
 	}
-	// Explicit operator action: lead + conversation are
-	// created/reused here, never by qualification/research.
-	$leadService = new SalesLeadService(
-		new SalesLeadRepository()
-	);
-	$lead = $leadService->createFromQualifiedCompany(
-		$company, $contact, $userId
-	);
-	$conversationService = new SalesConversationService(
-		new SalesConversationRepository()
-	);
-	$conversation = $conversationService
-		->getOrCreateInitialConversation($lead, $contact);
-	if (strtoupper((string)($conversation["channel"] ?? ''))
-		!== 'EMAIL') {
-		throw new RuntimeException(
-			"Initial outreach requires an EMAIL conversation."
-		);
-	}
-	$resolvedLanguage = SalesOutreachPolicy::language(
-		$language, $contact, $company
-	);
-	$job = $jobs->enqueue(
-		$userId,
-		$companyId,
-		(int)$conversation["conversation_id"],
-		(int)$contact["sales_contact_id"],
-		$requestKey,
-		[
-			"language" => $resolvedLanguage,
-			"operator_confirmation" => null,
-		]
-	);
-	http_response_code(202);
-	$response = [
-		"success" => true,
-		"message" => "Outreach generation queued.",
-		"data" => [
-			"job" => SalesOutreachJobRepository::publicView($job),
-			"conversation_id" =>
-				(int)$conversation["conversation_id"],
-			"sales_contact_id" =>
-				(int)$contact["sales_contact_id"],
-			"language" => $resolvedLanguage,
-			"generation_eligible" => true,
-			"confirmation_required_at_approval" => true,
-		],
-	];
 } catch (InvalidArgumentException $e) {
 	$response["message"] = $e->getMessage();
 } catch (Throwable $e) {

@@ -96,6 +96,23 @@ class SalesOutreachJobRepository
 		}
 		$conn = $this->connection();
 		$payloadJson = json_encode($payload) ?: '{}';
+		// Inside the recipient-integration transaction a
+		// unique violation (request key or active scope)
+		// must not poison the transaction before the
+		// existing/active job can be resolved: isolate the
+		// insert behind a savepoint and roll back to it on
+		// conflict. The caller then decides whether the
+		// whole transaction commits (idempotent replay) or
+		// rolls back (conflict), leaving no partial lead
+		// or conversation behind.
+		$inTransaction = pg_transaction_status($conn)
+			!== PGSQL_TRANSACTION_IDLE;
+		if ($inTransaction
+			&& !pg_query($conn, 'SAVEPOINT outreach_enqueue')) {
+			throw new \RuntimeException(
+				'Could not enqueue outreach generation.'
+			);
+		}
 		$result = pg_query_params(
 			$conn,
 			"INSERT INTO sales_outreach_jobs (
@@ -116,11 +133,25 @@ class SalesOutreachJobRepository
 			]
 		);
 		if ($result !== false && pg_num_rows($result) === 1) {
+			if ($inTransaction) {
+				pg_query(
+					$conn, 'RELEASE SAVEPOINT outreach_enqueue'
+				);
+			}
 			$job = $this->normalize(
 				pg_fetch_assoc($result) ?: []
 			);
 			$job['created'] = true;
 			return $job;
+		}
+		if ($inTransaction) {
+			pg_query(
+				$conn,
+				'ROLLBACK TO SAVEPOINT outreach_enqueue'
+			);
+			pg_query(
+				$conn, 'RELEASE SAVEPOINT outreach_enqueue'
+			);
 		}
 		$existing = pg_query_params(
 			$conn,
@@ -186,6 +217,71 @@ class SalesOutreachJobRepository
 		throw new \RuntimeException(
 			'Could not enqueue outreach generation.'
 		);
+	}
+
+	/**
+	 * Atomic recipient integration: run $work (lead +
+	 * conversation + job enqueue) in one transaction
+	 * serialized per company by advisory lock namespace
+	 * 6959, so concurrent Generate requests cannot create
+	 * duplicate leads/conversations/jobs and a failure at
+	 * any step leaves no partial rows. The lock is taken
+	 * alone (no other advisory lock is acquired inside),
+	 * which cannot invert the global order
+	 * 6954 send -> 6958 recipient -> 6955 conversation;
+	 * it is released by COMMIT/ROLLBACK. A foreign open
+	 * transaction is never joined, committed or rolled
+	 * back. No external call may run inside $work.
+	 */
+	public function withCompanyRecipientLock(
+		int $companyId,
+		callable $work
+	): mixed {
+		if ($companyId <= 0) {
+			throw new \InvalidArgumentException(
+				'Invalid sales company ID.'
+			);
+		}
+		$conn = $this->connection();
+		// Lead/conversation repositories use the global
+		// connection; align it so every write in $work
+		// participates in this transaction.
+		$GLOBALS['sql'] = $conn;
+		if (pg_transaction_status($conn)
+			!== PGSQL_TRANSACTION_IDLE) {
+			throw new \RuntimeException(
+				'OUTREACH_TRANSACTION_UNAVAILABLE'
+			);
+		}
+		if (!pg_query(
+			$conn, 'BEGIN ISOLATION LEVEL READ COMMITTED'
+		)) {
+			throw new \RuntimeException(
+				'Could not begin outreach transaction.'
+			);
+		}
+		try {
+			$lock = pg_query_params(
+				$conn,
+				'SELECT pg_advisory_xact_lock(6959, $1)',
+				[$companyId]
+			);
+			if ($lock === false) {
+				throw new \RuntimeException(
+					'Could not lock outreach recipient scope.'
+				);
+			}
+			$result = $work();
+			if (!pg_query($conn, 'COMMIT')) {
+				throw new \RuntimeException(
+					'Could not commit outreach transaction.'
+				);
+			}
+			return $result;
+		} catch (\Throwable $e) {
+			@pg_query($conn, 'ROLLBACK');
+			throw $e;
+		}
 	}
 
 	public function findForUser(int $jobId, int $userId): ?array

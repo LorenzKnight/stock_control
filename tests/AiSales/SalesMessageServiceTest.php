@@ -98,7 +98,13 @@ final class SalesMessageServiceTest extends TestCase
 				"city" => "Göteborg",
 				"industry" => "Logistics",
 				"language" => "en",
-				"description" => null
+				"description" => null,
+				"qualification_status" => "COMPLETED",
+				"qualification_level" => "HIGH",
+				"qualification_score" => 82,
+				"qualification_reason" =>
+					"Strong inventory relevance.",
+				"contact_search_status" => "COMPLETED"
 			],
 			$overrides
 		);

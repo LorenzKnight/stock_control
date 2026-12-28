@@ -9796,10 +9796,15 @@ WORKER
 			. "language, research_status, business_activity, "
 			. "research_evidence, "
 			. "qualification_model_version, "
-			. "business_fit_score) VALUES "
+			. "business_fit_score, qualification_status, "
+			. "qualification_level, qualification_score, "
+			. "qualification_reason, "
+			. "contact_search_status) VALUES "
 			. "('Decoupled Co', 'en', 'COMPLETED', "
 			. "'Distributes automotive parts from a warehouse', "
-			. $evidence . ", 'evidence-v1', 62) "
+			. $evidence . ", 'evidence-v1', 62, 'COMPLETED', "
+			. "'MEDIUM', 62, 'Inventory relevance.', "
+			. "'COMPLETED') "
 			. "RETURNING sales_company_id"
 		);
 		$provenance = pg_escape_literal(
@@ -10490,4 +10495,704 @@ WORKER
 		}
 		@unlink($worker);
 	}
+	/**
+	 * Sanitized Rodasi-like / Pro American-like fixture:
+	 * qualified company whose primary contact is a
+	 * WhatsApp/phone contact, plus a general official
+	 * email recipient that is not primary.
+	 *
+	 * @return array{company_id:int,primary_id:int,
+	 *   recipient_id:int}
+	 */
+	private function outreachRecipientFixture(
+		string $name,
+		string $primaryChannel,
+		string $email,
+		int $score = 62,
+		array $companyOverrides = []
+	): array {
+		$evidence = json_encode([
+			'identity_fields' => [[
+				'field' => 'business_activity',
+				'value' => 'Distributes automotive '
+					. 'parts from a warehouse',
+				'state' => 'verified',
+				'strength' => 'official',
+				'source_urls' => ['https://example.com/'],
+			]],
+			'claims' => [],
+			'unknowns' => [],
+			'evidence' => [[
+				'url' => 'https://example.com/',
+			]],
+		]);
+		$company = array_merge([
+			'qualification_status' => 'COMPLETED',
+			'qualification_level' => 'MEDIUM',
+			'qualification_score' => $score,
+			'qualification_reason' => 'Inventory relevance.',
+			'contact_search_status' => 'COMPLETED',
+		], $companyOverrides);
+		$insert = pg_query_params(
+			self::$connection,
+			"INSERT INTO sales_companies (company_name, "
+			. "language, research_status, business_activity, "
+			. "research_evidence, qualification_status, "
+			. "qualification_level, qualification_score, "
+			. "qualification_reason, contact_search_status, "
+			. "qualification_model_version, business_fit_score) "
+			. "VALUES ($1, 'es', 'COMPLETED', "
+			. "'Distributes automotive parts from a warehouse', "
+			. "$2::jsonb, $3, $4, $5, $6, $7, "
+			. "'evidence-v1', $5) "
+			. "RETURNING sales_company_id",
+			[
+				$name, $evidence,
+				$company['qualification_status'],
+				$company['qualification_level'],
+				$company['qualification_score'],
+				$company['qualification_reason'],
+				$company['contact_search_status'],
+			]
+		);
+		$this->assertNotFalse(
+			$insert, pg_last_error(self::$connection)
+		);
+		$companyId = (int)pg_fetch_result($insert, 0, 0);
+		$primaryId = $this->insertReturningId(
+			"INSERT INTO sales_contacts (sales_company_id, "
+			. "phone, whatsapp, is_primary, "
+			. "verification_status) VALUES ("
+			. $companyId . ", '+18095550101', "
+			. ($primaryChannel === 'WHATSAPP'
+				? "'+18095550101'" : "NULL")
+			. ", TRUE, 'OFFICIAL_PUBLISHED') "
+			. "RETURNING sales_contact_id"
+		);
+		$provenance = pg_escape_literal(
+			self::$connection,
+			json_encode(['email' => [
+				'status' => 'OFFICIAL_PUBLISHED',
+				'source_url' => 'https://example.com/contacto',
+			]])
+		);
+		$recipientId = $this->insertReturningId(
+			"INSERT INTO sales_contacts (sales_company_id, "
+			. "email, language, is_primary, contact_type, "
+			. "verification_status, channel_provenance) "
+			. "VALUES (" . $companyId . ", "
+			. pg_escape_literal(self::$connection, $email)
+			. ", 'es', FALSE, 'GENERAL', "
+			. "'OFFICIAL_PUBLISHED', " . $provenance . ") "
+			. "RETURNING sales_contact_id"
+		);
+		return [
+			'company_id' => $companyId,
+			'primary_id' => $primaryId,
+			'recipient_id' => $recipientId,
+		];
+	}
+
+	private function outreachCount(
+		string $table,
+		string $where,
+		array $params
+	): int {
+		$result = pg_query_params(
+			self::$connection,
+			'SELECT COUNT(*) FROM ' . $table
+				. ' WHERE ' . $where,
+			$params
+		);
+		$this->assertNotFalse(
+			$result, pg_last_error(self::$connection)
+		);
+		return (int)pg_fetch_result($result, 0, 0);
+	}
+
+	/**
+	 * Production regression, real PostgreSQL + mocked AI,
+	 * no SMTP: Rodasi-like (WhatsApp primary) and
+	 * Pro American-like (phone primary) general email
+	 * recipients are generation-eligible and must queue
+	 * (API service path, HTTP 202 in the endpoint), then
+	 * the worker produces exactly one PENDING_APPROVAL
+	 * draft per recipient with no confirmation recorded
+	 * and primaries untouched. Before the fix this failed
+	 * with "Primary sales contact is required."
+	 */
+	public function testInitialOutreachNonPrimaryRecipientFlow(): void
+	{
+		$userId = $this->insertReturningId(
+			"INSERT INTO users (name) VALUES ('Admin') "
+			. "RETURNING user_id"
+		);
+		$fixtures = [
+			$this->outreachRecipientFixture(
+				'Rodasi-like', 'WHATSAPP',
+				'ventas@rodasi-like.example', 62
+			),
+			$this->outreachRecipientFixture(
+				'Pro American-like', 'PHONE',
+				'contacto@proamerican-like.example', 45
+			),
+		];
+		$service = \App\AiSales\SalesInitialOutreachService
+			::makeDefault();
+		$queued = [];
+		foreach ($fixtures as $i => $fixture) {
+			$result = $service->queueInitialOutreach(
+				$userId,
+				$fixture['company_id'],
+				$fixture['recipient_id'],
+				'recipient-req-' . $i,
+				null
+			);
+			$queued[] = $result;
+			$this->assertSame(
+				'PENDING', $result['job']['status']
+			);
+			$this->assertSame(
+				$fixture['recipient_id'],
+				$result['sales_contact_id']
+			);
+			$lead = pg_fetch_assoc(pg_query_params(
+				self::$connection,
+				'SELECT primary_contact_id FROM sales_leads '
+				. 'WHERE sales_lead_id = $1',
+				[$result['sales_lead_id']]
+			));
+			$this->assertSame(
+				$fixture['primary_id'],
+				(int)$lead['primary_contact_id']
+			);
+			$conversation = pg_fetch_assoc(pg_query_params(
+				self::$connection,
+				'SELECT sales_contact_id, channel '
+				. 'FROM sales_conversations '
+				. 'WHERE conversation_id = $1',
+				[$result['conversation_id']]
+			));
+			$this->assertSame(
+				$fixture['recipient_id'],
+				(int)$conversation['sales_contact_id']
+			);
+			$this->assertSame(
+				'EMAIL', $conversation['channel']
+			);
+			// Idempotent replay: same job, no duplicates.
+			$replay = $service->queueInitialOutreach(
+				$userId,
+				$fixture['company_id'],
+				$fixture['recipient_id'],
+				'recipient-req-' . $i,
+				null
+			);
+			$this->assertSame(
+				$result['job']['sales_outreach_job_id'],
+				$replay['job']['sales_outreach_job_id']
+			);
+			$this->assertSame(1, $this->outreachCount(
+				'sales_leads', 'sales_company_id = $1',
+				[$fixture['company_id']]
+			));
+			$this->assertSame(1, $this->outreachCount(
+				'sales_conversations',
+				'sales_contact_id = $1',
+				[$fixture['recipient_id']]
+			));
+		}
+
+		$agentCalls = 0;
+		$agent = $this->createMock(AiSalesAgentClient::class);
+		$agent->method('generateFirstOutreach')
+			->willReturnCallback(
+				function (array $context) use (&$agentCalls) {
+					$agentCalls++;
+					// The claimed job is PROCESSING while
+					// the (mocked) AI runs.
+					$processing = $this->outreachCount(
+						'sales_outreach_jobs',
+						"status = 'PROCESSING'",
+						[]
+					);
+					$this->assertGreaterThanOrEqual(
+						1, $processing
+					);
+					return SalesOutreachPolicy::templateDraft(
+						$context
+					) + ['model' => 'test-model'];
+				}
+			);
+		$sender = $this->createMock(SalesEmailSender::class);
+		$sender->expects($this->never())->method('send');
+		$jobs = new \App\AiSales\SalesOutreachJobRepository(
+			self::$connection
+		);
+		$messages = new SalesMessageService(
+			new SalesMessageRepository(),
+			new SalesConversationRepository(),
+			new SalesLeadRepository(),
+			new SalesCompanyRepository(),
+			new SalesContactRepository(),
+			$agent,
+			$sender
+		);
+		$messages->setSuppressionProvider(
+			static fn () => $jobs->suppressedEmails()
+		);
+		$processor = new \App\AiSales\SalesOutreachJobProcessor(
+			$jobs, $messages
+		);
+		$stats = $processor->process(10);
+		$this->assertSame(2, $stats['completed']);
+		$this->assertSame(0, $stats['failed']);
+		$this->assertSame(2, $agentCalls);
+
+		foreach ($fixtures as $i => $fixture) {
+			$job = $jobs->findForUser(
+				(int)$queued[$i]['job']['sales_outreach_job_id'],
+				$userId
+			);
+			$this->assertSame('COMPLETED', $job['status']);
+			$this->assertSame(
+				$fixture['company_id'],
+				(int)$job['sales_company_id']
+			);
+			$this->assertSame(
+				$fixture['recipient_id'],
+				(int)$job['sales_contact_id']
+			);
+			$this->assertSame(
+				$queued[$i]['conversation_id'],
+				(int)$job['conversation_id']
+			);
+			$drafts = pg_fetch_all(pg_query_params(
+				self::$connection,
+				'SELECT * FROM sales_messages '
+				. 'WHERE outreach_company_id = $1 '
+				. "AND outreach_kind = 'INITIAL'",
+				[$fixture['company_id']]
+			)) ?: [];
+			$this->assertCount(1, $drafts);
+			$draft = $drafts[0];
+			$this->assertSame(
+				'PENDING_APPROVAL', $draft['status']
+			);
+			$this->assertSame(
+				$fixture['recipient_id'],
+				(int)$draft['outreach_recipient_contact_id']
+			);
+			$this->assertSame(
+				(int)$job['sales_message_id'],
+				(int)$draft['sales_message_id']
+			);
+			$snapshot = json_decode(
+				(string)$draft['outreach_snapshot'], true
+			);
+			$this->assertEmpty(
+				$snapshot['operator_confirmation']
+			);
+			$this->assertSame(
+				$fixture['recipient_id'],
+				(int)$snapshot['contact_id']
+			);
+			// Primaries untouched, recipient not promoted.
+			$primaries = pg_fetch_all(pg_query_params(
+				self::$connection,
+				'SELECT sales_contact_id, is_primary '
+				. 'FROM sales_contacts '
+				. 'WHERE sales_company_id = $1 '
+				. 'ORDER BY sales_contact_id',
+				[$fixture['company_id']]
+			)) ?: [];
+			$this->assertSame(
+				$fixture['primary_id'],
+				(int)$primaries[0]['sales_contact_id']
+			);
+			$this->assertSame(
+				't', $primaries[0]['is_primary']
+			);
+			$this->assertSame(
+				'f', $primaries[1]['is_primary']
+			);
+		}
+	}
+
+	public function testInitialOutreachAtomicityAndPrerequisites(): void
+	{
+		$userId = $this->insertReturningId(
+			"INSERT INTO users (name) VALUES ('Admin') "
+			. "RETURNING user_id"
+		);
+		$service = \App\AiSales\SalesInitialOutreachService
+			::makeDefault();
+
+		// Missing qualification / incomplete contact search
+		// block with canonical reasons and create nothing.
+		foreach ([
+			[['qualification_status' => null],
+				'qualification_not_completed'],
+			[['qualification_level' => 'LOW'],
+				'qualification_level_insufficient'],
+			[['contact_search_status' => 'SEARCHING'],
+				'contact_search_not_completed'],
+			[['qualification_reason' => null],
+				'qualification_reason_missing'],
+		] as $index => [$overrides, $reason]) {
+			$fixture = $this->outreachRecipientFixture(
+				'Blocked ' . $index, 'PHONE',
+				'blocked' . $index . '@example.com',
+				62, $overrides
+			);
+			try {
+				$service->queueInitialOutreach(
+					$userId, $fixture['company_id'],
+					$fixture['recipient_id'],
+					'blocked-' . $index, null
+				);
+				$this->fail('Blocked company queued: ' . $reason);
+			} catch (Throwable $e) {
+				$this->assertStringContainsString(
+					$reason, $e->getMessage()
+				);
+			}
+			$this->assertSame(0, $this->outreachCount(
+				'sales_leads', 'sales_company_id = $1',
+				[$fixture['company_id']]
+			));
+			$this->assertSame(0, $this->outreachCount(
+				'sales_outreach_jobs',
+				'sales_company_id = $1',
+				[$fixture['company_id']]
+			));
+		}
+
+		// Enqueue conflict rolls back lead + conversation.
+		$first = $this->outreachRecipientFixture(
+			'First Co', 'WHATSAPP', 'first@example.com'
+		);
+		$service->queueInitialOutreach(
+			$userId, $first['company_id'],
+			$first['recipient_id'], 'shared-key', null
+		);
+		$second = $this->outreachRecipientFixture(
+			'Second Co', 'PHONE', 'second@example.com'
+		);
+		try {
+			$service->queueInitialOutreach(
+				$userId, $second['company_id'],
+				$second['recipient_id'], 'shared-key', null
+			);
+			$this->fail('Request-key conflict was queued');
+		} catch (Throwable $e) {
+			$this->assertStringContainsString(
+				'OUTREACH_REQUEST_CONFLICT', $e->getMessage()
+			);
+		}
+		$this->assertSame(0, $this->outreachCount(
+			'sales_leads', 'sales_company_id = $1',
+			[$second['company_id']]
+		));
+		$this->assertSame(0, $this->outreachCount(
+			'sales_conversations', 'sales_contact_id = $1',
+			[$second['recipient_id']]
+		));
+		$this->assertSame(0, $this->outreachCount(
+			'sales_outreach_jobs', 'sales_company_id = $1',
+			[$second['company_id']]
+		));
+
+		// Enqueue failure (unknown user FK on the job)
+		// rolls back the lead and conversation created in
+		// the same transaction: no partial rows.
+		$third = $this->outreachRecipientFixture(
+			'Third Co', 'PHONE', 'third@example.com'
+		);
+		try {
+			$service->queueInitialOutreach(
+				999999, $third['company_id'],
+				$third['recipient_id'], 'third-key', null
+			);
+			$this->fail('Enqueue failure was queued');
+		} catch (Throwable $e) {
+			$this->assertNotSame('', $e->getMessage());
+		}
+		$this->assertSame(0, $this->outreachCount(
+			'sales_leads', 'sales_company_id = $1',
+			[$third['company_id']]
+		));
+		$this->assertSame(0, $this->outreachCount(
+			'sales_conversations', 'sales_contact_id = $1',
+			[$third['recipient_id']]
+		));
+		$this->assertSame(0, $this->outreachCount(
+			'sales_outreach_jobs', 'sales_company_id = $1',
+			[$third['company_id']]
+		));
+
+		// Existing lead with a different primary and an
+		// existing other-channel conversation for the
+		// recipient: lead reused, EMAIL conversation
+		// created beside the preserved WhatsApp history.
+		$fourth = $this->outreachRecipientFixture(
+			'Fourth Co', 'WHATSAPP', 'fourth@example.com'
+		);
+		$leadId = $this->insertReturningId(
+			"INSERT INTO sales_leads (sales_company_id, "
+			. "primary_contact_id) VALUES ("
+			. $fourth['company_id'] . ", "
+			. $fourth['primary_id'] . ") "
+			. "RETURNING sales_lead_id"
+		);
+		$whatsappConversationId = $this->insertReturningId(
+			"INSERT INTO sales_conversations (sales_lead_id, "
+			. "sales_contact_id, channel) VALUES ("
+			. $leadId . ", " . $fourth['recipient_id']
+			. ", 'WHATSAPP') RETURNING conversation_id"
+		);
+		$result = $service->queueInitialOutreach(
+			$userId, $fourth['company_id'],
+			$fourth['recipient_id'], 'fourth-key', null
+		);
+		$this->assertSame($leadId, $result['sales_lead_id']);
+		$this->assertFalse($result['lead_created']);
+		$this->assertNotSame(
+			$whatsappConversationId, $result['conversation_id']
+		);
+		$this->assertSame(2, $this->outreachCount(
+			'sales_conversations', 'sales_lead_id = $1',
+			[$leadId]
+		));
+
+		// Suppressed recipient: nothing created.
+		$fifth = $this->outreachRecipientFixture(
+			'Fifth Co', 'PHONE', 'fifth@example.com'
+		);
+		$jobs = new \App\AiSales\SalesOutreachJobRepository(
+			self::$connection
+		);
+		$this->assertTrue($jobs->suppressEmail(
+			'fifth@example.com', 'OPT_OUT',
+			$fifth['company_id'], null, $userId
+		));
+		try {
+			$service->queueInitialOutreach(
+				$userId, $fifth['company_id'],
+				$fifth['recipient_id'], 'fifth-key', null
+			);
+			$this->fail('Suppressed recipient was queued');
+		} catch (Throwable $e) {
+			$this->assertStringContainsString(
+				'suppressed_opt_out', $e->getMessage()
+			);
+		}
+		$this->assertSame(0, $this->outreachCount(
+			'sales_leads', 'sales_company_id = $1',
+			[$fifth['company_id']]
+		));
+	}
+
+	public function testInitialOutreachConcurrentGenerateNoDuplicates(): void
+	{
+		$config = self::validateTestDatabaseConfig([
+			'AI_SALES_PG_TESTS' => getenv('AI_SALES_PG_TESTS'),
+			'AI_SALES_PG_HOST' => getenv('AI_SALES_PG_HOST'),
+			'AI_SALES_PG_PORT' => getenv('AI_SALES_PG_PORT'),
+			'AI_SALES_PG_DB' => getenv('AI_SALES_PG_DB'),
+			'AI_SALES_PG_USER' => getenv('AI_SALES_PG_USER'),
+			'AI_SALES_PG_PASSWORD' =>
+				getenv('AI_SALES_PG_PASSWORD'),
+		]);
+		$dsn = 'host=' . self::escapeConnectionValue($config['host'])
+			. ' port=' . self::escapeConnectionValue($config['port'])
+			. ' dbname=' . self::escapeConnectionValue($config['dbname'])
+			. ' user=' . self::escapeConnectionValue($config['user'])
+			. ' password=' . self::escapeConnectionValue(
+				$config['password']
+			)
+			. ' connect_timeout=5';
+		$userId = $this->insertReturningId(
+			"INSERT INTO users (name) VALUES ('Admin') "
+			. "RETURNING user_id"
+		);
+		$fixture = $this->outreachRecipientFixture(
+			'Concurrent Co', 'WHATSAPP',
+			'concurrent@example.com'
+		);
+		$root = dirname(__DIR__, 3);
+		$workerCode = str_replace(
+			'__ROOT__',
+			var_export($root, true),
+			<<<'WORKER'
+<?php
+require __ROOT__ . '/vendor/autoload.php';
+require __ROOT__ . '/public/logic/global_arrays.php';
+require __ROOT__ . '/public/inc/functions.php';
+$GLOBALS['sql'] = pg_connect(getenv('RECIPIENT_DSN'), PGSQL_CONNECT_FORCE_NEW);
+if (!$GLOBALS['sql']) { fwrite(STDERR, "connect failed\n"); exit(2); }
+$db = pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT current_database()'), 0, 0);
+if ($db !== 'allstockcontrol_test') { fwrite(STDERR, "wrong db\n"); exit(2); }
+pg_query($GLOBALS['sql'], "SET statement_timeout = '25s'");
+pg_query($GLOBALS['sql'], "SET lock_timeout = '20s'");
+file_put_contents(getenv('RECIPIENT_PID_FILE'), (string)pg_fetch_result(pg_query($GLOBALS['sql'], 'SELECT pg_backend_pid()'), 0, 0));
+try {
+	$result = App\AiSales\SalesInitialOutreachService::makeDefault()
+		->queueInitialOutreach(
+			(int)getenv('RECIPIENT_USER_ID'),
+			(int)getenv('RECIPIENT_COMPANY_ID'),
+			(int)getenv('RECIPIENT_CONTACT_ID'),
+			(string)getenv('RECIPIENT_KEY'),
+			null
+		);
+	echo $result['job']['sales_outreach_job_id']
+		. ':' . $result['sales_lead_id']
+		. ':' . $result['conversation_id'];
+} catch (Throwable $e) {
+	fwrite(STDERR, get_class($e) . ': ' . $e->getMessage() . "\n");
+	exit(3);
+}
+WORKER
+		);
+		$worker = tempnam(sys_get_temp_dir(), 'recipientworker-');
+		$this->assertNotFalse($worker);
+		$this->assertNotFalse(
+			file_put_contents($worker, $workerCode)
+		);
+		$holder = self::connect();
+		$processes = [];
+		try {
+			// Hold the per-company recipient lock so both
+			// real Generate calls queue on 6959.
+			$held = pg_query_params(
+				$holder,
+				'SELECT pg_advisory_lock(6959, $1)',
+				[$fixture['company_id']]
+			);
+			$this->assertNotFalse($held);
+			foreach (['first', 'second'] as $mode) {
+				$outFile = tempnam(
+					sys_get_temp_dir(), 'recipientout-'
+				);
+				$errFile = tempnam(
+					sys_get_temp_dir(), 'recipienterr-'
+				);
+				$this->assertNotFalse($outFile);
+				$this->assertNotFalse($errFile);
+				$env = array_merge(getenv() ?: [], [
+					'RECIPIENT_DSN' => $dsn,
+					'RECIPIENT_PID_FILE' =>
+						$worker . '-' . $mode . '.pid',
+					'RECIPIENT_USER_ID' => (string)$userId,
+					'RECIPIENT_COMPANY_ID' =>
+						(string)$fixture['company_id'],
+					'RECIPIENT_CONTACT_ID' =>
+						(string)$fixture['recipient_id'],
+					'RECIPIENT_KEY' => 'concurrent-' . $mode,
+				]);
+				$process = proc_open(
+					[PHP_BINARY, $worker],
+					[
+						0 => ['file', '/dev/null', 'r'],
+						1 => ['file', $outFile, 'w'],
+						2 => ['file', $errFile, 'w'],
+					],
+					$pipes, null, $env
+				);
+				$this->assertIsResource($process);
+				$processes[$mode] = [
+					'process' => $process,
+					'out' => $outFile,
+					'err' => $errFile,
+					'exit' => null,
+				];
+			}
+			// Both workers wait on advisory 6959 for this
+			// company before either creates anything.
+			$deadline = microtime(true) + 15;
+			$waiting = 0;
+			while (microtime(true) < $deadline) {
+				$waiting = $this->outreachCount(
+					'pg_locks',
+					"locktype = 'advisory' AND classid = 6959 "
+					. 'AND objid = $1 AND objsubid = 2 '
+					. 'AND granted = FALSE',
+					[$fixture['company_id']]
+				);
+				if ($waiting >= 2) {
+					break;
+				}
+				usleep(50000);
+			}
+			$this->assertGreaterThanOrEqual(
+				2, $waiting,
+				'Both Generate workers must wait on 6959'
+			);
+			pg_query_params(
+				$holder,
+				'SELECT pg_advisory_unlock(6959, $1)',
+				[$fixture['company_id']]
+			);
+			foreach ($processes as $mode => &$info) {
+				$deadline = microtime(true) + 25;
+				while (microtime(true) < $deadline) {
+					$status = proc_get_status($info['process']);
+					if (!$status['running']) {
+						$info['exit'] = $status['exitcode'];
+						break;
+					}
+					usleep(50000);
+				}
+				$this->assertSame(
+					0, $info['exit'],
+					(string)file_get_contents($info['err'])
+				);
+			}
+			unset($info);
+			$outputs = array_map(
+				static fn (array $info): string =>
+					trim((string)file_get_contents($info['out'])),
+				$processes
+			);
+			$this->assertSame(
+				$outputs['first'], $outputs['second']
+			);
+			$this->assertSame(1, $this->outreachCount(
+				'sales_leads', 'sales_company_id = $1',
+				[$fixture['company_id']]
+			));
+			$this->assertSame(1, $this->outreachCount(
+				'sales_conversations',
+				'sales_contact_id = $1',
+				[$fixture['recipient_id']]
+			));
+			$this->assertSame(1, $this->outreachCount(
+				'sales_outreach_jobs',
+				'sales_company_id = $1',
+				[$fixture['company_id']]
+			));
+		} finally {
+			@pg_query_params(
+				$holder,
+				'SELECT pg_advisory_unlock(6959, $1)',
+				[$fixture['company_id']]
+			);
+			pg_close($holder);
+			foreach ($processes as $info) {
+				if (is_resource($info['process'])) {
+					$status = proc_get_status($info['process']);
+					if ($status['running']) {
+						proc_terminate($info['process']);
+					}
+					proc_close($info['process']);
+				}
+				@unlink($info['out']);
+				@unlink($info['err']);
+			}
+			@unlink($worker);
+			@unlink($worker . '-first.pid');
+			@unlink($worker . '-second.pid');
+		}
+	}
+
 }

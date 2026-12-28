@@ -1,4 +1,5 @@
 <?php
+use App\AiSales\SalesCompanyRepository;
 use App\AiSales\SalesContactRepository;
 use App\AiSales\SalesContactService;
 use App\AiSales\SalesOutreachJobRepository;
@@ -37,10 +38,17 @@ try {
         $search
     );
 
-	// Generation eligibility per contact (internal draft
-	// preparation; no communication confirmation needed).
-	// A suppression lookup failure fails closed for every
-	// contact instead of reporting them eligible.
+	// Canonical generation eligibility per contact
+	// (internal draft preparation; no communication
+	// confirmation needed): recipient restrictions plus
+	// the company lead prerequisites, computed from the
+	// full company row so a contact shown eligible here
+	// is never rejected by a hidden prerequisite when
+	// Generate is pressed. A suppression lookup failure
+	// fails closed for every contact.
+	$company = (new SalesCompanyRepository())
+		->findById($salesCompanyId)
+		?? ["sales_company_id" => $salesCompanyId];
 	try {
 		$suppressed = (new SalesOutreachJobRepository())
 			->suppressedEmails();
@@ -50,7 +58,7 @@ try {
 	foreach ($contacts as &$contact) {
 		$generation =
 			SalesOutreachPolicy::generationEligibility(
-				["sales_company_id" => $salesCompanyId],
+				$company,
 				$contact,
 				$suppressed
 			);

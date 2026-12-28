@@ -40,6 +40,11 @@ final class SalesOutreachLifecycleTest extends TestCase
 				'unknowns' => [],
 				'evidence' => [['url' => 'https://example.com/']],
 			]),
+			'qualification_status' => 'COMPLETED',
+			'qualification_level' => 'MEDIUM',
+			'qualification_score' => 62,
+			'qualification_reason' => 'Inventory relevance.',
+			'contact_search_status' => 'COMPLETED',
 			'qualification_model_version' => 'evidence-v1',
 			'business_fit_score' => 62,
 		];

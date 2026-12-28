@@ -197,6 +197,11 @@ class SalesLeadService
 							?? 0
 					),
 
+				"primary_contact_id" =>
+					isset($existingLead["primary_contact_id"])
+						? (int)$existingLead["primary_contact_id"]
+						: null,
+
 				"created" =>
 					false
 			];
@@ -294,8 +299,136 @@ class SalesLeadService
 			"sales_lead_id" =>
 				$salesLeadId,
 
+			"primary_contact_id" =>
+				$primaryContactId,
+
 			"created" =>
 				true
+		];
+	}
+
+
+	/**
+	 * Lead for an initial outreach to a selected recipient.
+	 * Four identities stay separate: the company primary
+	 * contact, the lead primary contact, the selected
+	 * recipient and the conversation contact/channel. The
+	 * recipient does not need to be primary and is never
+	 * promoted to primary; an existing lead (and its
+	 * primary) is reused untouched, and a new lead records
+	 * the company primary contact when one exists, or no
+	 * primary at all. Company prerequisites are the
+	 * canonical generation prerequisites, so a recipient
+	 * shown eligible is never rejected here by a hidden
+	 * rule.
+	 *
+	 * @return array{sales_lead_id:int,
+	 *   primary_contact_id:?int,created:bool}
+	 */
+	public function ensureLeadForOutreach(
+		array $company,
+		array $recipientContact,
+		?array $companyPrimaryContact,
+		int $userId
+	): array {
+		$salesCompanyId = (int)(
+			$company["sales_company_id"] ?? 0
+		);
+		if ($salesCompanyId <= 0) {
+			throw new \InvalidArgumentException(
+				"Invalid sales company ID."
+			);
+		}
+		if ($userId <= 0) {
+			throw new \InvalidArgumentException(
+				"Invalid user ID."
+			);
+		}
+		$recipientId = (int)(
+			$recipientContact["sales_contact_id"] ?? 0
+		);
+		if ($recipientId <= 0
+			|| (int)($recipientContact["sales_company_id"] ?? 0)
+				!== $salesCompanyId) {
+			throw new \InvalidArgumentException(
+				"Sales contact does not belong to sales company."
+			);
+		}
+		$primaryContactId = null;
+		if ($companyPrimaryContact !== null) {
+			$primaryContactId = (int)(
+				$companyPrimaryContact["sales_contact_id"] ?? 0
+			);
+			if ($primaryContactId <= 0
+				|| (int)(
+					$companyPrimaryContact["sales_company_id"]
+						?? 0
+				) !== $salesCompanyId
+				|| !$this->isDatabaseTrue(
+					$companyPrimaryContact["is_primary"] ?? false
+				)) {
+				throw new \InvalidArgumentException(
+					"Company primary contact is invalid."
+				);
+			}
+		}
+		$prerequisites =
+			SalesOutreachPolicy::companyPrerequisiteReasons(
+				$company
+			);
+		if ($prerequisites !== []) {
+			throw new \RuntimeException(
+				"OUTREACH_INELIGIBLE: "
+				. implode(",", $prerequisites)
+			);
+		}
+		$existingResult = $this->repository->findByCompanyId(
+			$salesCompanyId
+		);
+		if (!empty($existingResult["success"])
+			&& !empty($existingResult["data"])) {
+			$existingLead = array_values(
+				$existingResult["data"]
+			)[0];
+			return [
+				"sales_lead_id" => (int)(
+					$existingLead["sales_lead_id"] ?? 0
+				),
+				"primary_contact_id" =>
+					isset($existingLead["primary_contact_id"])
+						? (int)$existingLead["primary_contact_id"]
+						: null,
+				"created" => false,
+			];
+		}
+		$salesLeadId = $this->repository->create([
+			"sales_company_id" => $salesCompanyId,
+			"primary_contact_id" => $primaryContactId,
+			"market" => $this->nullableString(
+				$company["market"] ?? null
+			),
+			"country" => $this->nullableString(
+				$company["country"] ?? null
+			),
+			"language" => $this->nullableString(
+				$company["language"] ?? null
+			),
+			"stage" => "NEW",
+			"score" => (int)($company["qualification_score"] ?? 0),
+			"score_reason" => trim((string)(
+				$company["qualification_reason"] ?? ''
+			)),
+			"source" => "AI",
+			"next_action" => "Review first outreach",
+			"ai_summary" => $this->nullableString(
+				$company["research_summary"] ?? null
+			),
+			"created_by" => $userId,
+		]);
+		return [
+			"sales_lead_id" => $salesLeadId,
+			"primary_contact_id" => $primaryContactId,
+			"created" => true,
 		];
 	}
 

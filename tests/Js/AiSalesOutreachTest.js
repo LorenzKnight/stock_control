@@ -91,6 +91,23 @@ const blocked = context.aiSalesOutreachReviewStatesHtml({
 assert(blocked.includes('suppressed_opt_out'));
 assert(blocked.includes('Approved'));
 assert(blocked.includes('material_context_changed'));
+// Company prerequisites gate generation with their own
+// reasons, separate from recipient blocked reasons.
+const prerequisiteBlocked = context.aiSalesOutreachReviewStatesHtml({
+	generation_eligible: false,
+	generation_reasons: ['qualification_not_completed'],
+	blocked_reasons: [],
+	confirmation_required: true, confirmation_valid: false,
+	pending_approval: true, approved: false,
+	stale_reasons: []
+}, 'PENDING_APPROVAL', {
+	outreach_reason_qualification_not_completed:
+		'complete company qualification first'
+}, v => String(v));
+assert(prerequisiteBlocked.includes(
+	'complete company qualification first'
+));
+assert(prerequisiteBlocked.includes('Pending approval'));
 assert.strictEqual(typeof context.__aiSalesPollOutreachJob, 'function');
 const source = fs.readFileSync(path.join(
 	__dirname, '../../public/js/sys-admin/aiSales.js'
