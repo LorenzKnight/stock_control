@@ -3412,7 +3412,6 @@ final class SalesMessageServiceTest extends TestCase
 							$data["approved"]
 						);
 
-
 						$createdAt =
 							$data["updated_at"];
 
@@ -5233,6 +5232,14 @@ final class SalesMessageServiceTest extends TestCase
 						);
 
 
+						$snapshot = json_decode(
+							$data["outreach_snapshot"],
+							true
+						);
+						$this->assertEmpty(
+							$snapshot["operator_confirmation"]
+						);
+
 						$createdAt =
 							$data["updated_at"];
 
@@ -5275,19 +5282,14 @@ final class SalesMessageServiceTest extends TestCase
 		);
 
 
+		// Generation needs no communication confirmation.
 		$result =
 			$service->generateFirstOutreach(
 				20,
 				null,
 				null,
 				[],
-				SalesOutreachPolicy::operatorConfirmation(
-					2,
-					$this->validCompany(),
-					$this->validContact(),
-					true,
-					'2026-12-27 00:00:00'
-				)
+				null
 			);
 
 

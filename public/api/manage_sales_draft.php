@@ -219,24 +219,22 @@ try {
 					"Outreach recipient identity mismatch."
 				);
 			}
-			$confirmation =
-				SalesOutreachPolicy::operatorConfirmation(
-					$userId,
+			// Regeneration is internal draft preparation:
+			// no communication confirmation is required,
+			// accepted or carried over. Recipient
+			// restrictions still fail closed.
+			$jobs = new SalesOutreachJobRepository();
+			try {
+				$suppressed = $jobs->suppressedEmails();
+			} catch (Throwable $e) {
+				$suppressed = null; // fail closed below
+			}
+			$eligibility =
+				SalesOutreachPolicy::generationEligibility(
 					$company,
 					$contact,
-					!empty(
-						$_POST["operator_confirmed_eligibility"]
-					)
+					$suppressed
 				);
-			$jobs = new SalesOutreachJobRepository();
-			$eligibility = SalesOutreachPolicy::eligibility(
-				$company,
-				$contact,
-				$jobs->suppressedEmails(),
-				false,
-				$confirmation,
-				true
-			);
 			if (!$eligibility["eligible"]) {
 				throw new InvalidArgumentException(
 					"Recipient is not eligible: "
@@ -260,7 +258,7 @@ try {
 				[
 					"language" =>
 						$message["outreach_language"] ?? null,
-					"operator_confirmation" => $confirmation,
+					"operator_confirmation" => null,
 				],
 				"REGENERATE",
 				$salesMessageId,

@@ -68,27 +68,34 @@ try {
 			!== $companyId) {
 		throw new Exception("Sales contact not found for company.");
 	}
-	$confirmation = SalesOutreachPolicy::operatorConfirmation(
-		$userId,
-		$company,
-		$contact,
-		!empty($input["operator_confirmed_eligibility"])
-	);
+	// Internal draft generation: no communication
+	// eligibility confirmation is required, accepted or
+	// recorded here. The operator confirms explicitly at
+	// draft approval; sending revalidates it. Recipient
+	// restrictions (verified email provenance, ownership,
+	// rejected, do-not-contact, suppression fail-closed)
+	// still block generation.
 	$jobs = new SalesOutreachJobRepository();
-	$eligibility = SalesOutreachPolicy::eligibility(
-		$company,
-		$contact,
-		$jobs->suppressedEmails(),
-		false,
-		$confirmation,
-		true
-	);
+	try {
+		$suppressed = $jobs->suppressedEmails();
+	} catch (Throwable $e) {
+		$suppressed = null; // fail closed below
+	}
+	$eligibility =
+		SalesOutreachPolicy::generationEligibility(
+			$company,
+			$contact,
+			$suppressed
+		);
 	if (!$eligibility["eligible"]) {
 		http_response_code(422);
 		$response = [
 			"success" => false,
 			"message" => "Recipient is not eligible for outreach.",
-			"data" => ["reasons" => $eligibility["reasons"]],
+			"data" => [
+				"generation_eligible" => false,
+				"reasons" => $eligibility["reasons"],
+			],
 		];
 		echo json_encode($response);
 		exit;
@@ -123,7 +130,7 @@ try {
 		$requestKey,
 		[
 			"language" => $resolvedLanguage,
-			"operator_confirmation" => $confirmation,
+			"operator_confirmation" => null,
 		]
 	);
 	http_response_code(202);
@@ -137,6 +144,8 @@ try {
 			"sales_contact_id" =>
 				(int)$contact["sales_contact_id"],
 			"language" => $resolvedLanguage,
+			"generation_eligible" => true,
+			"confirmation_required_at_approval" => true,
 		],
 	];
 } catch (InvalidArgumentException $e) {

@@ -6112,7 +6112,7 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 							<div><strong>${escapeHtml(trd.outreach_angle||'Commercial angle')}:</strong> ${escapeHtml([message.outreach_review.commercial_angle?.evidence_ref, message.outreach_review.commercial_angle?.product_ref].filter(Boolean).join(' → '))}${message.outreach_review.preliminary ? ' (preliminary)' : ''}</div>
 							<div><strong>${escapeHtml(trd.outreach_evidence_refs||'Evidence')}:</strong><ul>${(message.outreach_review.evidence||[]).map(ev => `<li>${escapeHtml(ev.ref)}: ${escapeHtml(ev.text)}</li>`).join('')}</ul></div>
 							<div><strong>${escapeHtml(trd.outreach_product_refs||'Product')}:</strong> ${escapeHtml((message.outreach_review.product_refs||[]).join(', '))}</div>
-							<div><strong>${escapeHtml(trd.outreach_stale_reasons||'Eligibility')}:</strong> ${escapeHtml((message.outreach_review.stale_reasons||[]).join(', ') || 'OK')}</div>
+							${aiSalesOutreachReviewStatesHtml(message.outreach_review, message.status, trd, escapeHtml)}
 							<button type="button" class="neutral-btn register-suppression-btn" data-company-id="${message.outreach_review.company_id||''}" data-contact-id="${message.outreach_review.recipient_contact_id||''}">${escapeHtml(trd.outreach_register_opt_out||'Register opt-out / do not contact')}</button>${(message.outreach_assertions||[]).length ? `<div><strong>Assertions:</strong><ul>${message.outreach_assertions.map(a => `<li>${escapeHtml(a.kind)} [${escapeHtml((a.refs||[]).join(', '))}]: ${escapeHtml(a.text)}</li>`).join('')}</ul></div>` : ''}
 						</div>` : ''}
 
@@ -6208,7 +6208,7 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 								message.status === 'PENDING_APPROVAL'
 								? `
 									<div class="ai-sales-message-actions ai-sales-draft-toolbar"><div class="ai-sales-draft-toolbar__primary">
-										<button type="button" class="button-style-agree approve-sales-message-btn" ${message.possibly_stale ? 'disabled' : ''} data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(message.outreach_review ? (trd.outreach_approve_exact||'Approve reviewed recipient, subject and content') : (trd.approve||'Approve'))}</button>${message.outreach_review ? `<label class="ai-sales-outreach-confirm"><input type="checkbox" class="ai-sales-outreach-confirm-checkbox" data-message-id="${message.sales_message_id}"> ${escapeHtml(trd.outreach_confirm_eligibility||'I confirm this recipient may be contacted by email')}</label>` : ''}</div><div class="ai-sales-draft-toolbar__secondary">
+										<button type="button" class="button-style-agree approve-sales-message-btn" ${(message.possibly_stale || (message.outreach_review && !message.outreach_review.eligible_for_approval)) ? 'disabled' : ''} data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(message.outreach_review ? (trd.outreach_approve_exact||'Approve reviewed recipient, subject and content') : (trd.approve||'Approve'))}</button>${message.outreach_review ? `<label class="ai-sales-outreach-confirm"><input type="checkbox" class="ai-sales-outreach-confirm-checkbox" data-message-id="${message.sales_message_id}"> ${escapeHtml(trd.outreach_confirm_eligibility||'I confirm this recipient may be contacted by email')}</label>` : ''}</div><div class="ai-sales-draft-toolbar__secondary">
 										<button type="button" class="neutral-btn edit-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.edit||'Edit')}</button>
 										${message.can_regenerate ? `<button type="button" class="neutral-btn regenerate-sales-message-btn" data-outreach-kind="${message.outreach_kind || ''}" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.regenerate||'Regenerate')}</button>` : `<span class="bubble bubble-warning">${escapeHtml(trd.legacy_no_source||'')}</span>`}
 										<button type="button" class="neutral-btn discard-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.discard||'Discard')}</button>
@@ -6227,7 +6227,7 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 
 											<button
 												type="button"
-												class="button-style-agree send-sales-message-btn" ${message.possibly_stale ? 'hidden disabled' : ''}
+												class="button-style-agree send-sales-message-btn" ${(message.possibly_stale || (message.outreach_review && !message.outreach_review.eligible_for_send)) ? 'hidden disabled' : ''}
 												data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}"
 											>
 												${escapeHtml(message.outreach_review ? (trd.outreach_send_exact||'Send approved email') : (trd.send||'Send'))}
@@ -6487,6 +6487,24 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 	) {
 		const originalText =
 			button.textContent;
+		// Outreach approval requires the explicit
+		// communication confirmation checkbox rendered in
+		// this draft's approval toolbar. Generation never
+		// confirms; without the checkbox nothing is sent
+		// to the approval endpoint.
+		const confirmCheckbox = button.closest(
+			'.ai-sales-message'
+		)?.querySelector(
+			'.ai-sales-outreach-confirm-checkbox'
+		);
+		if (confirmCheckbox && !confirmCheckbox.checked) {
+			alert(
+				(window.__aiSalesTranslations || {})
+					.outreach_confirmation_required
+				|| 'Communication confirmation required'
+			);
+			return;
+		}
 
 		button.disabled = true;
 		button.textContent = researchTr('approving', 'Approving...');
@@ -6503,6 +6521,12 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 				'expected_updated_at',
 				button.dataset.updatedAt || ''
 			);
+			if (confirmCheckbox?.checked) {
+				formData.append(
+					'operator_confirmed_eligibility',
+					'1'
+				);
+			}
 
 			const response = await fetch(
 				'api/approve_sales_message.php',
@@ -8886,10 +8910,10 @@ document.addEventListener('click', async (e) => {
 				expected_updated_at: regenBtn.dataset.updatedAt || ''
 			};
 			if (_isOutreach) {
+				// Regeneration is internal draft preparation:
+				// no communication confirmation is sent or
+				// carried over from the approval checkbox.
 				_fields.request_key = 'regen-' + regenBtn.dataset.messageId + '-' + (window.crypto?.randomUUID ? crypto.randomUUID() : Date.now());
-				if (_card?.querySelector('.ai-sales-outreach-confirm-checkbox')?.checked) {
-					_fields.operator_confirmed_eligibility = '1';
-				}
 			}
 			_r = await aiSalesManageDraft(_fields);
 			if (_isOutreach && _r?.success && _r.data?.job?.sales_outreach_job_id) {
@@ -8957,10 +8981,49 @@ document.addEventListener('click', async (e) => {
 
 
 // Phase 4: initial outreach panel (Sales Opportunity card).
-// Recipient selection among company contacts, explicit
-// operator eligibility confirmation, async generation with
-// durable-job polling and refresh recovery. Generation
-// never approves or sends.
+// Recipient selection among company contacts and async
+// draft generation with durable-job polling and refresh
+// recovery. Generation is internal draft preparation: it
+// needs no communication eligibility confirmation, never
+// records one, and never approves or sends. The operator
+// confirms communication eligibility explicitly at draft
+// approval; sending revalidates that confirmation.
+function aiSalesOutreachReasonLabel(code, tr) {
+	return (tr || {})['outreach_reason_' + code] || code;
+}
+function aiSalesOutreachReasonList(codes, tr) {
+	return (codes || []).map(
+		code => aiSalesOutreachReasonLabel(code, tr)
+	).join(', ');
+}
+// Separated review states: generation eligibility,
+// recipient blocked reasons, material staleness,
+// communication confirmation and approval status are
+// independent chips, never one conflated stale label.
+function aiSalesOutreachReviewStatesHtml(
+	review, status, tr, esc
+) {
+	if (!review) return '';
+	const chips = [];
+	chips.push(review.generation_eligible
+		? `<span class="ai-sales-outreach-state ai-sales-outreach-state--ok">${esc(tr.outreach_generation_eligible || 'Eligible to generate a draft')}</span>`
+		: `<span class="ai-sales-outreach-state ai-sales-outreach-state--blocked">${esc(tr.outreach_generation_blocked || 'Not eligible to generate a draft')}${review.blocked_reasons?.length ? ': ' + esc(aiSalesOutreachReasonList(review.blocked_reasons, tr)) : ''}</span>`);
+	if (review.confirmation_required) {
+		chips.push(`<span class="ai-sales-outreach-state ai-sales-outreach-state--warning">${esc(tr.outreach_confirmation_required || 'Communication confirmation required')}</span>`);
+	} else if (review.confirmation_valid) {
+		chips.push(`<span class="ai-sales-outreach-state ai-sales-outreach-state--ok">${esc(tr.outreach_confirmation_confirmed || 'Communication confirmed for this recipient')}</span>`);
+	}
+	if (review.pending_approval) {
+		chips.push(`<span class="ai-sales-outreach-state">${esc(tr.outreach_pending_approval || 'Pending approval')}</span>`);
+	}
+	if (review.approved) {
+		chips.push(`<span class="ai-sales-outreach-state ai-sales-outreach-state--ok">${esc(tr.outreach_state_approved || 'Approved')}</span>`);
+	}
+	if (review.stale_reasons?.length) {
+		chips.push(`<span class="ai-sales-outreach-state ai-sales-outreach-state--blocked">${esc(tr.outreach_state_stale || 'Stale: context changed, regenerate')}: ${esc(aiSalesOutreachReasonList(review.stale_reasons, tr))}</span>`);
+	}
+	return `<div class="ai-sales-outreach-states">${chips.join('')}</div>`;
+}
 function aiSalesOutreachPanelHtml(salesCompanyId) {
 	const tr = window.__aiSalesTranslations || {};
 	const esc = (v) => String(v ?? '').replace(/[&<>"']/g,
@@ -8977,12 +9040,9 @@ function aiSalesOutreachPanelHtml(salesCompanyId) {
 			</select>
 		</label>
 		<span>${esc(tr.outreach_channel || 'Channel')}: EMAIL</span>
-		<label class="ai-sales-outreach-confirm">
-			<input type="checkbox" class="ai-sales-outreach-confirm-checkbox">
-			${esc(tr.outreach_confirm_eligibility || 'I confirm this recipient may be contacted by email for this outreach')}
-		</label>
-		<button type="button" class="button-style-agree generate-outreach-btn" data-company-id="${salesCompanyId}">${esc(tr.outreach_generate || 'Generate initial outreach')}</button>
-		<p class="ai-sales-outreach-status" data-company-id="${salesCompanyId}" role="status"></p>
+		<button type="button" class="button-style-agree generate-outreach-btn" data-company-id="${salesCompanyId}" disabled>${esc(tr.outreach_generate || 'Generate initial outreach')}</button>
+		<p class="ai-sales-outreach-generation-state" data-company-id="${salesCompanyId}" role="status"></p>
+		<p class="ai-sales-outreach-status" data-company-id="${salesCompanyId}" role="status">${esc(tr.outreach_draft_note || 'Generating a draft does not authorize sending. Communication eligibility is confirmed explicitly when the draft is approved.')}</p>
 	</div>`;
 }
 async function aiSalesHydrateOutreachPanel(panel) {
@@ -9015,6 +9075,52 @@ async function aiSalesHydrateOutreachPanel(panel) {
 				return opt.outerHTML;
 			}).join('');
 		}
+		// Generate reflects real generation eligibility for
+		// the selected recipient (server-computed, fail
+		// closed): disabled with the blocked reasons when
+		// the recipient cannot be drafted for. No
+		// communication confirmation is involved here.
+		const generateBtn = panel.querySelector(
+			'.generate-outreach-btn'
+		);
+		const generationState = panel.querySelector(
+			'.ai-sales-outreach-generation-state'
+		);
+		const byId = {};
+		contacts.forEach(c => {
+			byId[String(c.sales_contact_id)] = c;
+		});
+		const updateGeneration = () => {
+			const contact = select
+				? byId[String(select.value)] : null;
+			const generation =
+				contact?.outreach_generation || null;
+			const eligible = !!generation?.eligible;
+			if (generateBtn) {
+				generateBtn.disabled = !eligible;
+			}
+			if (generationState) {
+				generationState.textContent = !contact
+					? (tr.outreach_generation_blocked
+						|| 'Not eligible to generate a draft')
+						+ ': ' + aiSalesOutreachReasonLabel(
+							'missing_or_invalid_email', tr)
+					: eligible
+						? (tr.outreach_generation_eligible
+							|| 'Eligible to generate a draft')
+						: (tr.outreach_generation_blocked
+							|| 'Not eligible to generate a draft')
+							+ (generation?.reasons?.length
+								? ': ' + aiSalesOutreachReasonList(
+									generation.reasons, tr)
+								: '');
+			}
+			return eligible;
+		};
+		panel.__aiSalesUpdateOutreachGeneration =
+			updateGeneration;
+		select?.addEventListener('change', updateGeneration);
+		updateGeneration();
 		// Refresh recovery: durable latest job for company.
 		const poll = await fetch(
 			'api/get_sales_outreach_status.php?sales_company_id='
@@ -9088,16 +9194,10 @@ const btn = e.target.closest('.generate-outreach-btn');
 	const contactId = Number(
 		panel?.querySelector('.ai-sales-outreach-recipient')?.value || 0
 	);
-	const confirmed = !!panel?.querySelector(
-		'.ai-sales-outreach-confirm-checkbox'
-	)?.checked;
 	const tr = window.__aiSalesTranslations || {};
-	if (!confirmed) {
-		if (statusEl) statusEl.textContent =
-			tr.outreach_confirm_eligibility
-			|| 'Operator confirmation is required.';
-		return;
-	}
+	// No communication confirmation at generation: the
+	// button is enabled only for a generation-eligible
+	// recipient and the backend revalidates fail-closed.
 	btn.disabled = true;
 	try {
 		const requestKey = 'outreach-' + companyId + '-' +
@@ -9109,16 +9209,18 @@ const btn = e.target.closest('.generate-outreach-btn');
 				sales_company_id: companyId,
 				sales_contact_id: contactId || null,
 				language: language || null,
-				request_key: requestKey,
-				operator_confirmed_eligibility: true
+				request_key: requestKey
 			})
 		});
 		const data = await response.json();
 		if (!data.success) {
 			if (statusEl) statusEl.textContent =
 				(data.data?.reasons?.length
-					? (tr.outreach_ineligible || data.message) +
-						' (' + data.data.reasons.join(', ') + ')'
+					? (tr.outreach_generation_blocked
+						|| tr.outreach_ineligible
+						|| data.message) +
+						' (' + aiSalesOutreachReasonList(
+							data.data.reasons, tr) + ')'
 					: data.message || tr.outreach_failed || '');
 			return;
 		}
@@ -9130,7 +9232,13 @@ const btn = e.target.closest('.generate-outreach-btn');
 		if (statusEl) statusEl.textContent =
 			tr.connection_error || 'Connection error.';
 	} finally {
-		btn.disabled = false;
+		// Restore exactly the generation-eligibility state,
+		// never re-enable a blocked recipient.
+		if (panel?.__aiSalesUpdateOutreachGeneration) {
+			panel.__aiSalesUpdateOutreachGeneration();
+		} else {
+			btn.disabled = false;
+		}
 	}
 });
 if (typeof MutationObserver !== 'undefined'

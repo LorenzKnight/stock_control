@@ -341,10 +341,10 @@ class SalesMessageService
 			);
 		}
 
-		$outreach = $this->assertOutreachCurrent(
-			$message,
-			$operatorConfirmation
-		);
+		// Sending uses only the confirmation bound into
+		// the approved snapshot; a caller-supplied
+		// confirmation can never substitute it.
+		$outreach = $this->assertOutreachCurrent($message);
 
 		$providerMessageId =
 			null;
@@ -444,7 +444,7 @@ class SalesMessageService
 				$this->suppressedEmails(),
 				false,
 				$outreach['snapshot']['operator_confirmation']
-					?? $operatorConfirmation,
+					?? null,
 				$this->isInitialLike($message)
 			);
 			$sendReasons = $sendEligibility['reasons'];
@@ -584,8 +584,7 @@ class SalesMessageService
 				);
 			}
 			$outreach = $this->assertOutreachCurrent(
-				$freshMessage,
-				$operatorConfirmation
+				$freshMessage
 			);
 			if ($this->isInitialLike($freshMessage)
 				&& mb_strtolower($email) !== (string)(
@@ -1382,14 +1381,19 @@ class SalesMessageService
 		}
 
 
-		$eligibility = SalesOutreachPolicy::eligibility(
-			$company,
-			$contact,
-			$suppressedEmails ?? $this->suppressedEmails(),
-			false,
-			$operatorConfirmation,
-			true
-		);
+		// Internal draft generation never requires or
+		// records a communication eligibility confirmation
+		// ($operatorConfirmation is accepted only for
+		// signature compatibility and is never persisted);
+		// confirmation is an explicit approval-time action.
+		// Every recipient restriction still fails closed.
+		$eligibility =
+			SalesOutreachPolicy::generationEligibility(
+				$company,
+				$contact,
+				$suppressedEmails
+					?? $this->suppressedEmails()
+			);
 		if (!$eligibility['eligible']) {
 			throw new DraftGenerationDefinitiveException(
 				'OUTREACH_INELIGIBLE: '
@@ -1431,7 +1435,7 @@ class SalesMessageService
 		$snapshot = SalesOutreachPolicy::snapshot(
 			$company, $contact, $language,
 			$generatedOutreach['model'] ?? null,
-			$operatorConfirmation
+			null
 		);
 
 		$now =
@@ -2310,17 +2314,35 @@ class SalesMessageService
 	}
 
 	/**
-	 * Fail-closed currentness for approve/send. Initial
-	 * and legacy no-kind/no-source drafts require a
-	 * complete snapshot (or explicit legacy confirmation
-	 * at approval) and exact approval binding. Replies
-	 * still recheck suppression/restrictions at send.
+	 * Fail-closed currentness for approve/send, with the
+	 * three dimensions kept separate: recipient blocked
+	 * reasons, material staleness and communication
+	 * confirmation. A draft without confirmation is valid
+	 * and never stale for that reason alone.
+	 *
+	 * Approval ($forApproval) requires an explicit
+	 * auditable operator confirmation supplied in this
+	 * action for the exact recipient; it is bound to the
+	 * current material snapshot (whose material must be
+	 * unchanged, so confirmation can never hide a genuine
+	 * material change) and persisted atomically with the
+	 * approval hash by the repository. A confirmation
+	 * stored by an older generation flow never approves.
+	 *
+	 * Sending ignores any confirmation passed by the
+	 * caller: the stored confirmation bound at approval
+	 * must still be valid for the exact recipient, the
+	 * approved subject/body hash must match exactly, the
+	 * material snapshot must be current and the recipient
+	 * must currently be eligible with a verified
+	 * suppression lookup.
 	 *
 	 * @return array{snapshot:array,approval_hash:?string,company:array,contact:array}
 	 */
 	private function assertOutreachCurrent(
 		array $message,
-		?array $operatorConfirmation = null
+		?array $operatorConfirmation = null,
+		bool $forApproval = false
 	): array {
 		if (!$this->isInitialLike($message)) {
 			return [
@@ -2347,14 +2369,6 @@ class SalesMessageService
 				. implode(',', $contentErrors)
 			);
 		}
-		if (is_array($snapshot) && !empty($snapshot['material'])) {
-			$language = (string)($snapshot['language'] ?? $message['outreach_language'] ?? 'en');
-			$context = SalesOutreachPolicy::context($company, $contact, $language);
-			$assertions = $message['outreach_assertions'] ?? [];
-			if (is_string($assertions)) { $d=json_decode($assertions,true); $assertions=is_array($d)?$d:[]; }
-			$grounding = SalesOutreachPolicy::validateDraft(['subject'=>$message['subject']??'','message'=>$message['message']??'','assertions'=>$assertions], $context);
-			if (!$grounding['valid']) throw new \RuntimeException('OUTREACH_STALE: grounding_invalid:' . implode(',', $grounding['errors']));
-		}
 		if (!is_array($snapshot)
 			|| empty($snapshot['material'])) {
 			// Legacy content was never grounded against a
@@ -2364,60 +2378,98 @@ class SalesMessageService
 			throw new \RuntimeException(
 				'OUTREACH_STALE: legacy_regeneration_required'
 			);
-		} elseif ($operatorConfirmation !== null
-			&& ($message['status'] ?? '') === 'PENDING_APPROVAL'
-			&& SalesOutreachPolicy::confirmationValid(
+		}
+		$language = (string)($snapshot['language']
+			?? $message['outreach_language'] ?? 'en');
+		$context = SalesOutreachPolicy::context(
+			$company, $contact, $language
+		);
+		$assertions = $message['outreach_assertions'] ?? [];
+		if (is_string($assertions)) {
+			$d = json_decode($assertions, true);
+			$assertions = is_array($d) ? $d : [];
+		}
+		$grounding = SalesOutreachPolicy::validateDraft(
+			[
+				'subject' => $message['subject'] ?? '',
+				'message' => $message['message'] ?? '',
+				'assertions' => $assertions,
+			],
+			$context
+		);
+		if (!$grounding['valid']) {
+			throw new \RuntimeException(
+				'OUTREACH_STALE: grounding_invalid:'
+				. implode(',', $grounding['errors'])
+			);
+		}
+		// Suppression lookup failure throws here, fail
+		// closed, before any approval/send transition.
+		$review = SalesOutreachPolicy::reviewState(
+			$snapshot,
+			$company,
+			$contact,
+			$this->suppressedEmails(),
+			(string)($message['status'] ?? '')
+		);
+		if ($review['blocked_reasons'] !== []) {
+			throw new \RuntimeException(
+				'OUTREACH_BLOCKED: '
+				. implode(',', $review['blocked_reasons'])
+			);
+		}
+		if ($review['stale_reasons'] !== []) {
+			throw new \RuntimeException(
+				'OUTREACH_STALE: '
+				. implode(',', $review['stale_reasons'])
+			);
+		}
+		if ($forApproval) {
+			if (!SalesOutreachPolicy::confirmationValid(
 				$operatorConfirmation,
 				$company,
 				$contact
 			)) {
-			// A fresh explicit confirmation at approval
-			// replaces the generation confirmation only
-			// when every other material input is current;
-			// staleReasons below uses the stored snapshot,
-			// so verify with the stored one first.
-			$reasons = SalesOutreachPolicy::staleReasons(
-				$snapshot,
-				$company,
-				$contact,
-				$this->suppressedEmails()
-			);
-			$reasons = array_values(array_diff($reasons, [
-				'operator_confirmation_required',
-				'material_context_changed',
-			]));
-			if ($reasons !== []) {
 				throw new \RuntimeException(
-					'OUTREACH_STALE: ' . implode(',', $reasons)
+					'OUTREACH_CONFIRMATION_REQUIRED: '
+					. 'operator_confirmation_required'
 				);
 			}
-			$snapshot = SalesOutreachPolicy::snapshot(
+			$boundSnapshot = SalesOutreachPolicy::snapshot(
 				$company,
 				$contact,
-				(string)($snapshot['language'] ?? 'en'),
+				$language,
 				$snapshot['model'] ?? null,
 				$operatorConfirmation
 			);
+			// The confirmation binds to the exact material
+			// context the draft was generated from; the
+			// stale check above already proved it current,
+			// and the material hash (confirmation excluded)
+			// must be identical.
+			if (!hash_equals(
+				SalesOutreachPolicy::snapshotHash($snapshot),
+				$boundSnapshot['hash']
+			)) {
+				throw new \RuntimeException(
+					'OUTREACH_STALE: material_context_changed'
+				);
+			}
 			return [
-				'snapshot' => $snapshot,
+				'snapshot' => $boundSnapshot,
 				'approval_hash' =>
 					SalesOutreachPolicy::approvalHash(
 						$message,
-						$snapshot
+						$boundSnapshot
 					),
 				'company' => $company,
 				'contact' => $contact,
 			];
 		}
-		$reasons = SalesOutreachPolicy::staleReasons(
-			$snapshot,
-			$company,
-			$contact,
-			$this->suppressedEmails()
-		);
-		if ($reasons !== []) {
+		if (!$review['confirmation_valid']) {
 			throw new \RuntimeException(
-				'OUTREACH_STALE: ' . implode(',', $reasons)
+				'OUTREACH_CONFIRMATION_REQUIRED: '
+				. 'operator_confirmation_required'
 			);
 		}
 		$approvalHash = SalesOutreachPolicy::approvalHash(
@@ -2485,16 +2537,21 @@ class SalesMessageService
 			$decoded = json_decode($snapshot, true);
 			$snapshot = is_array($decoded) ? $decoded : [];
 		}
-		$confirmation = $operatorConfirmation
-			?? ($snapshot['operator_confirmation'] ?? null);
-		$eligibility = SalesOutreachPolicy::eligibility(
-			$company,
-			$contact,
-			$suppressedEmails ?? $this->suppressedEmails(),
-			false,
-			$confirmation,
-			true
-		);
+		// Regeneration is internal draft preparation: no
+		// communication confirmation is required, carried
+		// over or fabricated ($operatorConfirmation and any
+		// confirmation stored on the previous draft are
+		// dropped; the regenerated draft needs a fresh
+		// explicit confirmation at approval). Recipient
+		// restrictions still fail closed.
+		$confirmation = null;
+		$eligibility =
+			SalesOutreachPolicy::generationEligibility(
+				$company,
+				$contact,
+				$suppressedEmails
+					?? $this->suppressedEmails()
+			);
 		if (!$eligibility['eligible']) {
 			throw new DraftGenerationDefinitiveException(
 				'OUTREACH_INELIGIBLE: '
@@ -2609,7 +2666,8 @@ class SalesMessageService
 
 		$outreach = $this->assertOutreachCurrent(
 			$message,
-			$operatorConfirmation
+			$operatorConfirmation,
+			true
 		);
 		$this->repository->approve(
 			$salesMessageId,

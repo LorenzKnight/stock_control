@@ -3189,11 +3189,50 @@
 	max-width: 100%;
 	min-width: 0;
 }
-.ai-sales-outreach-status {
+.ai-sales-outreach-panel .generate-outreach-btn:disabled {
+	opacity: 0.55;
+	cursor: not-allowed;
+}
+.ai-sales-outreach-status,
+.ai-sales-outreach-generation-state {
 	flex-basis: 100%;
 	margin: 0;
 	font-size: 12px;
 	overflow-wrap: anywhere;
+}
+.ai-sales-outreach-states {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	min-width: 0;
+}
+.ai-sales-outreach-state {
+	display: inline-flex;
+	align-items: center;
+	max-width: 100%;
+	padding: 2px 8px;
+	border: 1px solid #cbd5e1;
+	border-radius: 999px;
+	background: #f8fafc;
+	color: #334155;
+	font-size: 11px;
+	line-height: 1.45;
+	overflow-wrap: break-word;
+}
+.ai-sales-outreach-state--ok {
+	border-color: #86efac;
+	background: #f0fdf4;
+	color: #166534;
+}
+.ai-sales-outreach-state--warning {
+	border-color: #fcd34d;
+	background: #fffbeb;
+	color: #92400e;
+}
+.ai-sales-outreach-state--blocked {
+	border-color: #fca5a5;
+	background: #fef2f2;
+	color: #991b1b;
 }
 .ai-sales-outreach-review {
 	display: grid;

@@ -1,6 +1,8 @@
-// Outreach panel contract: recipient selection, explicit
-// operator confirmation, channel/language, async polling
-// hooks and escaped rendering. Loads the real aiSales.js.
+// Outreach panel contract: recipient selection, generation
+// eligibility without any communication confirmation,
+// channel/language, async polling hooks and escaped
+// rendering. Confirmation lives only in draft approval.
+// Loads the real aiSales.js.
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -63,13 +65,43 @@ const html = context.aiSalesOutreachPanelHtml(42);
 assert(html.includes('ai-sales-outreach-recipient'));
 assert(html.includes('ai-sales-outreach-language'));
 assert(html.includes('EMAIL'));
-assert(html.includes('ai-sales-outreach-confirm-checkbox'));
-assert(html.includes('generate-outreach-btn'));
+// Generation panel carries no confirmation checkbox and
+// Generate starts disabled until eligibility is known.
+assert(!html.includes('ai-sales-outreach-confirm-checkbox'));
+assert(html.includes('ai-sales-outreach-generation-state'));
+assert(/generate-outreach-btn"[^>]*disabled/.test(html));
+// Separated review states render independently.
+const states = context.aiSalesOutreachReviewStatesHtml({
+	generation_eligible: true, blocked_reasons: [],
+	confirmation_required: true, confirmation_valid: false,
+	pending_approval: true, approved: false,
+	stale_reasons: []
+}, 'PENDING_APPROVAL', {}, v => String(v));
+assert(states.includes('Eligible to generate a draft'));
+assert(states.includes('Communication confirmation required'));
+assert(states.includes('Pending approval'));
+assert(!states.includes('Stale'));
+const blocked = context.aiSalesOutreachReviewStatesHtml({
+	generation_eligible: false,
+	blocked_reasons: ['suppressed_opt_out'],
+	confirmation_required: false, confirmation_valid: true,
+	pending_approval: false, approved: true,
+	stale_reasons: ['material_context_changed']
+}, 'APPROVED', {}, v => String(v));
+assert(blocked.includes('suppressed_opt_out'));
+assert(blocked.includes('Approved'));
+assert(blocked.includes('material_context_changed'));
 assert.strictEqual(typeof context.__aiSalesPollOutreachJob, 'function');
 const source = fs.readFileSync(path.join(
 	__dirname, '../../public/js/sys-admin/aiSales.js'
 ), 'utf8');
-assert(source.includes('operator_confirmed_eligibility'));
+// Confirmation is sent only by the approval action.
+assert.strictEqual(
+	(source.match(/operator_confirmed_eligibility/g) || [])
+		.length,
+	1
+);
+assert(!source.includes('Operator confirmation is required.'));
 assert(source.includes('outreach_review'));
 assert(source.includes('ai-sales-draft-subject-editor'));
 assert(source.includes('regenerate_outreach'));

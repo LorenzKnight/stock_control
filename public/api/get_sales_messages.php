@@ -95,13 +95,36 @@ try {
 				$identity = SalesOutreachPolicy::contactIdentity(
 					$contact
 				);
-				$stale = is_array($snapshot)
+				// Separated dimensions: generation
+				// eligibility / blocked reasons, material
+				// staleness and communication confirmation.
+				// A draft without confirmation is valid and
+				// is not stale for that reason alone.
+				$review = is_array($snapshot)
 					&& !empty($snapshot["material"])
-					? SalesOutreachPolicy::staleReasons(
+					? SalesOutreachPolicy::reviewState(
 						$snapshot, $company, $contact,
-						$suppressed
+						$suppressed,
+						(string)($m["status"] ?? "")
 					)
-					: ["missing_snapshot"];
+					: [
+						"state" => "stale",
+						"generation_eligible" => false,
+						"generation_reasons" => [],
+						"blocked_reasons" => [],
+						"stale_reasons" =>
+							["missing_snapshot"],
+						"confirmation_valid" => false,
+						"confirmation_required" => true,
+						"pending_approval" =>
+							($m["status"] ?? "")
+								=== "PENDING_APPROVAL",
+						"approved" =>
+							($m["status"] ?? "") === "APPROVED",
+						"eligible_for_approval" => false,
+						"eligible_for_send" => false,
+					];
+				$stale = $review["stale_reasons"];
 				$material = $snapshot["material"] ?? [];
 				$m["outreach_review"] = [
 					"recipient_name" => $identity["name"],
@@ -128,13 +151,37 @@ try {
 							$material["capabilities"] ?? []
 						)
 					),
+					"state" => $review["state"],
+					"generation_eligible" =>
+						$review["generation_eligible"],
+					"generation_reasons" =>
+						$review["generation_reasons"],
+					"blocked_reasons" =>
+						$review["blocked_reasons"],
 					"stale_reasons" => $stale,
-					"eligible" => $stale === [],
+					"confirmation_valid" =>
+						$review["confirmation_valid"],
+					"confirmation_required" =>
+						$review["confirmation_required"],
+					"pending_approval" =>
+						$review["pending_approval"],
+					"approved" => $review["approved"],
+					"eligible_for_approval" =>
+						$review["eligible_for_approval"],
+					"eligible_for_send" =>
+						$review["eligible_for_send"],
+					"eligible" =>
+						$review["eligible_for_approval"]
+						|| $review["eligible_for_send"],
 				];
+				// Only genuine material staleness marks the
+				// draft possibly stale; missing confirmation
+				// and blocked recipients are separate states.
 				if ($stale !== []) {
 					$m["possibly_stale"] = true;
-					$m["can_send"] = false;
 				}
+				$m["can_send"] = empty($m["possibly_stale"])
+					&& $review["eligible_for_send"];
 			}
 		}
 		// Snapshot/approval hash are internal; expose only
@@ -205,7 +252,41 @@ try {
 			"sending" => tr("ai_sales_sending", "Sending"),
 			"post_send_pending" => tr("ai_sales_post_send_pending", "Sent, finalizing"),
 			"generating_title" => tr("ai_sales_generating_title", "Generating a new draft..."),
-			"generating_text" => tr("ai_sales_generating_text", "AI is working on your message")
+			"generating_text" => tr("ai_sales_generating_text", "AI is working on your message"),
+			"outreach_recipient" => tr("ai_sales_outreach_recipient", "outreach_recipient"),
+			"outreach_channel" => tr("ai_sales_outreach_channel", "outreach_channel"),
+			"outreach_language" => tr("ai_sales_outreach_language", "outreach_language"),
+			"outreach_angle" => tr("ai_sales_outreach_angle", "outreach_angle"),
+			"outreach_evidence_refs" => tr("ai_sales_outreach_evidence_refs", "outreach_evidence_refs"),
+			"outreach_product_refs" => tr("ai_sales_outreach_product_refs", "outreach_product_refs"),
+			"outreach_stale_reasons" => tr("ai_sales_outreach_stale_reasons", "outreach_stale_reasons"),
+			"outreach_register_opt_out" => tr("ai_sales_outreach_register_opt_out", "outreach_register_opt_out"),
+			"outreach_confirm_eligibility" => tr("ai_sales_outreach_confirm_eligibility", "outreach_confirm_eligibility"),
+			"outreach_approve_exact" => tr("ai_sales_outreach_approve_exact", "outreach_approve_exact"),
+			"outreach_send_exact" => tr("ai_sales_outreach_send_exact", "outreach_send_exact"),
+			"outreach_regen_queued" => tr("ai_sales_outreach_regen_queued", "outreach_regen_queued"),
+			"outreach_opt_out_confirm" => tr("ai_sales_outreach_opt_out_confirm", "outreach_opt_out_confirm"),
+			"outreach_opt_out_registered" => tr("ai_sales_outreach_opt_out_registered", "outreach_opt_out_registered"),
+			"outreach_failed" => tr("ai_sales_outreach_failed", "outreach_failed"),
+			"outreach_generation_eligible" => tr("ai_sales_outreach_generation_eligible", "outreach_generation_eligible"),
+			"outreach_generation_blocked" => tr("ai_sales_outreach_generation_blocked", "outreach_generation_blocked"),
+			"outreach_draft_note" => tr("ai_sales_outreach_draft_note", "outreach_draft_note"),
+			"outreach_confirmation_required" => tr("ai_sales_outreach_confirmation_required", "outreach_confirmation_required"),
+			"outreach_confirmation_confirmed" => tr("ai_sales_outreach_confirmation_confirmed", "outreach_confirmation_confirmed"),
+			"outreach_pending_approval" => tr("ai_sales_outreach_pending_approval", "outreach_pending_approval"),
+			"outreach_state_approved" => tr("ai_sales_outreach_state_approved", "outreach_state_approved"),
+			"outreach_state_stale" => tr("ai_sales_outreach_state_stale", "outreach_state_stale"),
+			"outreach_blocked_reasons" => tr("ai_sales_outreach_blocked_reasons", "outreach_blocked_reasons"),
+			"outreach_reason_do_not_contact" => tr("ai_sales_outreach_reason_do_not_contact", "outreach_reason_do_not_contact"),
+			"outreach_reason_rejected_contact" => tr("ai_sales_outreach_reason_rejected_contact", "outreach_reason_rejected_contact"),
+			"outreach_reason_suppressed_opt_out" => tr("ai_sales_outreach_reason_suppressed_opt_out", "outreach_reason_suppressed_opt_out"),
+			"outreach_reason_suppression_unverifiable" => tr("ai_sales_outreach_reason_suppression_unverifiable", "outreach_reason_suppression_unverifiable"),
+			"outreach_reason_unverified_email_channel" => tr("ai_sales_outreach_reason_unverified_email_channel", "outreach_reason_unverified_email_channel"),
+			"outreach_reason_missing_or_invalid_email" => tr("ai_sales_outreach_reason_missing_or_invalid_email", "outreach_reason_missing_or_invalid_email"),
+			"outreach_reason_contact_company_mismatch" => tr("ai_sales_outreach_reason_contact_company_mismatch", "outreach_reason_contact_company_mismatch"),
+			"outreach_reason_prior_outbound_exists" => tr("ai_sales_outreach_reason_prior_outbound_exists", "outreach_reason_prior_outbound_exists"),
+			"outreach_reason_material_context_changed" => tr("ai_sales_outreach_reason_material_context_changed", "outreach_reason_material_context_changed"),
+			"outreach_reason_missing_snapshot" => tr("ai_sales_outreach_reason_missing_snapshot", "outreach_reason_missing_snapshot")
 		]
 	];
 

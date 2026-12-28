@@ -153,6 +153,14 @@ try {
 		. (new ReflectionClass($e))->getShortName());
 	$response["message"] =
 		str_starts_with($e->getMessage(), "OUTREACH_STALE:")
+			|| str_starts_with(
+				$e->getMessage(),
+				"OUTREACH_BLOCKED:"
+			)
+			|| str_starts_with(
+				$e->getMessage(),
+				"OUTREACH_CONFIRMATION_REQUIRED:"
+			)
 			? $e->getMessage()
 			: "Could not approve sales message.";
 }

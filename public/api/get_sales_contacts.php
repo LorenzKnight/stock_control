@@ -1,6 +1,8 @@
 <?php
 use App\AiSales\SalesContactRepository;
 use App\AiSales\SalesContactService;
+use App\AiSales\SalesOutreachJobRepository;
+use App\AiSales\SalesOutreachPolicy;
 
 require_once('../logic/stock_be.php');
 
@@ -34,6 +36,30 @@ try {
         $salesCompanyId,
         $search
     );
+
+	// Generation eligibility per contact (internal draft
+	// preparation; no communication confirmation needed).
+	// A suppression lookup failure fails closed for every
+	// contact instead of reporting them eligible.
+	try {
+		$suppressed = (new SalesOutreachJobRepository())
+			->suppressedEmails();
+	} catch (Throwable $e) {
+		$suppressed = null;
+	}
+	foreach ($contacts as &$contact) {
+		$generation =
+			SalesOutreachPolicy::generationEligibility(
+				["sales_company_id" => $salesCompanyId],
+				$contact,
+				$suppressed
+			);
+		$contact["outreach_generation"] = [
+			"eligible" => $generation["eligible"],
+			"reasons" => $generation["reasons"],
+		];
+	}
+	unset($contact);
 
 	$response = [
 		"success" => true,
