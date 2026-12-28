@@ -3247,6 +3247,18 @@
 	margin: 4px 0 0;
 	padding-left: 18px;
 }
+.ai-sales-approval-error {
+	flex-basis: 100%;
+	margin: 6px 0 0;
+	padding: 6px 8px;
+	border: 1px solid #fca5a5;
+	border-radius: 6px;
+	background: #fef2f2;
+	color: #991b1b;
+	font-size: 12px;
+	line-height: 1.45;
+	overflow-wrap: anywhere;
+}
 @media (max-width: 640px) {
 	.ai-sales-outreach-panel,
 	.ai-sales-outreach-panel label {

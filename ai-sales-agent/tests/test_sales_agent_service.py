@@ -782,6 +782,24 @@ class SalesAgentServiceTest(
         self.assertIn(
             "assertions", call.kwargs["instructions"]
         )
+        # Mandatory meaningful personalization and an
+        # interest-based CTA; never a call proposal.
+        self.assertIn(
+            "MANDATORY PERSONALIZATION",
+            call.kwargs["instructions"],
+        )
+        self.assertIn(
+            "does NOT satisfy personalization",
+            call.kwargs["instructions"],
+        )
+        self.assertIn(
+            "interest-based question",
+            call.kwargs["instructions"],
+        )
+        self.assertIn(
+            "explicitly exploratory",
+            call.kwargs["instructions"],
+        )
 
 
 if __name__ == "__main__":
