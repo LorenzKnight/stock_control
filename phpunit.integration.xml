@@ -11,4 +11,5 @@
 			<directory>tests/Integration</directory>
 		</testsuite>
 	</testsuites>
+    <extensions><bootstrap class="TempAnnotationExtension"/></extensions>
 </phpunit>
