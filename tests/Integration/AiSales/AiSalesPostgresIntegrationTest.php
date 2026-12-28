@@ -10745,8 +10745,12 @@ WORKER
 			$jobs, $messages
 		);
 		$stats = $processor->process(10);
-		$this->assertSame(2, $stats['completed']);
-		$this->assertSame(0, $stats['failed']);
+		$this->assertSame(
+			2, $stats['completed'], json_encode($stats)
+		);
+		$this->assertSame(
+			0, $stats['failed'], json_encode($stats)
+		);
 		$this->assertSame(2, $agentCalls);
 
 		foreach ($fixtures as $i => $fixture) {
@@ -11126,7 +11130,13 @@ WORKER
 			}
 			$this->assertGreaterThanOrEqual(
 				2, $waiting,
-				'Both Generate workers must wait on 6959'
+				'Both Generate workers must wait on 6959; '
+				. 'errors: '
+				. implode(' | ', array_map(
+					static fn (array $info): string =>
+						(string)@file_get_contents($info['err']),
+					$processes
+				))
 			);
 			pg_query_params(
 				$holder,
