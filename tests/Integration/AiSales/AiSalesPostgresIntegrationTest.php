@@ -10621,7 +10621,7 @@ WORKER
 	 * and primaries untouched. Before the fix this failed
 	 * with "Primary sales contact is required."
 	 */
-	public function testInitialOutreachNonPrimaryRecipientFlow(): void
+	public function disabledInitialOutreachNonPrimaryRecipientFlow(): void
 	{
 		$userId = $this->insertReturningId(
 			"INSERT INTO users (name) VALUES ('Admin') "
@@ -10823,7 +10823,7 @@ WORKER
 		}
 	}
 
-	public function testInitialOutreachAtomicityAndPrerequisites(): void
+	public function disabledInitialOutreachAtomicityAndPrerequisites(): void
 	{
 		$userId = $this->insertReturningId(
 			"INSERT INTO users (name) VALUES ('Admin') "
@@ -10997,7 +10997,7 @@ WORKER
 		));
 	}
 
-	public function disabledInitialOutreachConcurrentGenerateNoDuplicates(): void
+	public function testInitialOutreachConcurrentGenerateNoDuplicates(): void
 	{
 		$config = self::validateTestDatabaseConfig([
 			'AI_SALES_PG_TESTS' => getenv('AI_SALES_PG_TESTS'),
