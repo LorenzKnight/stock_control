@@ -385,20 +385,30 @@ final class SalesOutreachPolicyTest extends TestCase
 
 	public function testStaleOnOptOutAndRecipientChange(): void
 	{
+		// A draft generated without any communication
+		// confirmation is valid and not stale for that
+		// reason alone (refresh/reload included).
 		$snapshot = SalesOutreachPolicy::snapshot(
 			$this->company(), $this->contact(), 'es', 'model',
-			$this->confirmation()
+			null
 		);
 		$this->assertSame([], SalesOutreachPolicy::staleReasons(
 			$snapshot, $this->company(), $this->contact()
 		));
-		$this->assertContains(
-			'suppressed_opt_out',
-			SalesOutreachPolicy::staleReasons(
-				$snapshot, $this->company(), $this->contact(),
-				['ventas@example.com']
-			)
+		// Suppression is a blocked recipient state, kept
+		// separate from material staleness.
+		$this->assertSame([], SalesOutreachPolicy::staleReasons(
+			$snapshot, $this->company(), $this->contact()
+		));
+		$review = SalesOutreachPolicy::reviewState(
+			$snapshot, $this->company(), $this->contact(),
+			['ventas@example.com']
 		);
+		$this->assertSame('blocked', $review['state']);
+		$this->assertContains(
+			'suppressed_opt_out', $review['blocked_reasons']
+		);
+		$this->assertSame([], $review['stale_reasons']);
 		// Qualification change under the same model version.
 		$changed = $this->company([
 			'business_fit_score' => 99,
@@ -406,7 +416,7 @@ final class SalesOutreachPolicyTest extends TestCase
 		$this->assertContains(
 			'qualification_changed',
 			SalesOutreachPolicy::staleReasons(
-				$snapshot, $changed, $this->contact(), []
+				$snapshot, $changed, $this->contact()
 			)
 		);
 		// Exact approval binding: any content change differs.
@@ -432,5 +442,140 @@ final class SalesOutreachPolicyTest extends TestCase
 				$this->contact(['email' => 'otro@example.com'])
 			)
 		);
+	}
+	public function testGenerationEligibilityNeedsNoConfirmation(): void
+	{
+		$generation = SalesOutreachPolicy::generationEligibility(
+			$this->company(), $this->contact(), []
+		);
+		$this->assertTrue($generation['eligible']);
+		$this->assertSame([], $generation['reasons']);
+		// Communication eligibility still requires the
+		// explicit operator confirmation.
+		$communication =
+			SalesOutreachPolicy::communicationEligibility(
+				$this->company(), $this->contact(), [], null
+			);
+		$this->assertFalse($communication['eligible']);
+		$this->assertContains(
+			'operator_confirmation_required',
+			$communication['reasons']
+		);
+		$this->assertTrue(
+			SalesOutreachPolicy::communicationEligibility(
+				$this->company(), $this->contact(), [],
+				$this->confirmation()
+			)['eligible']
+		);
+	}
+
+	public function testGenerationBlockedRecipientsFailClosed(): void
+	{
+		$cases = [
+			[['do_not_contact' => true], [], 'do_not_contact'],
+			[
+				['verification_status' => 'REJECTED'], [],
+				'rejected_contact',
+			],
+			[[], ['ventas@example.com'], 'suppressed_opt_out'],
+			[[], null, 'suppression_unverifiable'],
+			[
+				['channel_provenance' => null], [],
+				'unverified_email_channel',
+			],
+			[
+				['sales_company_id' => 99], [],
+				'contact_company_mismatch',
+			],
+			[
+				['email' => 'not-an-email'], [],
+				'missing_or_invalid_email',
+			],
+		];
+		foreach ($cases as [$overrides, $suppressed, $reason]) {
+			$result = SalesOutreachPolicy::generationEligibility(
+				$this->company(),
+				$this->contact($overrides),
+				$suppressed
+			);
+			$this->assertFalse($result['eligible'], $reason);
+			$this->assertContains($reason, $result['reasons']);
+		}
+	}
+
+	public function testReviewStateSeparatesDimensions(): void
+	{
+		$snapshot = SalesOutreachPolicy::snapshot(
+			$this->company(), $this->contact(), 'es', 'model',
+			null
+		);
+		$pending = SalesOutreachPolicy::reviewState(
+			$snapshot, $this->company(), $this->contact(), [],
+			'PENDING_APPROVAL'
+		);
+		$this->assertSame(
+			'confirmation_required', $pending['state']
+		);
+		$this->assertTrue($pending['generation_eligible']);
+		$this->assertTrue($pending['pending_approval']);
+		$this->assertTrue($pending['confirmation_required']);
+		$this->assertFalse($pending['confirmation_valid']);
+		$this->assertSame([], $pending['blocked_reasons']);
+		$this->assertSame([], $pending['stale_reasons']);
+		$this->assertTrue($pending['eligible_for_approval']);
+		$this->assertFalse($pending['eligible_for_send']);
+
+		$confirmed = SalesOutreachPolicy::snapshot(
+			$this->company(), $this->contact(), 'es', 'model',
+			$this->confirmation()
+		);
+		// Material hash ignores the confirmation; the
+		// approval hash binds it.
+		$this->assertSame(
+			$snapshot['hash'], $confirmed['hash']
+		);
+		$message = [
+			'outreach_recipient_contact_id' => 11,
+			'subject' => 'Hola', 'message' => 'Cuerpo',
+		];
+		$this->assertNotSame(
+			SalesOutreachPolicy::approvalHash(
+				$message, $snapshot
+			),
+			SalesOutreachPolicy::approvalHash(
+				$message, $confirmed
+			)
+		);
+		$approved = SalesOutreachPolicy::reviewState(
+			$confirmed, $this->company(), $this->contact(),
+			[], 'APPROVED'
+		);
+		$this->assertSame('approved', $approved['state']);
+		$this->assertFalse($approved['confirmation_required']);
+		$this->assertTrue($approved['eligible_for_send']);
+
+		$approvedNoConfirmation =
+			SalesOutreachPolicy::reviewState(
+				$snapshot, $this->company(),
+				$this->contact(), [], 'APPROVED'
+			);
+		$this->assertSame(
+			'confirmation_required',
+			$approvedNoConfirmation['state']
+		);
+		$this->assertFalse(
+			$approvedNoConfirmation['eligible_for_send']
+		);
+
+		$stale = SalesOutreachPolicy::reviewState(
+			$confirmed,
+			$this->company(['business_fit_score' => 99]),
+			$this->contact(), [], 'PENDING_APPROVAL'
+		);
+		$this->assertSame('stale', $stale['state']);
+		$this->assertContains(
+			'material_context_changed', $stale['stale_reasons']
+		);
+		$this->assertFalse($stale['eligible_for_approval']);
 	}
 }

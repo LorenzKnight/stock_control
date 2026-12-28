@@ -72,7 +72,13 @@ final class SalesOutreachLifecycleTest extends TestCase
 
 	private function draft(array $overrides = []): array
 	{
-		$snapshot = SalesOutreachPolicy::snapshot($this->company(), $this->contact(), 'en', 'test-model', $this->confirmation());
+		// Generated drafts carry no communication
+		// confirmation; it is bound only at approval, so
+		// only APPROVED fixtures include it in the snapshot.
+		$withConfirmation =
+			($overrides['status'] ?? 'PENDING_APPROVAL')
+				=== 'APPROVED';
+		$snapshot = SalesOutreachPolicy::snapshot($this->company(), $this->contact(), 'en', 'test-model', $withConfirmation ? $this->confirmation() : null);
 		$template = SalesOutreachPolicy::templateDraft(SalesOutreachPolicy::context($this->company(), $this->contact(), 'en'));
 		$message = array_merge([
 			'sales_message_id'=>10,'conversation_id'=>20,'direction'=>'OUTBOUND','sender_type'=>'AI',
@@ -89,7 +95,9 @@ final class SalesOutreachLifecycleTest extends TestCase
 		$messageRepository,
 		?callable $suppressed = null,
 		$emailSender = null,
-		$agent = null
+		$agent = null,
+		array $companyOverrides = [],
+		array $contactOverrides = []
 	): SalesMessageService {
 		$conversation = $this->createMock(
 			SalesConversationRepository::class
@@ -115,13 +123,15 @@ final class SalesOutreachLifecycleTest extends TestCase
 		$company = $this->createMock(
 			SalesCompanyRepository::class
 		);
-		$company->method('findById')
-			->willReturn($this->company());
+		$company->method('findById')->willReturn(
+			array_merge($this->company(), $companyOverrides)
+		);
 		$contact = $this->createMock(
 			SalesContactRepository::class
 		);
-		$contact->method('findById')
-			->willReturn($this->contact());
+		$contact->method('findById')->willReturn(
+			array_merge($this->contact(), $contactOverrides)
+		);
 		$service = new SalesMessageService(
 			$messageRepository,
 			$conversation,
@@ -142,15 +152,92 @@ final class SalesOutreachLifecycleTest extends TestCase
 		$repo = $this->createMock(SalesMessageRepository::class);
 		$draft = $this->draft();
 		$repo->method('findById')->willReturn($draft);
+		$captured = [];
 		$repo->expects($this->once())->method('approve')
-			->with(
-				10, 2, '2026-12-27 10:00:00',
-				$this->callback(
-					static fn ($hash) => is_string($hash) && strlen($hash) === 64),
-				$this->callback(static fn ($snap) => is_array($snap) && !empty($snap['hash']) && !empty($snap['operator_confirmation']))
+			->willReturnCallback(
+				function (
+					$id, $user, $expected, $hash, $snap
+				) use (&$captured): void {
+					$captured = [$hash, $snap];
+				}
 			);
 		$this->service($repo)->approveMessage(
+			10, 2, '2026-12-27 10:00:00',
+			$this->confirmation()
+		);
+		[$hash, $snap] = $captured;
+		// Confirmation and updated snapshot persist in the
+		// same approve() transition as the approval hash.
+		$this->assertSame(
+			$this->confirmation(),
+			$snap['operator_confirmation']
+		);
+		$generated = json_decode(
+			$draft['outreach_snapshot'], true
+		);
+		$this->assertEmpty(
+			$generated['operator_confirmation']
+		);
+		$this->assertSame($generated['hash'], $snap['hash']);
+		$this->assertSame(
+			SalesOutreachPolicy::approvalHash($draft, $snap),
+			$hash
+		);
+	}
+
+	public function testApproveWithoutConfirmationFails(): void
+	{
+		$repo = $this->createMock(SalesMessageRepository::class);
+		$repo->method('findById')->willReturn($this->draft());
+		$repo->expects($this->never())->method('approve');
+		try {
+			$this->service($repo)->approveMessage(
+				10, 2, '2026-12-27 10:00:00'
+			);
+			$this->fail('Approval without confirmation passed');
+		} catch (RuntimeException $e) {
+			$this->assertStringContainsString(
+				'OUTREACH_CONFIRMATION_REQUIRED',
+				$e->getMessage()
+			);
+		}
+	}
+
+	public function testStoredGenerationConfirmationDoesNotApprove(): void
+	{
+		// A confirmation stored by the old generation flow
+		// never substitutes the explicit approval action.
+		$legacy = $this->draft();
+		$snapshot = SalesOutreachPolicy::snapshot(
+			$this->company(), $this->contact(), 'en',
+			'test-model', $this->confirmation()
+		);
+		$legacy['outreach_snapshot'] = json_encode($snapshot);
+		$repo = $this->createMock(SalesMessageRepository::class);
+		$repo->method('findById')->willReturn($legacy);
+		$repo->expects($this->never())->method('approve');
+		$this->expectException(RuntimeException::class);
+		$this->expectExceptionMessage(
+			'OUTREACH_CONFIRMATION_REQUIRED'
+		);
+		$this->service($repo)->approveMessage(
 			10, 2, '2026-12-27 10:00:00'
+		);
+	}
+
+	public function testConfirmationDoesNotHideMaterialChange(): void
+	{
+		$repo = $this->createMock(SalesMessageRepository::class);
+		$repo->method('findById')->willReturn($this->draft());
+		$repo->expects($this->never())->method('approve');
+		$this->expectException(RuntimeException::class);
+		$this->expectExceptionMessage('material_context_changed');
+		$this->service(
+			$repo, null, null, null,
+			['business_fit_score' => 99]
+		)->approveMessage(
+			10, 2, '2026-12-27 10:00:00',
+			$this->confirmation()
 		);
 	}
 
@@ -168,7 +255,10 @@ final class SalesOutreachLifecycleTest extends TestCase
 			static function () {
 				throw new RuntimeException('lookup failed');
 			}
-		)->approveMessage(10, 2, '2026-12-27 10:00:00');
+		)->approveMessage(
+			10, 2, '2026-12-27 10:00:00',
+			$this->confirmation()
+		);
 	}
 
 	public function testLegacyInitialWithoutSnapshotBlocked(): void
@@ -278,5 +368,175 @@ final class SalesOutreachLifecycleTest extends TestCase
 					]
 				)
 		);
+	}
+	private function templateAgent()
+	{
+		$agent = $this->createMock(AiSalesAgentClient::class);
+		$template = SalesOutreachPolicy::templateDraft(
+			SalesOutreachPolicy::context(
+				$this->company(), $this->contact(), 'en'
+			)
+		);
+		$agent->method('generateFirstOutreach')
+			->willReturn($template + ['model' => 'test-model']);
+		return $agent;
+	}
+
+	public function testGenerateWithoutConfirmationPendingDraft(): void
+	{
+		$repo = $this->createMock(SalesMessageRepository::class);
+		$repo->method('findInitialOutreachScope')
+			->willReturn(null);
+		$repo->method('findByConversationId')->willReturn([
+			'success' => true, 'data' => [],
+		]);
+		$captured = null;
+		$repo->expects($this->once())->method('createAiDraft')
+			->willReturnCallback(
+				function (array $data) use (&$captured): int {
+					$captured = $data;
+					return 77;
+				}
+			);
+		$result = $this->service(
+			$repo, null, null, $this->templateAgent()
+		)->generateFirstOutreach(20, 60, 'en', [], null);
+		$this->assertSame('PENDING_APPROVAL', $result['status']);
+		$this->assertTrue($result['created']);
+		$this->assertSame(
+			'PENDING_APPROVAL', $captured['status']
+		);
+		$this->assertFalse($captured['approved']);
+		$snapshot = json_decode(
+			$captured['outreach_snapshot'], true
+		);
+		// No confirmation is fabricated or stored.
+		$this->assertEmpty($snapshot['operator_confirmation']);
+		$this->assertSame(
+			[],
+			SalesOutreachPolicy::staleReasons(
+				$snapshot, $this->company(), $this->contact()
+			)
+		);
+	}
+
+	public function testGenerateBlockedRecipientsNeverCallAgent(): void
+	{
+		$cases = [
+			// [contact overrides, suppressed provider, reason]
+			[
+				['do_not_contact' => true],
+				static fn () => [], 'do_not_contact',
+			],
+			[
+				['verification_status' => 'REJECTED'],
+				static fn () => [], 'rejected_contact',
+			],
+			[
+				[],
+				static fn () => ['anna@example.com'],
+				'suppressed_opt_out',
+			],
+			[
+				[],
+				static function () {
+					throw new RuntimeException('lookup failed');
+				},
+				'suppression_unverifiable',
+			],
+		];
+		foreach ($cases as [$overrides, $provider, $reason]) {
+			$repo = $this->createMock(
+				SalesMessageRepository::class
+			);
+			$repo->method('findInitialOutreachScope')
+				->willReturn(null);
+			$repo->method('findByConversationId')
+				->willReturn(['success' => true, 'data' => []]);
+			$repo->expects($this->never())
+				->method('createAiDraft');
+			$agent = $this->createMock(
+				AiSalesAgentClient::class
+			);
+			$agent->expects($this->never())
+				->method('generateFirstOutreach');
+			try {
+				$this->service(
+					$repo, $provider, null, $agent,
+					[], $overrides
+				)->generateFirstOutreach(
+					20, 60, 'en', null, null
+				);
+				$this->fail('Blocked generation passed: '
+					. $reason);
+			} catch (Throwable $e) {
+				$this->assertStringContainsString(
+					$reason, $e->getMessage()
+				);
+			}
+		}
+	}
+
+	public function testRegenerateWithoutConfirmationDropsStoredOne(): void
+	{
+		// Even an approved draft with a bound confirmation
+		// regenerates into an unconfirmed pending draft.
+		$approved = $this->draft(['status' => 'APPROVED']);
+		$repo = $this->createMock(SalesMessageRepository::class);
+		$repo->method('findById')->willReturn($approved);
+		$captured = null;
+		$repo->expects($this->once())
+			->method('replaceOutreachDraft')
+			->willReturnCallback(
+				function (
+					$id, $subject, $message, $expected,
+					$snapshot
+				) use (&$captured): bool {
+					$captured = $snapshot;
+					return true;
+				}
+			);
+		$this->assertTrue(
+			$this->service(
+				$repo, null, null, $this->templateAgent()
+			)->regenerateInitialOutreach(
+				10, '2026-12-27 10:00:00', [], null
+			)
+		);
+		$this->assertEmpty($captured['operator_confirmation']);
+	}
+
+	public function testSendWithoutStoredConfirmationNoSmtp(): void
+	{
+		$approved = $this->draft(['status' => 'APPROVED']);
+		$snapshot = SalesOutreachPolicy::snapshot(
+			$this->company(), $this->contact(), 'en',
+			'test-model', null
+		);
+		$approved['outreach_snapshot'] =
+			json_encode($snapshot);
+		$approved['outreach_approved_hash'] =
+			SalesOutreachPolicy::approvalHash(
+				$approved, $snapshot
+			);
+		$repo = $this->createMock(SalesMessageRepository::class);
+		$repo->method('findById')->willReturn($approved);
+		$repo->expects($this->never())->method('claimForSend');
+		$sender = $this->createMock(SalesEmailSender::class);
+		$sender->expects($this->never())->method('send');
+		try {
+			// A caller-supplied confirmation at send time
+			// must not substitute the approved binding.
+			$this->service($repo, null, $sender)->sendMessage(
+				10, '2026-12-27 10:00:00',
+				$this->confirmation()
+			);
+			$this->fail('Send without confirmation passed');
+		} catch (RuntimeException $e) {
+			$this->assertStringContainsString(
+				'OUTREACH_CONFIRMATION_REQUIRED',
+				$e->getMessage()
+			);
+		}
 	}
 }

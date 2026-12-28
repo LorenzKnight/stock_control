@@ -36,8 +36,10 @@ class SalesOutreachJobProcessor
 			$jobId = (int)$job['sales_outreach_job_id'];
 			try {
 				$payload = $job['request_payload'] ?? [];
-				$confirmation =
-					$payload['operator_confirmation'] ?? null;
+				// Generation/regeneration never carries a
+				// communication confirmation, including
+				// payloads queued by older versions: the
+				// operator confirms explicitly at approval.
 				$fence = [
 					'job_id' => $jobId,
 					'claim_token' => $token,
@@ -56,8 +58,7 @@ class SalesOutreachJobProcessor
 							(int)$job['target_message_id'],
 							(string)$job['expected_updated_at'],
 							$this->jobs->suppressedEmails(),
-							is_array($confirmation)
-								? $confirmation : null,
+							null,
 							$fence
 						);
 					if (!$ok) {
@@ -79,8 +80,7 @@ class SalesOutreachJobProcessor
 						60,
 						$payload['language'] ?? null,
 						$this->jobs->suppressedEmails(),
-						is_array($confirmation)
-							? $confirmation : null,
+						null,
 						$fence,
 						(int)$job['sales_contact_id'],
 						(int)$job['sales_company_id']

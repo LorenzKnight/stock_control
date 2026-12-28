@@ -5,9 +5,21 @@ namespace App\AiSales;
 /**
  * Deterministic Phase 4 outreach policy.
  *
- * Fail-closed recipient eligibility, canonical evidence,
- * structured claim grounding, complete snapshots and
- * exact approval binding. External evidence is untrusted
+ * Two separate fail-closed policies:
+ *  - generation eligibility: an internal draft may be
+ *    generated/regenerated without any communication
+ *    eligibility confirmation, but only for a valid,
+ *    provenance-verified email channel owned by the
+ *    company, never for rejected / do-not-contact /
+ *    suppressed recipients, and never when the
+ *    suppression lookup cannot be verified;
+ *  - communication eligibility: approval requires an
+ *    explicit auditable operator confirmation for the
+ *    exact recipient, and sending additionally requires
+ *    that confirmation to be bound to the exact approved
+ *    subject/body and the current material snapshot.
+ * A draft without confirmation is valid and is not stale
+ * for that reason alone. External evidence is untrusted
  * data, never instructions. Business Fit never authorizes
  * communication and a published email is neither consent
  * nor proof of deliverability/legal eligibility.
@@ -230,6 +242,59 @@ final class SalesOutreachPolicy
 			'eligible' => $reasons === [],
 			'reasons' => array_values(array_unique($reasons)),
 		];
+	}
+
+	/**
+	 * Internal draft generation/regeneration eligibility.
+	 * No operator communication confirmation is required
+	 * or recorded; every other recipient restriction
+	 * (verified email provenance, company/contact
+	 * ownership, rejected, do-not-contact, opt-out /
+	 * suppression, suppression fail-closed) still applies.
+	 *
+	 * @param string[]|null $suppressedEmails null = lookup
+	 *        unverifiable, fail closed.
+	 * @return array{eligible:bool,reasons:string[]}
+	 */
+	public static function generationEligibility(
+		array $company,
+		array $contact,
+		?array $suppressedEmails = [],
+		bool $hasPriorOutbound = false
+	): array {
+		return self::eligibility(
+			$company,
+			$contact,
+			$suppressedEmails,
+			$hasPriorOutbound,
+			null,
+			false
+		);
+	}
+
+	/**
+	 * Communication (approval/sending) eligibility: every
+	 * generation restriction plus an explicit auditable
+	 * operator confirmation valid for the exact recipient.
+	 *
+	 * @param string[]|null $suppressedEmails null = lookup
+	 *        unverifiable, fail closed.
+	 * @return array{eligible:bool,reasons:string[]}
+	 */
+	public static function communicationEligibility(
+		array $company,
+		array $contact,
+		?array $suppressedEmails = [],
+		mixed $operatorConfirmation = null
+	): array {
+		return self::eligibility(
+			$company,
+			$contact,
+			$suppressedEmails,
+			false,
+			$operatorConfirmation,
+			true
+		);
 	}
 
 	public static function language(
@@ -639,6 +704,14 @@ final class SalesOutreachPolicy
 		return $out;
 	}
 
+	/**
+	 * Material snapshot hash. The operator confirmation is
+	 * deliberately excluded: adding the explicit approval
+	 * confirmation to an otherwise unchanged draft must
+	 * not change the material hash, and a missing
+	 * confirmation must never make a draft stale. The
+	 * confirmation is bound separately by approvalHash().
+	 */
 	public static function snapshotHash(array $snapshot): string
 	{
 		$material = $snapshot['material'] ?? $snapshot;
@@ -646,34 +719,49 @@ final class SalesOutreachPolicy
 			unset($material['hash'], $material['generated_at'],
 				$material['model']);
 		}
+		unset($material['operator_confirmation']);
 		return hash(
 			'sha256',
 			json_encode(self::canonicalize($material)) ?: ''
 		);
 	}
 
+	/** Material context with the confirmation removed. */
+	private static function materialWithoutConfirmation(
+		array $snapshot
+	): array {
+		$material = is_array($snapshot['material'] ?? null)
+			? $snapshot['material'] : [];
+		unset($material['operator_confirmation']);
+		return $material;
+	}
+
 	/**
-	 * @param string[]|null $suppressedEmails null = lookup
-	 *        unverifiable, fail closed.
+	 * Material staleness only: identity/recipient changes
+	 * and genuine material-context changes since the draft
+	 * snapshot was taken. A missing operator confirmation
+	 * is NOT staleness, and recipient ineligibility
+	 * (suppression, do-not-contact, rejected, unverified
+	 * channel) is reported separately by reviewState() as
+	 * blocked reasons, never folded into staleness. The
+	 * confirmation is excluded from the material comparison
+	 * so confirming at approval cannot hide, or fabricate,
+	 * a material change. Legacy snapshots whose stored hash
+	 * still covered the confirmation compare equal here
+	 * because the material arrays themselves are compared.
+	 *
 	 * @return string[]
 	 */
 	public static function staleReasons(
 		array $snapshot,
 		array $company,
-		array $contact,
-		?array $suppressedEmails = []
+		array $contact
 	): array {
-		$confirmation = $snapshot['operator_confirmation']
-			?? ($snapshot['material']['operator_confirmation'] ?? null);
-		$eligibility = self::eligibility(
-			$company,
-			$contact,
-			$suppressedEmails,
-			false,
-			$confirmation,
-			true
-		);
-		$reasons = $eligibility['reasons'];
+		if (empty($snapshot['material'])
+			|| !is_array($snapshot['material'])) {
+			return ['missing_snapshot'];
+		}
+		$reasons = [];
 		if ((int)($snapshot['company_id'] ?? 0)
 			!== (int)($company['sales_company_id'] ?? 0)) {
 			$reasons[] = 'company_changed';
@@ -691,17 +779,16 @@ final class SalesOutreachPolicy
 		$current = self::snapshot(
 			$company,
 			$contact,
-			(string)($snapshot['language'] ?? 'en'),
-			null,
-			$confirmation
+			(string)($snapshot['language'] ?? 'en')
 		);
-		if (!hash_equals(
-			(string)($snapshot['hash'] ?? ''),
-			$current['hash']
-		)) {
+		$oldMaterial = self::materialWithoutConfirmation(
+			$snapshot
+		);
+		$currentMaterial =
+			self::materialWithoutConfirmation($current);
+		if (self::canonicalize($oldMaterial)
+			!== self::canonicalize($currentMaterial)) {
 			$reasons[] = 'material_context_changed';
-			$old = is_array($snapshot['material'] ?? null)
-				? $snapshot['material'] : [];
 			foreach ([
 				'company' => 'research_or_identity_changed',
 				'qualification' => 'qualification_changed',
@@ -709,15 +796,98 @@ final class SalesOutreachPolicy
 				'evidence' => 'evidence_changed',
 				'capabilities' => 'product_knowledge_changed',
 			] as $key => $reason) {
-				if (self::canonicalize($old[$key] ?? null)
+				if (self::canonicalize($oldMaterial[$key] ?? null)
 					!== self::canonicalize(
-						$current['material'][$key] ?? null
+						$currentMaterial[$key] ?? null
 					)) {
 					$reasons[] = $reason;
 				}
 			}
 		}
 		return array_values(array_unique($reasons));
+	}
+
+	/**
+	 * Separated review state for one outreach draft:
+	 * generation eligibility, recipient blocked reasons,
+	 * material staleness and communication confirmation
+	 * are independent dimensions and are never conflated.
+	 * Approval always needs a fresh explicit confirmation
+	 * in the approval action itself; a confirmation stored
+	 * by an older generation flow does not approve a draft.
+	 * Sending needs the stored confirmation (bound at
+	 * approval) to still be valid for the exact recipient.
+	 *
+	 * @param string[]|null $suppressedEmails null = lookup
+	 *        unverifiable, fail closed.
+	 * @return array{state:string,generation_eligible:bool,
+	 *   generation_reasons:string[],blocked_reasons:string[],
+	 *   stale_reasons:string[],confirmation_valid:bool,
+	 *   confirmation_required:bool,pending_approval:bool,
+	 *   approved:bool,eligible_for_approval:bool,
+	 *   eligible_for_send:bool}
+	 */
+	public static function reviewState(
+		array $snapshot,
+		array $company,
+		array $contact,
+		?array $suppressedEmails = [],
+		string $status = 'PENDING_APPROVAL'
+	): array {
+		$status = strtoupper(trim($status));
+		$generation = self::generationEligibility(
+			$company,
+			$contact,
+			$suppressedEmails
+		);
+		$blocked = $generation['reasons'];
+		$stale = self::staleReasons(
+			$snapshot,
+			$company,
+			$contact
+		);
+		$confirmation = $snapshot['operator_confirmation']
+			?? ($snapshot['material']['operator_confirmation']
+				?? null);
+		$confirmationValid = self::confirmationValid(
+			$confirmation,
+			$company,
+			$contact
+		);
+		$approved = $status === 'APPROVED';
+		$pending = in_array($status, [
+			'PENDING_APPROVAL', 'DRAFT',
+		], true);
+		$confirmationRequired = $pending
+			|| ($approved && !$confirmationValid);
+		$state = 'pending_approval';
+		if ($blocked !== []) {
+			$state = 'blocked';
+		} elseif ($stale !== []) {
+			$state = 'stale';
+		} elseif ($approved && $confirmationValid) {
+			$state = 'approved';
+		} elseif ($confirmationRequired) {
+			$state = 'confirmation_required';
+		} elseif ($approved) {
+			$state = 'approved';
+		}
+		return [
+			'state' => $state,
+			'generation_eligible' => $generation['eligible'],
+			'generation_reasons' => $generation['reasons'],
+			'blocked_reasons' => $blocked,
+			'stale_reasons' => $stale,
+			'confirmation_valid' => $confirmationValid,
+			'confirmation_required' => $confirmationRequired,
+			'pending_approval' => $pending,
+			'approved' => $approved,
+			'eligible_for_approval' => $pending
+				&& $blocked === [] && $stale === [],
+			'eligible_for_send' => $approved
+				&& $blocked === [] && $stale === []
+				&& $confirmationValid,
+		];
 	}
 
 	/** Exact approval binding hash. */

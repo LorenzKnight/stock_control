@@ -7,6 +7,8 @@ use App\AiSales\SalesConversationRepository;
 use App\AiSales\SalesLeadRepository;
 use App\AiSales\SalesMessageRepository;
 use App\AiSales\SalesMessageService;
+use App\AiSales\SalesEmailSender;
+use App\AiSales\SalesOutreachPolicy;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -9754,6 +9756,289 @@ WORKER
 			pg_query(self::$connection, $migration)
 		);
 	}
+	/**
+	 * Decoupled flow on real PostgreSQL: generation and
+	 * regeneration need no communication confirmation and
+	 * store none; the unconfirmed draft is not stale after
+	 * reload; approval without explicit confirmation fails
+	 * and changes nothing; approval with confirmation
+	 * persists snapshot + confirmation + approval hash in
+	 * the same transition; a manual edit invalidates the
+	 * approval; sending uses the bound confirmation with
+	 * SMTP mocked; a suppressed recipient cannot generate.
+	 */
+	public function testOutreachDraftWithoutConfirmationFlow(): void
+	{
+		$userId = $this->insertReturningId(
+			"INSERT INTO users (name) VALUES ('Admin') "
+			. "RETURNING user_id"
+		);
+		$evidence = pg_escape_literal(
+			self::$connection,
+			json_encode([
+				'identity_fields' => [[
+					'field' => 'business_activity',
+					'value' => 'Distributes automotive '
+						. 'parts from a warehouse',
+					'state' => 'verified',
+					'strength' => 'official',
+					'source_urls' => ['https://example.com/'],
+				]],
+				'claims' => [],
+				'unknowns' => [],
+				'evidence' => [
+					['url' => 'https://example.com/'],
+				],
+			])
+		);
+		$companyId = $this->insertReturningId(
+			"INSERT INTO sales_companies (company_name, "
+			. "language, research_status, business_activity, "
+			. "research_evidence, "
+			. "qualification_model_version, "
+			. "business_fit_score) VALUES "
+			. "('Decoupled Co', 'en', 'COMPLETED', "
+			. "'Distributes automotive parts from a warehouse', "
+			. $evidence . ", 'evidence-v1', 62) "
+			. "RETURNING sales_company_id"
+		);
+		$provenance = pg_escape_literal(
+			self::$connection,
+			json_encode(['email' => [
+				'status' => 'OFFICIAL_PUBLISHED',
+				'source_url' => 'https://example.com/contact',
+			]])
+		);
+		$contactId = $this->insertReturningId(
+			"INSERT INTO sales_contacts (sales_company_id, "
+			. "email, language, is_primary, "
+			. "verification_status, channel_provenance) "
+			. "VALUES (" . $companyId
+			. ", 'anna@decoupled.example', 'en', TRUE, "
+			. "'OFFICIAL_PUBLISHED', " . $provenance . ") "
+			. "RETURNING sales_contact_id"
+		);
+		$leadId = $this->insertReturningId(
+			"INSERT INTO sales_leads "
+			. "(sales_company_id, primary_contact_id) VALUES ("
+			. $companyId . ", " . $contactId . ") "
+			. "RETURNING sales_lead_id"
+		);
+		$conversationId = $this->insertReturningId(
+			"INSERT INTO sales_conversations "
+			. "(sales_lead_id, sales_contact_id, channel) "
+			. "VALUES (" . $leadId . ", " . $contactId
+			. ", 'EMAIL') RETURNING conversation_id"
+		);
+		$companies = new SalesCompanyRepository();
+		$contacts = new SalesContactRepository();
+		$company = $companies->findById($companyId);
+		$contact = $contacts->findById($contactId);
+		$template = SalesOutreachPolicy::templateDraft(
+			SalesOutreachPolicy::context(
+				$company, $contact, 'en'
+			)
+		);
+		$agentCalls = 0;
+		$agent = $this->createMock(AiSalesAgentClient::class);
+		$agent->method('generateFirstOutreach')
+			->willReturnCallback(
+				function () use ($template, &$agentCalls) {
+					$agentCalls++;
+					return $template
+						+ ['model' => 'test-model'];
+				}
+			);
+		$sender = $this->createMock(SalesEmailSender::class);
+		$sender->expects($this->once())->method('send')
+			->with(
+				'anna@decoupled.example',
+				$this->anything(),
+				$this->anything(),
+				$this->anything(),
+				$this->anything(),
+				$this->anything()
+			)
+			->willReturn([
+				'provider_message_id' => '<mock@example.com>',
+			]);
+		$messages = new SalesMessageRepository();
+		$service = new SalesMessageService(
+			$messages,
+			new SalesConversationRepository(),
+			new SalesLeadRepository(),
+			$companies,
+			$contacts,
+			$agent,
+			$sender
+		);
+		$service->setSuppressionProvider(
+			fn () => (new \App\AiSales\SalesOutreachJobRepository(
+				self::$connection
+			))->suppressedEmails()
+		);
+		// Generation without confirmation.
+		$result = $service->generateFirstOutreach(
+			$conversationId, 60, 'en', [], null
+		);
+		$this->assertSame(
+			'PENDING_APPROVAL', $result['status']
+		);
+		$messageId = (int)$result['sales_message_id'];
+		$draft = $messages->findById($messageId);
+		$this->assertSame(
+			'PENDING_APPROVAL', $draft['status']
+		);
+		$snapshot = json_decode(
+			(string)$draft['outreach_snapshot'], true
+		);
+		$this->assertEmpty($snapshot['operator_confirmation']);
+		// Reload/refresh does not mark it stale.
+		$review = SalesOutreachPolicy::reviewState(
+			$snapshot, $company, $contact, [],
+			(string)$draft['status']
+		);
+		$this->assertSame([], $review['stale_reasons']);
+		$this->assertSame(
+			'confirmation_required', $review['state']
+		);
+		// Regeneration without confirmation.
+		$this->assertTrue($service->regenerateInitialOutreach(
+			$messageId,
+			(string)$draft['updated_at'],
+			[],
+			null
+		));
+		$draft = $messages->findById($messageId);
+		$this->assertSame(
+			'PENDING_APPROVAL', $draft['status']
+		);
+		$snapshot = json_decode(
+			(string)$draft['outreach_snapshot'], true
+		);
+		$this->assertEmpty($snapshot['operator_confirmation']);
+		// Approval without confirmation fails, no change.
+		try {
+			$service->approveMessage(
+				$messageId, $userId,
+				(string)$draft['updated_at']
+			);
+			$this->fail('Approval without confirmation passed');
+		} catch (RuntimeException $e) {
+			$this->assertStringContainsString(
+				'OUTREACH_CONFIRMATION_REQUIRED',
+				$e->getMessage()
+			);
+		}
+		$draft = $messages->findById($messageId);
+		$this->assertSame(
+			'PENDING_APPROVAL', $draft['status']
+		);
+		// Approval with explicit confirmation persists
+		// snapshot + confirmation + approval hash together.
+		$confirmation = SalesOutreachPolicy::operatorConfirmation(
+			$userId, $company, $contact, true
+		);
+		$service->approveMessage(
+			$messageId, $userId,
+			(string)$draft['updated_at'],
+			$confirmation
+		);
+		$approved = $messages->findById($messageId);
+		$this->assertSame('APPROVED', $approved['status']);
+		$approvedSnapshot = json_decode(
+			(string)$approved['outreach_snapshot'], true
+		);
+		// JSONB does not preserve key order.
+		$this->assertEquals(
+			$confirmation,
+			$approvedSnapshot['operator_confirmation']
+		);
+		$this->assertSame(
+			$approvedSnapshot['hash'],
+			$approved['outreach_snapshot_hash']
+		);
+		$this->assertSame(
+			SalesOutreachPolicy::approvalHash(
+				$approved, $approvedSnapshot
+			),
+			$approved['outreach_approved_hash']
+		);
+		// Manual edit invalidates the approval.
+		$this->assertTrue($messages->editDraft(
+			$messageId,
+			(string)$approved['message'] . "\n\nThank you.",
+			(string)$approved['updated_at'],
+			(string)$approved['subject']
+		));
+		$edited = $messages->findById($messageId);
+		$this->assertSame(
+			'PENDING_APPROVAL', $edited['status']
+		);
+		$this->assertEmpty($edited['outreach_approved_hash']);
+		// Re-approve with a fresh confirmation, then send
+		// with SMTP mocked exactly once.
+		$service->approveMessage(
+			$messageId, $userId,
+			(string)$edited['updated_at'],
+			SalesOutreachPolicy::operatorConfirmation(
+				$userId, $company, $contact, true
+			)
+		);
+		$approved = $messages->findById($messageId);
+		$sent = $service->sendMessage(
+			$messageId, (string)$approved['updated_at']
+		);
+		$this->assertSame(
+			'<mock@example.com>', $sent['provider_message_id']
+		);
+		$this->assertSame(
+			'SENT', $messages->findById($messageId)['status']
+		);
+		// Suppressed recipient cannot generate a draft and
+		// the agent is not called for it.
+		$jobs = new \App\AiSales\SalesOutreachJobRepository(
+			self::$connection
+		);
+		$this->assertTrue($jobs->suppressEmail(
+			'blocked@decoupled.example', 'OPT_OUT',
+			$companyId, null, $userId
+		));
+		$blockedContactId = $this->insertReturningId(
+			"INSERT INTO sales_contacts (sales_company_id, "
+			. "email, language, verification_status, "
+			. "channel_provenance) VALUES (" . $companyId
+			. ", 'blocked@decoupled.example', 'en', "
+			. "'OFFICIAL_PUBLISHED', " . $provenance . ") "
+			. "RETURNING sales_contact_id"
+		);
+		$blockedLeadId = $this->insertReturningId(
+			"INSERT INTO sales_leads "
+			. "(sales_company_id, primary_contact_id) VALUES ("
+			. $companyId . ", " . $blockedContactId . ") "
+			. "RETURNING sales_lead_id"
+		);
+		$blockedConversationId = $this->insertReturningId(
+			"INSERT INTO sales_conversations "
+			. "(sales_lead_id, sales_contact_id, channel) "
+			. "VALUES (" . $blockedLeadId . ", "
+			. $blockedContactId
+			. ", 'EMAIL') RETURNING conversation_id"
+		);
+		$callsBefore = $agentCalls;
+		try {
+			$service->generateFirstOutreach(
+				$blockedConversationId, 60, 'en', null, null
+			);
+			$this->fail('Suppressed generation passed');
+		} catch (Throwable $e) {
+			$this->assertStringContainsString(
+				'suppressed_opt_out', $e->getMessage()
+			);
+		}
+		$this->assertSame($callsBefore, $agentCalls);
+	}
+
 	public function testAtomicApprovalSnapshotAndSuppressionClaim(): void
 	{
 		$userId = $this->insertReturningId("INSERT INTO users (name) VALUES ('Admin') RETURNING user_id");
