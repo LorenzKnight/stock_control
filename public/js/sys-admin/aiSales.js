@@ -9007,7 +9007,7 @@ function aiSalesOutreachReviewStatesHtml(
 	const chips = [];
 	chips.push(review.generation_eligible
 		? `<span class="ai-sales-outreach-state ai-sales-outreach-state--ok">${esc(tr.outreach_generation_eligible || 'Eligible to generate a draft')}</span>`
-		: `<span class="ai-sales-outreach-state ai-sales-outreach-state--blocked">${esc(tr.outreach_generation_blocked || 'Not eligible to generate a draft')}${review.blocked_reasons?.length ? ': ' + esc(aiSalesOutreachReasonList(review.blocked_reasons, tr)) : ''}</span>`);
+		: `<span class="ai-sales-outreach-state ai-sales-outreach-state--blocked">${esc(tr.outreach_generation_blocked || 'Not eligible to generate a draft')}${(review.generation_reasons?.length || review.blocked_reasons?.length) ? ': ' + esc(aiSalesOutreachReasonList(review.generation_reasons?.length ? review.generation_reasons : review.blocked_reasons, tr)) : ''}</span>`);
 	if (review.confirmation_required) {
 		chips.push(`<span class="ai-sales-outreach-state ai-sales-outreach-state--warning">${esc(tr.outreach_confirmation_required || 'Communication confirmation required')}</span>`);
 	} else if (review.confirmation_valid) {

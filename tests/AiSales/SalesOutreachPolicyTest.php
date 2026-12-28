@@ -61,6 +61,11 @@ final class SalesOutreachPolicyTest extends TestCase
 					['url' => 'https://example.com/'],
 				],
 			]),
+			'qualification_status' => 'COMPLETED',
+			'qualification_level' => 'MEDIUM',
+			'qualification_score' => 62,
+			'qualification_reason' => 'Inventory relevance.',
+			'contact_search_status' => 'COMPLETED',
 			'qualification_model_version' => 'evidence-v1',
 			'qualification_breakdown' => json_encode([
 				'preliminary' => false,
@@ -79,6 +84,7 @@ final class SalesOutreachPolicyTest extends TestCase
 			'email' => 'ventas@example.com',
 			'language' => 'es',
 			'do_not_contact' => false,
+			'is_primary' => false,
 			'verification_status' => 'OFFICIAL_PUBLISHED',
 			'channel_provenance' => json_encode([
 				'email' => [
@@ -578,4 +584,84 @@ final class SalesOutreachPolicyTest extends TestCase
 		);
 		$this->assertFalse($stale['eligible_for_approval']);
 	}
+	public function testGenerationEligibilityIncludesCompanyPrerequisites(): void
+	{
+		// Every former hidden lead prerequisite is now a
+		// canonical, actionable generation reason; the
+		// non-primary verified recipient stays eligible
+		// when they all hold (fixture contact is_primary
+		// is false).
+		$cases = [
+			[['qualification_status' => null],
+				'qualification_not_completed'],
+			[['qualification_status' => 'INSUFFICIENT'],
+				'qualification_not_completed'],
+			[['qualification_level' => 'LOW'],
+				'qualification_level_insufficient'],
+			[['contact_search_status' => 'SEARCHING'],
+				'contact_search_not_completed'],
+			[['qualification_reason' => '  '],
+				'qualification_reason_missing'],
+			[['qualification_score' => 101],
+				'qualification_score_invalid'],
+			[['qualification_score' => null],
+				'qualification_score_invalid'],
+		];
+		foreach ($cases as [$overrides, $reason]) {
+			$result = SalesOutreachPolicy::generationEligibility(
+				$this->company($overrides),
+				$this->contact(),
+				[]
+			);
+			$this->assertFalse($result['eligible'], $reason);
+			$this->assertContains($reason, $result['reasons']);
+		}
+		$this->assertTrue(
+			SalesOutreachPolicy::generationEligibility(
+				$this->company(), $this->contact(), []
+			)['eligible']
+		);
+	}
+
+	public function testStaleQualificationSnapshotAloneDoesNotBlockGeneration(): void
+	{
+		// Staleness/preliminary evidence is a limitation and
+		// draft material-staleness dimension, not a hidden
+		// generation prerequisite: a COMPLETED MEDIUM
+		// qualification with an old model snapshot remains
+		// generation-eligible for a verified recipient.
+		$result = SalesOutreachPolicy::generationEligibility(
+			$this->company([
+				'qualification_model_version' => 'legacy-v0',
+				'qualification_breakdown' => json_encode([
+					'preliminary' => true,
+				]),
+			]),
+			$this->contact(),
+			[]
+		);
+		$this->assertTrue($result['eligible']);
+	}
+
+	public function testReviewStateCompanyPrerequisitesGateGenerationNotApproval(): void
+	{
+		$company = $this->company([
+			'contact_search_status' => 'SEARCHING',
+		]);
+		$snapshot = SalesOutreachPolicy::snapshot(
+			$company, $this->contact(), 'es', 'model', null
+		);
+		$review = SalesOutreachPolicy::reviewState(
+			$snapshot, $company, $this->contact(), [],
+			'PENDING_APPROVAL'
+		);
+		$this->assertFalse($review['generation_eligible']);
+		$this->assertContains(
+			'contact_search_not_completed',
+			$review['generation_reasons']
+		);
+		$this->assertSame([], $review['blocked_reasons']);
+		$this->assertTrue($review['eligible_for_approval']);
+	}
+
 }

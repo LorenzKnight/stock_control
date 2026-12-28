@@ -1233,11 +1233,19 @@ class SalesMessageService
 		}
 
 
+		// The conversation contact is the recipient. The
+		// lead primary contact is a separate identity and
+		// is only a legacy fallback when no exact recipient
+		// is expected (pre-outreach conversations without a
+		// contact); a fenced/expected recipient must match
+		// the conversation contact exactly.
 		$salesContactId =
 			(int)(
 				$conversation["sales_contact_id"]
 					??
-				$lead["primary_contact_id"]
+				($expectedContactId === null
+					? $lead["primary_contact_id"]
+					: 0)
 					??
 				0
 			);
@@ -2308,6 +2316,29 @@ class SalesMessageService
 		)) !== 'EMAIL') {
 			throw new \RuntimeException(
 				'OUTREACH_STALE: channel_changed'
+			);
+		}
+		// Exact identity relations across the whole cycle:
+		// recipient belongs to the lead company, the
+		// conversation contact (when recorded) is the
+		// recipient, and recorded outreach scope matches.
+		// The lead primary contact is never substituted for
+		// the recipient here.
+		$conversationContactId = (int)(
+			$conversation['sales_contact_id'] ?? 0
+		);
+		$outreachCompanyId = (int)(
+			$message['outreach_company_id'] ?? 0
+		);
+		if ((int)($contact['sales_company_id'] ?? 0)
+				!== (int)($company['sales_company_id'] ?? 0)
+			|| ($conversationContactId > 0
+				&& $conversationContactId !== $contactId)
+			|| ($outreachCompanyId > 0
+				&& $outreachCompanyId
+					!== (int)($company['sales_company_id'] ?? 0))) {
+			throw new \RuntimeException(
+				'OUTREACH_STALE: identity_mismatch'
 			);
 		}
 		return [$conversation, $lead, $company, $contact];

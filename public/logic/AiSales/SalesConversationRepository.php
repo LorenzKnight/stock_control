@@ -81,6 +81,51 @@ class SalesConversationRepository
 		return $result["data"];
 	}
 
+	/**
+	 * Oldest conversation for the exact company + contact +
+	 * channel scope, across leads of the company, so an
+	 * existing EMAIL conversation (and its lead/history) is
+	 * reused instead of duplicated under another lead.
+	 */
+	public function findByCompanyContactChannel(
+		int $salesCompanyId,
+		int $salesContactId,
+		string $channel
+	): ?array {
+		global $sql;
+		if (!$sql) {
+			$sql = \get_pg_connection();
+		}
+		$result = pg_query_params(
+			$sql,
+			"SELECT c.conversation_id, c.sales_lead_id, "
+			. "c.sales_contact_id, c.channel, c.subject, "
+			. "c.status, l.sales_company_id, "
+			. "l.primary_contact_id "
+			. "FROM sales_conversations c "
+			. "JOIN sales_leads l "
+			. "ON l.sales_lead_id = c.sales_lead_id "
+			. "WHERE l.sales_company_id = $1 "
+			. "AND c.sales_contact_id = $2 "
+			. "AND upper(c.channel) = $3 "
+			. "ORDER BY c.conversation_id ASC LIMIT 1",
+			[
+				$salesCompanyId,
+				$salesContactId,
+				strtoupper($channel),
+			]
+		);
+		if ($result === false) {
+			throw new \RuntimeException(
+				"Could not load sales conversation."
+			);
+		}
+		if (pg_num_rows($result) !== 1) {
+			return null;
+		}
+		return pg_fetch_assoc($result) ?: null;
+	}
+
 
 	public function markWaitingReply(
 		int $conversationId,

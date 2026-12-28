@@ -245,12 +245,68 @@ final class SalesOutreachPolicy
 	}
 
 	/**
-	 * Internal draft generation/regeneration eligibility.
-	 * No operator communication confirmation is required
-	 * or recorded; every other recipient restriction
-	 * (verified email provenance, company/contact
-	 * ownership, rejected, do-not-contact, opt-out /
-	 * suppression, suppression fail-closed) still applies.
+	 * Company prerequisites for creating/reusing the sales
+	 * lead behind an initial outreach draft. These are the
+	 * intentional lead-creation requirements that used to
+	 * live only inside SalesLeadService, invisible to the
+	 * operator: a displayed "eligible to generate" could
+	 * still be rejected by a hidden prerequisite. They are
+	 * part of canonical generation eligibility now, with
+	 * stable actionable reason codes. They never depend on
+	 * which contact is primary: the selected recipient only
+	 * needs a verified email channel (see eligibility()).
+	 * A stale/preliminary qualification snapshot is not a
+	 * generation blocker by itself; material staleness of
+	 * a generated draft is reported separately by
+	 * reviewState()/staleReasons().
+	 *
+	 * @return string[]
+	 */
+	public static function companyPrerequisiteReasons(
+		array $company
+	): array {
+		$reasons = [];
+		$status = strtoupper(trim((string)(
+			$company['qualification_status'] ?? ''
+		)));
+		if ($status !== 'COMPLETED') {
+			$reasons[] = 'qualification_not_completed';
+		} else {
+			$level = strtoupper(trim((string)(
+				$company['qualification_level'] ?? ''
+			)));
+			if (!in_array($level, ['MEDIUM', 'HIGH'], true)) {
+				$reasons[] = 'qualification_level_insufficient';
+			}
+		}
+		if (strtoupper(trim((string)(
+			$company['contact_search_status'] ?? ''
+		))) !== 'COMPLETED') {
+			$reasons[] = 'contact_search_not_completed';
+		}
+		if (trim((string)(
+			$company['qualification_reason'] ?? ''
+		)) === '') {
+			$reasons[] = 'qualification_reason_missing';
+		}
+		$score = $company['qualification_score'] ?? null;
+		if (!is_numeric($score)
+			|| (float)$score < 0 || (float)$score > 100) {
+			$reasons[] = 'qualification_score_invalid';
+		}
+		return $reasons;
+	}
+
+	/**
+	 * Internal draft generation/regeneration eligibility:
+	 * recipient restrictions plus the company lead
+	 * prerequisites above. No operator communication
+	 * confirmation is required or recorded; every other
+	 * recipient restriction (verified email provenance,
+	 * company/contact ownership, rejected, do-not-contact,
+	 * opt-out / suppression, suppression fail-closed)
+	 * still applies. The selected recipient does not need
+	 * to be the company primary contact.
 	 *
 	 * @param string[]|null $suppressedEmails null = lookup
 	 *        unverifiable, fail closed.
@@ -262,7 +318,7 @@ final class SalesOutreachPolicy
 		?array $suppressedEmails = [],
 		bool $hasPriorOutbound = false
 	): array {
-		return self::eligibility(
+		$recipient = self::eligibility(
 			$company,
 			$contact,
 			$suppressedEmails,
@@ -270,6 +326,14 @@ final class SalesOutreachPolicy
 			null,
 			false
 		);
+		$reasons = array_values(array_unique(array_merge(
+			$recipient['reasons'],
+			self::companyPrerequisiteReasons($company)
+		)));
+		return [
+			'eligible' => $reasons === [],
+			'reasons' => $reasons,
+		];
 	}
 
 	/**
@@ -840,7 +904,21 @@ final class SalesOutreachPolicy
 			$contact,
 			$suppressedEmails
 		);
-		$blocked = $generation['reasons'];
+		// Approval/sending are blocked by recipient
+		// restrictions only. Company lead prerequisites
+		// gate (re)generation, not approval of an existing
+		// draft; material changes since the snapshot are
+		// reported as staleness below. The dimensions stay
+		// separate, as in the generation/communication
+		// split.
+		$blocked = self::eligibility(
+			$company,
+			$contact,
+			$suppressedEmails,
+			false,
+			null,
+			false
+		)['reasons'];
 		$stale = self::staleReasons(
 			$snapshot,
 			$company,
