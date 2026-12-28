@@ -1,6 +1,7 @@
 import logging
 import os
 import secrets
+import uuid
 
 from fastapi import (
     FastAPI,
@@ -31,14 +32,36 @@ from .company_research_service import (
 from .company_contact_service import (
     CompanyContactService,
 )
+from .agent_errors import classify
 
 
 logger = logging.getLogger(__name__)
 
 
 def agent_failure(operation: str, error: Exception, status_code: int = 500) -> HTTPException:
-    logger.error("AI Sales %s failed: %s", operation, type(error).__name__)
-    return HTTPException(status_code=status_code, detail="AI Sales agent request failed.")
+    # Sanitized structured diagnostics: controlled category and a
+    # safe correlation id only.  Never log the exception message,
+    # provider body, prompt, keys or customer data.
+    category, provider_status = classify(error)
+    correlation_id = uuid.uuid4().hex[:16]
+    logger.error(
+        "AI Sales %s failed: category=%s exception=%s "
+        "provider_status=%s correlation_id=%s",
+        operation,
+        category,
+        type(error).__name__,
+        provider_status,
+        correlation_id,
+    )
+    return HTTPException(
+        status_code=status_code,
+        detail={
+            "message": "AI Sales agent request failed.",
+            "error_category": category,
+            "provider_status": provider_status,
+            "correlation_id": correlation_id,
+        },
+    )
 
 
 app = FastAPI(

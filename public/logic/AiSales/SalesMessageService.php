@@ -1142,6 +1142,91 @@ class SalesMessageService
 	}
 
 
+
+	/**
+	 * Generate outreach via the agent, falling back to the
+	 * grounded deterministic template on recoverable agent
+	 * failures (provider/auth/rate-limit/timeout/service,
+	 * invalid structured response, missing subject, content
+	 * validation, transport). Previously only an ungrounded
+	 * AI draft reached the fallback; an HTTP 500 from the
+	 * agent threw before it and no draft was produced.
+	 * The original failure category is returned for
+	 * persistence so systemic failures stay visible.
+	 *
+	 * @return array{0:array,1:array} [generated, generation]
+	 */
+	private function generateOutreachWithFallback(
+		array $context,
+		?int $timeout = null
+	): array {
+		$this->aiSalesAgentClient ??=
+			new AiSalesAgentClient();
+		try {
+			$generated = $timeout === null
+				? $this->aiSalesAgentClient
+					->generateFirstOutreach($context)
+				: $this->aiSalesAgentClient
+					->generateFirstOutreach($context, $timeout);
+			$validation = SalesOutreachPolicy::validateDraft(
+				$generated, $context
+			);
+			if ($validation['valid']) {
+				return [$generated, [
+					'method' => 'ai',
+					'failure_category' => null,
+					'correlation_id' => null,
+				]];
+			}
+			$category = 'content_validation';
+			$correlationId = null;
+		} catch (AiSalesAgentRequestException $e) {
+			$category = $e->errorCategory()
+				?? 'provider_service_failure';
+			$correlationId = $e->correlationId();
+		} catch (AiSalesAgentTimeoutException $e) {
+			$category = 'provider_timeout';
+			$correlationId = null;
+		} catch (\RuntimeException $e) {
+			// Client-side agent failures: empty outreach,
+			// missing subject, invalid JSON, unconfigured
+			// URL, transport. Classify by controlled
+			// wording; never persist the raw message.
+			$message = $e->getMessage();
+			$category = str_contains($message, 'without an email subject')
+				? 'missing_subject'
+				: (str_contains($message, 'not configured')
+					|| str_contains($message, 'resolve AI Sales Agent URL')
+					? 'provider_auth_config'
+					: (str_contains($message, 'invalid JSON')
+						|| str_contains($message, 'empty outreach')
+						? 'invalid_structured_response'
+						: 'provider_service_failure'));
+			$correlationId = null;
+		}
+		error_log(
+			'AI Sales outreach fallback: category='
+			. $category
+			. ' correlation_id='
+			. ($correlationId ?? '-')
+		);
+		$generated = SalesOutreachPolicy::templateDraft($context);
+		$validation = SalesOutreachPolicy::validateDraft(
+			$generated, $context
+		);
+		if (!$validation['valid']) {
+			throw new DraftGenerationDefinitiveException(
+				'OUTREACH_INVALID_DRAFT: '
+				. implode(',', $validation['errors'])
+			);
+		}
+		return [$generated, [
+			'method' => 'template_fallback',
+			'failure_category' => $category,
+			'correlation_id' => $correlationId,
+		]];
+	}
+
 	public function generateFirstOutreach(
 		int $conversationId,
 		?int $timeout = null,
@@ -1414,36 +1499,18 @@ class SalesMessageService
 		$context = SalesOutreachPolicy::context(
 			$company, $contact, $language
 		);
-		$this->aiSalesAgentClient ??=
-			new AiSalesAgentClient();
-		$generatedOutreach = $timeout === null
-			? $this->aiSalesAgentClient
-				->generateFirstOutreach($context)
-			: $this->aiSalesAgentClient
-				->generateFirstOutreach($context, $timeout);
+		[$generatedOutreach, $generation] =
+			$this->generateOutreachWithFallback(
+				$context, $timeout
+			);
 		$validation = SalesOutreachPolicy::validateDraft(
 			$generatedOutreach, $context
 		);
-		if (!$validation['valid']) {
-			// Conservative constrained-template fallback:
-			// never persist ungrounded AI assertions.
-			$generatedOutreach = SalesOutreachPolicy::templateDraft(
-				$context
-			);
-			$validation = SalesOutreachPolicy::validateDraft(
-				$generatedOutreach, $context
-			);
-		}
-		if (!$validation['valid']) {
-			throw new DraftGenerationDefinitiveException(
-				'OUTREACH_INVALID_DRAFT: '
-				. implode(',', $validation['errors'])
-			);
-		}
 		$snapshot = SalesOutreachPolicy::snapshot(
 			$company, $contact, $language,
 			$generatedOutreach['model'] ?? null,
-			null
+			null,
+			$generation
 		);
 
 		$now =
@@ -2471,7 +2538,10 @@ class SalesMessageService
 				$contact,
 				$language,
 				$snapshot['model'] ?? null,
-				$operatorConfirmation
+				$operatorConfirmation,
+				is_array($snapshot['generation'] ?? null)
+					? $snapshot['generation']
+					: null
 			);
 			// The confirmation binds to the exact material
 			// context the draft was generated from; the
@@ -2595,31 +2665,16 @@ class SalesMessageService
 		$context = SalesOutreachPolicy::context(
 			$company, $contact, $language
 		);
-		$this->aiSalesAgentClient ??=
-			new AiSalesAgentClient();
-		$generated = $this->aiSalesAgentClient
-			->generateFirstOutreach($context);
+		[$generated, $generation] =
+			$this->generateOutreachWithFallback($context);
 		$validation = SalesOutreachPolicy::validateDraft(
 			$generated, $context
 		);
-		if (!$validation['valid']) {
-			$generated = SalesOutreachPolicy::templateDraft(
-				$context
-			);
-			$validation = SalesOutreachPolicy::validateDraft(
-				$generated, $context
-			);
-		}
-		if (!$validation['valid']) {
-			throw new DraftGenerationDefinitiveException(
-				'OUTREACH_INVALID_DRAFT: '
-				. implode(',', $validation['errors'])
-			);
-		}
 		$newSnapshot = SalesOutreachPolicy::snapshot(
 			$company, $contact, $language,
 			$generated['model'] ?? null,
-			$confirmation
+			$confirmation,
+			$generation
 		);
 		if ($fence !== null) {
 			return $this->repository

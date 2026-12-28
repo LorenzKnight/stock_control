@@ -317,7 +317,7 @@ class CompanyContactEndpointTest(
         )
 
         self.assertEqual(
-            response.json()["detail"],
+            response.json()["detail"]["message"],
             "AI Sales agent request failed.",
         )
 

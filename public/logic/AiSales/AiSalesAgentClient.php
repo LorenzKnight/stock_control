@@ -222,10 +222,38 @@ class AiSalesAgentClient
                         );
                 }
             }
+            $detail = is_array($errorData)
+                ? ($errorData["detail"] ?? null)
+                : null;
+            $errorCategory = null;
+            $correlationId = null;
+            if (is_array($detail)) {
+                $category = $detail["error_category"] ?? null;
+                if (is_string($category) && in_array($category, [
+                    'provider_auth_config',
+                    'provider_rate_limited',
+                    'provider_timeout',
+                    'provider_service_failure',
+                    'invalid_structured_response',
+                    'missing_subject',
+                    'content_validation',
+                    'internal_error',
+                ], true)) {
+                    $errorCategory = $category;
+                }
+                $correlation = $detail["correlation_id"] ?? null;
+                if (is_string($correlation)
+                    && preg_match('/^[a-f0-9]{8,64}$/', $correlation)
+                ) {
+                    $correlationId = $correlation;
+                }
+            }
             throw new AiSalesAgentRequestException(
                 "AI Sales Agent returned HTTP {$httpCode}.",
                 $httpCode,
-                $diagnostics
+                $diagnostics,
+                $errorCategory,
+                $correlationId
             );
         }
 

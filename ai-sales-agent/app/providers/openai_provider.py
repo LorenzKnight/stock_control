@@ -1,13 +1,21 @@
 import asyncio
 import os
 
-from openai import AsyncOpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
 
 from .base import (
     AIProvider,
     AIProviderResult,
 )
 from ..schemas import SalesReply
+from ..agent_errors import (
+    AgentFailure,
+    INVALID_STRUCTURED_RESPONSE,
+    PROVIDER_AUTH_CONFIG,
+    PROVIDER_SERVICE_FAILURE,
+    PROVIDER_TIMEOUT,
+    category_for_http_status,
+)
 
 from .base import (
     AIProvider,
@@ -31,8 +39,9 @@ class OpenAIProvider(AIProvider):
         ).strip()
 
         if api_key == "":
-            raise RuntimeError(
-                "OPENAI_API_KEY is not configured."
+            raise AgentFailure(
+                "OPENAI_API_KEY is not configured.",
+                PROVIDER_AUTH_CONFIG,
             )
 
         # Bounded per-request timeout and no SDK-internal retries:
@@ -51,20 +60,36 @@ class OpenAIProvider(AIProvider):
         user_input: str,
     ) -> AIProviderResult:
 
-        response = await self.client.responses.parse(
-            model=self.model,
-            instructions=instructions,
-            input=user_input,
-            text_format=SalesReply,
-        )
+        try:
+            response = await self.client.responses.parse(
+                model=self.model,
+                instructions=instructions,
+                input=user_input,
+                text_format=SalesReply,
+            )
+        except APIStatusError as error:
+            raise AgentFailure(
+                f"OpenAI returned HTTP {error.status_code}.",
+                category_for_http_status(error.status_code),
+                error.status_code,
+            ) from None
+        except APITimeoutError:
+            raise AgentFailure(
+                "OpenAI request timed out.", PROVIDER_TIMEOUT
+            ) from None
+        except APIConnectionError:
+            raise AgentFailure(
+                "OpenAI request failed.", PROVIDER_SERVICE_FAILURE
+            ) from None
 
         if getattr(response, 'status', None) == 'incomplete':
-            raise RuntimeError('AI provider truncated the response (incomplete).')
+            raise AgentFailure('AI provider truncated the response (incomplete).', INVALID_STRUCTURED_RESPONSE)
         reply = response.output_parsed
 
         if reply is None:
-            raise RuntimeError(
-                "OpenAI returned no structured sales reply."
+            raise AgentFailure(
+                "OpenAI returned no structured sales reply.",
+                INVALID_STRUCTURED_RESPONSE,
             )
 
         return AIProviderResult(
@@ -82,7 +107,7 @@ class OpenAIProvider(AIProvider):
     ) -> AIStructuredResult[T]:
         budget = 25.0 if timeout_seconds is None else timeout_seconds
         if budget <= 0:
-            raise RuntimeError("OpenAI request timed out.")
+            raise AgentFailure("OpenAI request timed out.", PROVIDER_TIMEOUT)
         try:
             response = await asyncio.wait_for(
                 self.client.responses.parse(
@@ -94,17 +119,28 @@ class OpenAIProvider(AIProvider):
                 ),
                 timeout=budget,
             )
-        except (asyncio.TimeoutError, TimeoutError):
-            raise RuntimeError("OpenAI request timed out.") from None
+        except (asyncio.TimeoutError, TimeoutError, APITimeoutError):
+            raise AgentFailure("OpenAI request timed out.", PROVIDER_TIMEOUT) from None
+        except APIStatusError as error:
+            raise AgentFailure(
+                f"OpenAI returned HTTP {error.status_code}.",
+                category_for_http_status(error.status_code),
+                error.status_code,
+            ) from None
+        except APIConnectionError:
+            raise AgentFailure(
+                "OpenAI request failed.", PROVIDER_SERVICE_FAILURE
+            ) from None
 
         if getattr(response, 'status', None) == 'incomplete':
-            raise RuntimeError('AI provider truncated the response (incomplete).')
+            raise AgentFailure('AI provider truncated the response (incomplete).', INVALID_STRUCTURED_RESPONSE)
         data = response.output_parsed
 
         if data is None:
-            raise RuntimeError(
+            raise AgentFailure(
                 "OpenAI returned no "
-                "structured response."
+                "structured response.",
+                INVALID_STRUCTURED_RESPONSE,
             )
 
 

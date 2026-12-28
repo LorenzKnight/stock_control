@@ -13,6 +13,14 @@ from .base import (
     T,
 )
 from ..schemas import SalesReply
+from ..agent_errors import (
+    AgentFailure,
+    INVALID_STRUCTURED_RESPONSE,
+    PROVIDER_AUTH_CONFIG,
+    PROVIDER_SERVICE_FAILURE,
+    PROVIDER_TIMEOUT,
+    category_for_http_status,
+)
 
 from pydantic import BaseModel
 
@@ -41,8 +49,9 @@ class OpenRouterProvider(AIProvider):
         ).strip()
 
         if api_key == "":
-            raise RuntimeError(
-                "OPENROUTER_API_KEY is not configured."
+            raise AgentFailure(
+                "OPENROUTER_API_KEY is not configured.",
+                PROVIDER_AUTH_CONFIG,
             )
 
         self.client = AsyncOpenAI(
@@ -65,12 +74,12 @@ class OpenRouterProvider(AIProvider):
             else self.default_timeout_seconds
         )
         if budget <= 0:
-            raise RuntimeError("OpenRouter request timed out.")
+            raise AgentFailure("OpenRouter request timed out.", PROVIDER_TIMEOUT)
         deadline = clock() + budget
         for attempt in range(max_attempts):
             remaining = deadline - clock()
             if remaining <= 0:
-                raise RuntimeError("OpenRouter request timed out.")
+                raise AgentFailure("OpenRouter request timed out.", PROVIDER_TIMEOUT)
             try:
                 return await asyncio.wait_for(
                     self.client.chat.completions.create(
@@ -80,19 +89,23 @@ class OpenRouterProvider(AIProvider):
                 )
             except (asyncio.TimeoutError, TimeoutError):
                 if deadline - clock() <= 0 or attempt == max_attempts - 1:
-                    raise RuntimeError("OpenRouter request timed out.") from None
+                    raise AgentFailure("OpenRouter request timed out.", PROVIDER_TIMEOUT) from None
                 logger.warning("OpenRouter attempt timed out; retrying")
             except (APIConnectionError, APITimeoutError) as error:
                 if attempt == max_attempts - 1:
-                    raise RuntimeError("OpenRouter request failed.") from None
+                    raise AgentFailure("OpenRouter request failed.", PROVIDER_SERVICE_FAILURE) from None
                 logger.warning("OpenRouter transport failure; retrying (%s)", type(error).__name__)
             except APIStatusError as error:
                 if error.status_code not in (408, 409, 429, 500, 502, 503, 504) or attempt == max_attempts - 1:
-                    raise RuntimeError(f"OpenRouter returned HTTP {error.status_code}.") from None
+                    raise AgentFailure(
+                        f"OpenRouter returned HTTP {error.status_code}.",
+                        category_for_http_status(error.status_code),
+                        error.status_code,
+                    ) from None
                 logger.warning("OpenRouter HTTP %s; retrying", error.status_code)
             backoff = 0.5 * (attempt + 1)
             if deadline - clock() <= backoff:
-                raise RuntimeError("OpenRouter request timed out.")
+                raise AgentFailure("OpenRouter request timed out.", PROVIDER_TIMEOUT)
             await asyncio.sleep(backoff)
 
     async def generate_reply(
@@ -133,7 +146,7 @@ class OpenRouterProvider(AIProvider):
 
 
         if getattr(response.choices[0], 'finish_reason', None) == 'length':
-            raise RuntimeError('AI provider truncated the response (finish_reason=length).')
+            raise AgentFailure('AI provider truncated the response (finish_reason=length).', INVALID_STRUCTURED_RESPONSE)
         content = (
             response.choices[0]
             .message
@@ -141,8 +154,9 @@ class OpenRouterProvider(AIProvider):
         )
 
         if not content:
-            raise RuntimeError(
-                "OpenRouter returned an empty sales reply."
+            raise AgentFailure(
+                "OpenRouter returned an empty sales reply.",
+                INVALID_STRUCTURED_RESPONSE,
             )
 
 
@@ -152,8 +166,9 @@ class OpenRouterProvider(AIProvider):
             )
 
         except Exception as error:
-            raise RuntimeError(
-                "OpenRouter returned an invalid structured sales reply."
+            raise AgentFailure(
+                "OpenRouter returned an invalid structured sales reply.",
+                INVALID_STRUCTURED_RESPONSE,
             ) from error
 
 
@@ -211,7 +226,7 @@ class OpenRouterProvider(AIProvider):
 
 
         if getattr(response.choices[0], 'finish_reason', None) == 'length':
-            raise RuntimeError('AI provider truncated the response (finish_reason=length).')
+            raise AgentFailure('AI provider truncated the response (finish_reason=length).', INVALID_STRUCTURED_RESPONSE)
         content = (
             response.choices[0]
             .message
@@ -219,9 +234,10 @@ class OpenRouterProvider(AIProvider):
         )
 
         if not content:
-            raise RuntimeError(
+            raise AgentFailure(
                 "OpenRouter returned an "
-                "empty structured response."
+                "empty structured response.",
+                INVALID_STRUCTURED_RESPONSE,
             )
 
 
@@ -234,9 +250,10 @@ class OpenRouterProvider(AIProvider):
             )
 
         except Exception as error:
-            raise RuntimeError(
+            raise AgentFailure(
                 "OpenRouter returned an invalid "
-                "structured response."
+                "structured response.",
+                INVALID_STRUCTURED_RESPONSE,
             ) from error
 
 

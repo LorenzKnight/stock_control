@@ -1,6 +1,7 @@
 import os
 
 from .base import AIProvider
+from ..agent_errors import AgentFailure, PROVIDER_AUTH_CONFIG
 from .openai_provider import OpenAIProvider
 from .openrouter_provider import OpenRouterProvider
 
@@ -21,6 +22,7 @@ def create_ai_provider() -> AIProvider:
         return OpenAIProvider()
 
 
-    raise RuntimeError(
-        f"Unsupported AI provider: {provider}"
+    raise AgentFailure(
+        f"Unsupported AI provider: {provider}",
+        PROVIDER_AUTH_CONFIG,
     )
