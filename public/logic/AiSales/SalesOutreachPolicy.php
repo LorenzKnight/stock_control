@@ -656,7 +656,8 @@ final class SalesOutreachPolicy
 		array $contact,
 		string $language,
 		?string $model = null,
-		mixed $operatorConfirmation = null
+		mixed $operatorConfirmation = null,
+		?array $generation = null
 	): array {
 		$evidence = self::evidence($company);
 		$context = self::context($company, $contact, $language);
@@ -725,6 +726,11 @@ final class SalesOutreachPolicy
 				self::decode($operatorConfirmation),
 			'material' => $material,
 			'model' => $model,
+			// How the draft was produced (ai|template_fallback)
+			// and, when the deterministic fallback covered an
+			// agent failure, its controlled category. Outside
+			// the material hash: it never masks context change.
+			'generation' => $generation,
 			'generated_at' => gmdate('Y-m-d H:i:s'),
 		];
 		$snapshot['hash'] = self::snapshotHash($snapshot);

@@ -3,6 +3,11 @@ import re
 
 from textwrap import dedent
 from .providers.factory import create_ai_provider
+from .agent_errors import (
+    AgentFailure,
+    CONTENT_VALIDATION,
+    MISSING_SUBJECT,
+)
 from .schemas import (
     SalesAgentRequest,
     SalesAgentResponse,
@@ -65,11 +70,12 @@ class SalesAgentService:
 
 
         if violations:
-            raise RuntimeError(
+            raise AgentFailure(
                 "AI reply failed validation: " +
                 "; ".join(
                     violations
-                )
+                ),
+                CONTENT_VALIDATION,
             )
 
 
@@ -601,6 +607,9 @@ STRICT RULES:
 - Do not output HTML.
 - Do not output Markdown.
 - Do not use placeholders such as [Name] or [Company].
+- Never copy evidence or product reference markers
+  (such as bracketed refs) into the subject or message;
+  refs belong only in claim_refs and assertions.
 - Use plain text only.
 - The message will require human approval before it can be sent.
 - Write in the explicitly supplied OUTREACH LANGUAGE.
@@ -686,8 +695,9 @@ Do not infer problems or needs that are not explicitly supported.
 
         if channel == "EMAIL":
             if subject is None:
-                raise RuntimeError(
-                    "AI outreach did not provide an email subject."
+                raise AgentFailure(
+                    "AI outreach did not provide an email subject.",
+                    MISSING_SUBJECT,
                 )
 
             self.validate_reply(

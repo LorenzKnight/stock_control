@@ -1,6 +1,8 @@
 <?php
 
 use App\AiSales\AiSalesAgentClient;
+use App\AiSales\AiSalesAgentRequestException;
+use App\AiSales\AiSalesAgentTimeoutException;
 use App\AiSales\SalesCompanyRepository;
 use App\AiSales\SalesContactRepository;
 use App\AiSales\SalesConversationRepository;
@@ -543,5 +545,134 @@ final class SalesOutreachLifecycleTest extends TestCase
 				$e->getMessage()
 			);
 		}
+	}
+
+	public function testAgentHttpFailureFallsBackToTemplate(): void
+	{
+		// Production regression: agent HTTP 500 threw before
+		// the deterministic fallback, so no draft existed.
+		$cases = [
+			[new AiSalesAgentRequestException(
+				'AI Sales Agent returned HTTP 500.', 500, null,
+				'provider_service_failure', 'abc123abc123'
+			), 'provider_service_failure'],
+			[new AiSalesAgentRequestException(
+				'AI Sales Agent returned HTTP 500.', 500, null,
+				'provider_rate_limited', 'abc123abc123'
+			), 'provider_rate_limited'],
+			[new AiSalesAgentRequestException(
+				'AI Sales Agent returned HTTP 500.', 500, null,
+				'invalid_structured_response', null
+			), 'invalid_structured_response'],
+			[new AiSalesAgentRequestException(
+				'AI Sales Agent returned HTTP 500.', 500, null,
+				'provider_auth_config', null
+			), 'provider_auth_config'],
+			[new AiSalesAgentTimeoutException('timed out'),
+				'provider_timeout'],
+			[new RuntimeException(
+				'AI Sales Agent returned an outreach '
+				. 'without an email subject.'
+			), 'missing_subject'],
+		];
+		foreach (['es', 'en', 'sv'] as $language) {
+			foreach ($cases as [$error, $category]) {
+				$repo = $this->createMock(
+					SalesMessageRepository::class
+				);
+				$repo->method('findInitialOutreachScope')
+					->willReturn(null);
+				$repo->method('findByConversationId')
+					->willReturn(['success' => true, 'data' => []]);
+				$captured = null;
+				$repo->expects($this->once())
+					->method('createAiDraft')
+					->willReturnCallback(
+						function (array $data) use (&$captured): int {
+							$captured = $data;
+							return 88;
+						}
+					);
+				$agent = $this->createMock(
+					AiSalesAgentClient::class
+				);
+				$agent->method('generateFirstOutreach')
+					->willThrowException($error);
+				$sender = $this->createMock(
+					SalesEmailSender::class
+				);
+				$sender->expects($this->never())->method('send');
+				$result = $this->service(
+					$repo, null, $sender, $agent
+				)->generateFirstOutreach(
+					20, 60, $language, [], null
+				);
+				$this->assertSame(
+					'PENDING_APPROVAL', $result['status']
+				);
+				$this->assertSame(
+					'template-fallback-v2', $captured['ai_model']
+				);
+				$this->assertFalse($captured['approved']);
+				$snapshot = json_decode(
+					$captured['outreach_snapshot'], true
+				);
+				$this->assertSame(
+					'template_fallback',
+					$snapshot['generation']['method']
+				);
+				$this->assertSame(
+					$category,
+					$snapshot['generation']['failure_category']
+				);
+				$this->assertEmpty(
+					$snapshot['operator_confirmation']
+				);
+				$this->assertSame(
+					$language, $captured['outreach_language']
+				);
+			}
+		}
+	}
+
+	public function testRegenerateAgentFailureFallsBack(): void
+	{
+		$draft = $this->draft();
+		$repo = $this->createMock(SalesMessageRepository::class);
+		$repo->method('findById')->willReturn($draft);
+		$captured = null;
+		$repo->expects($this->once())
+			->method('replaceOutreachDraft')
+			->willReturnCallback(
+				function (
+					$id, $subject, $message, $expected,
+					$snapshot
+				) use (&$captured): bool {
+					$captured = $snapshot;
+					return true;
+				}
+			);
+		$agent = $this->createMock(AiSalesAgentClient::class);
+		$agent->method('generateFirstOutreach')
+			->willThrowException(
+				new AiSalesAgentRequestException(
+					'AI Sales Agent returned HTTP 500.', 500,
+					null, 'content_validation', 'def456def456'
+				)
+			);
+		$this->assertTrue(
+			$this->service($repo, null, null, $agent)
+				->regenerateInitialOutreach(
+					10, '2026-12-27 10:00:00', [], null
+				)
+		);
+		$this->assertSame(
+			'template_fallback', $captured['generation']['method']
+		);
+		$this->assertSame(
+			'content_validation',
+			$captured['generation']['failure_category']
+		);
+		$this->assertEmpty($captured['operator_confirmation']);
 	}
 }

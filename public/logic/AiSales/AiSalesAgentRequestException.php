@@ -25,7 +25,9 @@ class AiSalesAgentRequestException extends \RuntimeException
 	public function __construct(
 		string $message,
 		private int $httpStatus,
-		?array $diagnostics = null
+		?array $diagnostics = null,
+		private ?string $errorCategory = null,
+		private ?string $correlationId = null
 	) {
 		parent::__construct($message);
 		$this->diagnostics =
@@ -35,6 +37,23 @@ class AiSalesAgentRequestException extends \RuntimeException
 	public function httpStatus(): int
 	{
 		return $this->httpStatus;
+	}
+
+	/**
+	 * Controlled agent failure category (provider_auth_config,
+	 * provider_rate_limited, provider_timeout,
+	 * provider_service_failure, invalid_structured_response,
+	 * missing_subject, content_validation, internal_error), or
+	 * null when an older agent did not report one.
+	 */
+	public function errorCategory(): ?string
+	{
+		return $this->errorCategory;
+	}
+
+	public function correlationId(): ?string
+	{
+		return $this->correlationId;
 	}
 
 	/** @return null|array<string, mixed> */

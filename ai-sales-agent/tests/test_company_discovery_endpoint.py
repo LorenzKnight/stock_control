@@ -300,7 +300,7 @@ class CompanyDiscoveryEndpointTest(
         )
 
         self.assertEqual(
-            response.json()["detail"],
+            response.json()["detail"]["message"],
             "AI Sales agent request failed."
         )
 
@@ -308,7 +308,8 @@ class CompanyDiscoveryEndpointTest(
         from app.main import agent_failure
         with self.assertLogs("app.main",level="ERROR") as logs:
             error=agent_failure("discover-companies",RuntimeError("Bearer secret-token provider-body"),502)
-        self.assertEqual(error.detail,"AI Sales agent request failed.")
+        self.assertEqual(error.detail["message"],"AI Sales agent request failed.")
+        self.assertEqual(error.detail["error_category"],"internal_error")
         self.assertNotIn("secret-token"," ".join(logs.output))
         self.assertNotIn("provider-body"," ".join(logs.output))
 
