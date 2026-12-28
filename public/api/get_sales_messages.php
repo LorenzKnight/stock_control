@@ -286,7 +286,7 @@ try {
 			"outreach_reason_contact_company_mismatch" => tr("ai_sales_outreach_reason_contact_company_mismatch", "outreach_reason_contact_company_mismatch"),
 			"outreach_reason_prior_outbound_exists" => tr("ai_sales_outreach_reason_prior_outbound_exists", "outreach_reason_prior_outbound_exists"),
 			"outreach_reason_material_context_changed" => tr("ai_sales_outreach_reason_material_context_changed", "outreach_reason_material_context_changed"),
-			"outreach_reason_missing_snapshot" => tr("ai_sales_outreach_reason_missing_snapshot", "outreach_reason_missing_snapshot")
+			"outreach_reason_missing_snapshot" => tr("ai_sales_outreach_reason_missing_snapshot", "outreach_reason_missing_snapshot"),
 			"outreach_reason_qualification_not_completed" => tr("ai_sales_outreach_reason_qualification_not_completed", "outreach_reason_qualification_not_completed"),
 			"outreach_reason_qualification_level_insufficient" => tr("ai_sales_outreach_reason_qualification_level_insufficient", "outreach_reason_qualification_level_insufficient"),
 			"outreach_reason_contact_search_not_completed" => tr("ai_sales_outreach_reason_contact_search_not_completed", "outreach_reason_contact_search_not_completed"),
