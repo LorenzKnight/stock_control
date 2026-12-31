@@ -589,7 +589,9 @@ final class SalesOutreachPolicy
 		// the model/template may use.
 		$angle = self::commercialAngle(
 			$evidence,
-			SalesProductKnowledge::all()['capabilities']
+			SalesProductKnowledge::all()['capabilities'],
+			(string)($company['company_name'] ?? ''),
+			$language
 		);
 		$angleKey = $angle['product_ref'] !== null
 			? substr($angle['product_ref'], 8) : null;
@@ -629,6 +631,10 @@ final class SalesOutreachPolicy
 					$angle['meaningful'],
 				'meaningful_evidence_refs' =>
 					$angle['meaningful_evidence_refs'],
+				'usable_evidence_refs' =>
+					$angle['usable_evidence_refs'] ?? [],
+				'limitation' =>
+					$angle['personalization_limitation'] ?? null,
 			],
 			'language' => $language,
 			'channel' => 'EMAIL',
@@ -672,7 +678,7 @@ final class SalesOutreachPolicy
 			default => 0,
 		};
 		$weights = [
-			'/\b(distribu\w*|wholesale|mayorista|grossist)\b/' => 35,
+			'/\b(distribu\w*|wholesale|mayorista|grossist)\b|\bal por mayor\b|\bpor mayor\b/' => 35,
 			'/\b(warehouse|almacen\w*|lagerlokal\w*|branch\w*|sucursal\w*|filial\w*)\b/' => 30,
 			'/\b(inventory|inventario|lager|stock|existencias)\b/' => 25,
 			'/\b(automotive|automotriz|repuestos|reservdelar|parts|catalog\w*|catalogo|katalog|sku|products?|productos|produkter)\b/' => 25,
@@ -704,14 +710,45 @@ final class SalesOutreachPolicy
 	 *
 	 * @return array<int,array>
 	 */
-	public static function rankedEvidence(array $evidence): array
+	public static function rankedEvidence(
+		array $evidence,
+		string $companyName = '',
+		string $language = 'en'
+	): array
 	{
+		$lang = in_array($language, ['es', 'en', 'sv'], true)
+			? $language : 'en';
 		$items = array_values($evidence['confirmed'] ?? []);
 		foreach ($items as $i => $item) {
 			$items[$i]['relevance'] =
 				self::evidenceRelevance($item);
 			$items[$i]['meaningful'] =
 				$items[$i]['relevance'] >= 45;
+			// Canonical personalization contract: an item
+			// is usable only when the deterministic
+			// renderer can phrase it as a factual
+			// statement that passes the same assertion
+			// grounding validation applied to drafts.
+			// Meaningful-but-unrenderable evidence stays
+			// meaningful (AI may still phrase it, and
+			// validation keeps requiring personalization);
+			// it is never silently downgraded.
+			$sentence = $items[$i]['meaningful']
+				? self::evidenceSentence(
+					$item, $companyName, $lang
+				) : null;
+			if ($sentence !== null
+				&& !self::assertionSupported(
+					$sentence,
+					$companyName . ' '
+						. (string)($item['text'] ?? ''),
+					'company_fact',
+					[$item['ref'] ?? '']
+				)) {
+				$sentence = null;
+			}
+			$items[$i]['renderable_sentence'] = $sentence;
+			$items[$i]['usable'] = $sentence !== null;
 			$items[$i]['_order'] = $i;
 		}
 		usort($items, static fn ($a, $b) =>
@@ -721,6 +758,51 @@ final class SalesOutreachPolicy
 			unset($items[$i]['_order']);
 		}
 		return $items;
+	}
+
+	/**
+	 * One canonical personalization contract shared by
+	 * ranking, commercial angle, deterministic fallback,
+	 * validation and classification.
+	 *
+	 * @return array{ranked:array,meaningful_refs:string[],
+	 *   usable_refs:string[],unrenderable_refs:string[],
+	 *   limitation:?string}
+	 */
+	public static function personalizationContract(
+		array $evidence,
+		string $companyName = '',
+		string $language = 'en'
+	): array {
+		$ranked = self::rankedEvidence(
+			$evidence, $companyName, $language
+		);
+		$meaningful = [];
+		$usable = [];
+		$unrenderable = [];
+		foreach ($ranked as $item) {
+			if (!$item['meaningful']) {
+				continue;
+			}
+			$meaningful[] = $item['ref'];
+			if ($item['usable']) {
+				$usable[] = $item['ref'];
+			} else {
+				$unrenderable[] = $item['ref'];
+			}
+		}
+		return [
+			'ranked' => $ranked,
+			'meaningful_refs' => $meaningful,
+			'usable_refs' => $usable,
+			'unrenderable_refs' => $unrenderable,
+			// Explicit actionable limitation instead of a
+			// silent downgrade to exploratory content.
+			'limitation' => $meaningful !== []
+				&& $usable === []
+				? 'personalization_evidence_not_renderable'
+				: null,
+		];
 	}
 
 	/**
@@ -784,24 +866,42 @@ final class SalesOutreachPolicy
 	/** Operator-visible angle from ranked grounded refs. */
 	public static function commercialAngle(
 		array $evidence,
-		array $capabilities
+		array $capabilities,
+		string $companyName = '',
+		string $language = 'en'
 	): array {
-		$ranked = self::rankedEvidence($evidence);
+		$contract = self::personalizationContract(
+			$evidence, $companyName, $language
+		);
+		$ranked = $contract['ranked'];
 		$meaningful = array_values(array_filter(
 			$ranked,
 			static fn ($item) => $item['meaningful']
 		));
-		$top = $meaningful[0] ?? ($ranked[0] ?? null);
+		// Prefer the highest-ranked usable evidence; when
+		// the top meaningful item cannot be safely
+		// rendered, try the next usable one instead of
+		// producing exploratory content that validation
+		// then rejects.
+		$usable = array_values(array_filter(
+			$ranked,
+			static fn ($item) => $item['usable']
+		));
+		$top = $usable[0] ?? ($meaningful[0] ?? ($ranked[0] ?? null));
 		$productKey = self::angleCapability($top, $capabilities);
 		return [
 			'evidence_ref' => $top['ref'] ?? null,
 			'evidence_text' => $top['text'] ?? null,
 			'evidence_relevance' => $top['relevance'] ?? 0,
 			'meaningful' => $meaningful !== [],
-			'meaningful_evidence_refs' => array_map(
-				static fn ($item) => $item['ref'],
-				$meaningful
-			),
+			'meaningful_evidence_refs' =>
+				$contract['meaningful_refs'],
+			'usable_evidence_refs' =>
+				$contract['usable_refs'],
+			'unrenderable_evidence_refs' =>
+				$contract['unrenderable_refs'],
+			'personalization_limitation' =>
+				$contract['limitation'],
 			'classification' => $meaningful !== []
 				? 'personalized' : 'exploratory',
 			'product_ref' => $productKey === null
@@ -1269,7 +1369,7 @@ final class SalesOutreachPolicy
 			'tiempo' => 'time', 'realtid' => 'time',
 			'real' => 'time', 'niveles' => 'levels',
 			'nivaer' => 'levels', 'minimos' => 'minimum',
-			'miniminivaer' => 'minimum', 'distribuye'=>'distributes','distribution'=>'distributes','distribucion'=>'distributes','distribuidor'=>'distributes','distribuidora'=>'distributes','distribuerar'=>'distributes','grossist'=>'wholesale','mayorista'=>'wholesale','repuestos'=>'parts','reservdelar'=>'parts','automotriz'=>'automotive','automotrices'=>'automotive','fordon'=>'automotive','almacen'=>'warehouse','lagerlokal'=>'warehouse','sucursal'=>'branch','filial'=>'branch','butik'=>'branch','tienda'=>'retail','detaljhandel'=>'retail','importador'=>'importer','importor'=>'importer','trabaja'=>'works','comercio'=>'retail','minorista'=>'retail','importacion'=>'importer','import'=>'importer','branches'=>'branch','mayor'=>'wholesale','grossistled'=>'wholesale','warehouses'=>'warehouse','locations'=>'location','ubicacion'=>'location','importing'=>'importer','opera'=>'operates','operates'=>'operates','arbetar'=>'works','vimos'=>'saw','sag'=>'saw',
+			'miniminivaer' => 'minimum', 'distribuye'=>'distributes','distribution'=>'distributes','distribucion'=>'distributes','distribuidor'=>'distributes','distribuidora'=>'distributes','distribuerar'=>'distributes','grossist'=>'wholesale','mayorista'=>'wholesale','repuestos'=>'parts','reservdelar'=>'parts','automotriz'=>'automotive','automotrices'=>'automotive','fordon'=>'automotive','almacen'=>'warehouse','lagerlokal'=>'warehouse','sucursal'=>'branch','filial'=>'branch','butik'=>'branch','tienda'=>'retail','detaljhandel'=>'retail','importador'=>'importer','importor'=>'importer','trabaja'=>'works','comercio'=>'retail','minorista'=>'retail','importacion'=>'importer','import'=>'importer','branches'=>'branch','mayor'=>'wholesale','grossistled'=>'wholesale','warehouses'=>'warehouse','locations'=>'location','ubicacion'=>'location','importing'=>'importer','opera'=>'operates','operates'=>'operates','arbetar'=>'works','vimos'=>'saw','sag'=>'saw','vende'=>'sells','venden'=>'sells','venta'=>'sells','ventas'=>'sells','saljer'=>'sells','forsaljning'=>'sells','vehiculos'=>'automotive','vehiculo'=>'automotive','piezas'=>'parts','accesorios'=>'accessories',
 		];
 		// Support tokens also count under their normalized
 		// synonym form (e.g. evidence "distribution" supports
@@ -1430,7 +1530,9 @@ final class SalesOutreachPolicy
 				static fn ($item) => $item['ref'],
 				array_filter(
 					self::rankedEvidence(
-						$context['evidence'] ?? []
+						$context['evidence'] ?? [],
+						(string)($context['company']['name'] ?? ''),
+						(string)($context['language'] ?? 'en')
 					),
 					static fn ($item) => $item['meaningful']
 				)
@@ -1458,6 +1560,17 @@ final class SalesOutreachPolicy
 			}
 			if (!$personalized) {
 				$errors[] = 'missing_meaningful_personalization';
+				// Meaningful evidence exists but none of it
+				// can be rendered into a safe factual
+				// statement: report the explicit
+				// limitation instead of silently
+				// downgrading to exploratory content.
+				$limitation = $context['commercial_angle']
+					['personalization_limitation'] ?? null;
+				if (is_string($limitation)
+					&& $limitation !== '') {
+					$errors[] = $limitation;
+				}
 			}
 		}
 		$hasProduct = false;
@@ -1607,12 +1720,29 @@ final class SalesOutreachPolicy
 		$language = (string)($context['language'] ?? 'en');
 		$lang = in_array($language, ['es', 'en', 'sv'], true)
 			? $language : 'en';
-		$ranked = self::rankedEvidence($context['evidence'] ?? []);
+		$companyNameForEvidence = trim((string)(
+			$context['company']['name'] ?? ''
+		));
+		$contract = self::personalizationContract(
+			$context['evidence'] ?? [],
+			$companyNameForEvidence,
+			$lang
+		);
+		$ranked = $contract['ranked'];
 		$meaningful = array_values(array_filter(
 			$ranked,
 			static fn ($item) => $item['meaningful']
 		));
-		$top = $meaningful[0] ?? null;
+		// Try every meaningful item in ranked order: the
+		// first usable (safely renderable) one personalizes
+		// the draft, not only the highest-ranked one.
+		$top = null;
+		foreach ($meaningful as $item) {
+			if ($item['usable']) {
+				$top = $item;
+				break;
+			}
+		}
 		$capabilities = $context['product']['capabilities'] ?? [];
 		$angleKey = $context['commercial_angle']['product_ref'] ?? null;
 		$productKey = is_string($angleKey)
@@ -1629,9 +1759,7 @@ final class SalesOutreachPolicy
 		$department = $context['contact']['department'] ?? null;
 		$assertions = [];
 		$lines = [];
-		$evidenceSentence = $top !== null
-			? self::evidenceSentence($top, $companyName, $lang)
-			: null;
+		$evidenceSentence = $top['renderable_sentence'] ?? null;
 		$greeting = self::greeting(
 			$lang, $contactName, $department
 		);
@@ -1704,6 +1832,10 @@ final class SalesOutreachPolicy
 				self::personalizationClassification(
 					$context, $assertions
 				),
+			'personalization_limitation' =>
+				$contract['limitation'],
+			'usable_evidence_refs' =>
+				$contract['usable_refs'],
 		];
 	}
 
@@ -1760,10 +1892,30 @@ final class SalesOutreachPolicy
 		$text = self::fold((string)($item['text'] ?? ''));
 		$has = static fn (string $pattern): bool =>
 			(bool)preg_match($pattern, $text);
+		// Negated evidence cannot be rendered as an
+		// affirmative factual statement; preserve the
+		// negation by refusing to phrase it here. Other
+		// usable evidence is tried instead, and when
+		// none exists the limitation is explicit.
+		if ($has('/\b(no|not|never|nunca|jamas|aldrig|inte|sin|utan)\b/')) {
+			return null;
+		}
 		$distribution = $has('/\b(distribu\w*)\b/');
-		$wholesale = $has('/\b(wholesale|mayorista|grossist)\b/');
+		$wholesale = $has(
+			'/\b(wholesale|mayorista|grossist)\b'
+			. '|\bal por mayor\b|\bpor mayor\b/'
+		);
+		$sales = $has(
+			'/\b(venta|ventas|vende|venden|sales|sell\w*'
+			. '|forsaljning|saljer)\b/'
+		);
 		$autoParts = $has(
-			'/\b(automotive|automotriz|repuestos|reservdelar)\b/'
+			'/\b(automotive|automotriz\w*|repuestos|reservdelar'
+			. '|piezas|accesorios)\b/'
+		);
+		$vehicleParts = $autoParts && $has(
+			'/\b(vehiculos|vehiculo|motor|automotive'
+			. '|automotriz\w*|fordon)\b/'
 		);
 		$warehouse = $has('/\b(warehouse|almacen\w*|lagerlokal\w*)\b/');
 		$branches = $has('/\b(branch\w*|sucursal\w*|filial\w*)\b/');
@@ -1773,7 +1925,7 @@ final class SalesOutreachPolicy
 		$products = $has('/\b(products?|productos|produkter)\b/');
 		$inventory = $has('/\b(inventory|inventario|lager|stock)\b/');
 		$traits = [];
-		if ($distribution || $wholesale) {
+		if ($distribution) {
 			$traits[] = [
 				'es' => 'distribuye'
 					. ($wholesale ? ' al por mayor' : '')
@@ -1784,6 +1936,35 @@ final class SalesOutreachPolicy
 				'sv' => 'distribuerar'
 					. ($wholesale ? ' i grossistled' : '')
 					. ($autoParts ? ' reservdelar till fordon' : ''),
+			][$lang];
+		} elseif ($wholesale && $autoParts) {
+			// Real production wording, e.g. Rodasi:
+			// "venta al por mayor de repuestos, piezas y
+			// accesorios de vehículos de motor" is
+			// wholesale sales of vehicle parts, phrased
+			// only with traits present in the evidence.
+			$traits[] = [
+				'es' => 'vende al por mayor repuestos'
+					. ($vehicleParts
+						? ' y accesorios de vehículos' : ''),
+				'en' => 'sells wholesale automotive parts',
+				'sv' => 'säljer reservdelar till fordon'
+					. ' i grossistled',
+			][$lang];
+		} elseif ($sales && $autoParts) {
+			$traits[] = [
+				'es' => 'vende repuestos'
+					. ($vehicleParts
+						? ' y accesorios de vehículos' : ''),
+				'en' => 'sells automotive parts',
+				'sv' => 'säljer reservdelar till fordon',
+			][$lang];
+		} elseif ($autoParts) {
+			$traits[] = [
+				'es' => 'trabaja con repuestos'
+					. ($vehicleParts ? ' de vehículos' : ''),
+				'en' => 'works with automotive parts',
+				'sv' => 'arbetar med reservdelar till fordon',
 			][$lang];
 		} elseif ($retail) {
 			$traits[] = [

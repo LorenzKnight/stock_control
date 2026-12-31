@@ -508,6 +508,7 @@ class SalesOutreachJobRepository
 				'kind' => null,
 				'target_message_id' => null,
 				'last_error' => null,
+				'failure_diagnostics' => null,
 			];
 		}
 		return [
@@ -521,8 +522,53 @@ class SalesOutreachJobRepository
 			'target_message_id' =>
 				$job['target_message_id'] ?? null,
 			'last_error' => $job['last_error'] ?? null,
+			// Safe structured diagnostics of the failed
+			// attempt, separate from the preserved
+			// draft's generation metadata.
+			'failure_diagnostics' => self::failureDiagnostics(
+				$job['last_error'] ?? null
+			),
 			'created_at' => $job['created_at'] ?? null,
 			'updated_at' => $job['updated_at'] ?? null,
 		];
+	}
+
+	/** Parse allowlisted diagnostics encoded on the job. */
+	public static function failureDiagnostics(
+		?string $lastError
+	): ?array {
+		if ($lastError === null
+			|| !str_contains($lastError, ' | ')) {
+			return null;
+		}
+		$tail = substr(
+			$lastError, strpos($lastError, ' | ') + 3
+		);
+		$out = [];
+		foreach (explode(' ', $tail) as $pair) {
+			if (!str_contains($pair, '=')) {
+				continue;
+			}
+			[$key, $value] = explode('=', $pair, 2);
+			if (!in_array($key, [
+				'stage', 'failure_category',
+				'correlation_id', 'validation_codes',
+				'fallback_attempted',
+				'usable_personalization_evidence',
+			], true) || preg_match(
+				'/[^A-Za-z0-9_,.-]/', $value
+			)) {
+				continue;
+			}
+			$out[$key] = match ($key) {
+				'validation_codes' => $value === ''
+					? [] : explode(',', $value),
+				'fallback_attempted',
+				'usable_personalization_evidence' =>
+					$value === '1',
+				default => $value,
+			};
+		}
+		return $out === [] ? null : $out;
 	}
 }

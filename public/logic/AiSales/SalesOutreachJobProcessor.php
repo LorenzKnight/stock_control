@@ -115,7 +115,7 @@ class SalesOutreachJobProcessor
 				$this->jobs->recordFailure(
 					$jobId,
 					$token,
-					$e->getMessage(),
+					$e->encodedDiagnostics(),
 					true
 				);
 				$stats['failed']++;
