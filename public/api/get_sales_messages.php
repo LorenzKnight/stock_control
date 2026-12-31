@@ -173,6 +173,32 @@ try {
 					"eligible" =>
 						$review["eligible_for_approval"]
 						|| $review["eligible_for_send"],
+					// Sanitized generation diagnostics for the
+					// operator: method, actual model, failure
+					// category and correlation id when the
+					// deterministic fallback covered an agent
+					// failure, plus personalization class.
+					// Never prompts or provider responses.
+					"generation" => [
+						"method" => $snapshot["generation"]["method"]
+							?? (((string)($m["ai_model"] ?? "")) === "template-fallback-v2"
+								? "template_fallback" : "ai"),
+						"model" => $snapshot["generation"]["model"]
+							?? $snapshot["model"]
+							?? $m["ai_model"] ?? null,
+						"failure_category" =>
+							$snapshot["generation"]["failure_category"] ?? null,
+						"correlation_id" =>
+							$snapshot["generation"]["correlation_id"] ?? null,
+						"personalization" =>
+							$snapshot["generation"]["personalization"]
+							?? $material["commercial_angle"]["classification"]
+							?? null,
+						"evidence_refs_used" =>
+							$snapshot["generation"]["evidence_refs_used"]
+							?? (is_array($m["outreach_claim_refs"] ?? null)
+								? $m["outreach_claim_refs"] : []),
+					],
 				];
 				// Only genuine material staleness marks the
 				// draft possibly stale; missing confirmation
@@ -291,6 +317,23 @@ try {
 			"outreach_reason_qualification_level_insufficient" => tr("ai_sales_outreach_reason_qualification_level_insufficient", "outreach_reason_qualification_level_insufficient"),
 			"outreach_reason_contact_search_not_completed" => tr("ai_sales_outreach_reason_contact_search_not_completed", "outreach_reason_contact_search_not_completed"),
 			"outreach_reason_qualification_reason_missing" => tr("ai_sales_outreach_reason_qualification_reason_missing", "outreach_reason_qualification_reason_missing"),
+			"outreach_generation_method" => tr("ai_sales_outreach_generation_method", "outreach_generation_method"),
+			"outreach_method_ai" => tr("ai_sales_outreach_method_ai", "outreach_method_ai"),
+			"outreach_method_fallback" => tr("ai_sales_outreach_method_fallback", "outreach_method_fallback"),
+			"outreach_model" => tr("ai_sales_outreach_model", "outreach_model"),
+			"outreach_failure_category" => tr("ai_sales_outreach_failure_category", "outreach_failure_category"),
+			"outreach_correlation_id" => tr("ai_sales_outreach_correlation_id", "outreach_correlation_id"),
+			"outreach_personalization" => tr("ai_sales_outreach_personalization", "outreach_personalization"),
+			"outreach_personalized" => tr("ai_sales_outreach_personalized", "outreach_personalized"),
+			"outreach_generic_grounded" => tr("ai_sales_outreach_generic_grounded", "outreach_generic_grounded"),
+			"outreach_exploratory" => tr("ai_sales_outreach_exploratory", "outreach_exploratory"),
+			"outreach_assertions" => tr("ai_sales_outreach_assertions", "outreach_assertions"),
+			"outreach_preliminary" => tr("ai_sales_outreach_preliminary", "outreach_preliminary"),
+			"outreach_evidence_used" => tr("ai_sales_outreach_evidence_used", "outreach_evidence_used"),
+			"outreach_approval_blocked" => tr("ai_sales_outreach_approval_blocked", "outreach_approval_blocked"),
+			"outreach_kind_company_fact" => tr("ai_sales_outreach_kind_company_fact", "outreach_kind_company_fact"),
+			"outreach_kind_product_capability" => tr("ai_sales_outreach_kind_product_capability", "outreach_kind_product_capability"),
+			"outreach_kind_opportunity" => tr("ai_sales_outreach_kind_opportunity", "outreach_kind_opportunity"),
 			"outreach_reason_qualification_score_invalid" => tr("ai_sales_outreach_reason_qualification_score_invalid", "outreach_reason_qualification_score_invalid"),
 		]
 	];

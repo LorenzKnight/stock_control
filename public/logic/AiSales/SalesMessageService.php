@@ -1174,8 +1174,16 @@ class SalesMessageService
 			if ($validation['valid']) {
 				return [$generated, [
 					'method' => 'ai',
+					'model' => $generated['model'] ?? null,
 					'failure_category' => null,
 					'correlation_id' => null,
+					'personalization' =>
+						SalesOutreachPolicy::personalizationClassification(
+							$context,
+							$validation['assertions']
+						),
+					'evidence_refs_used' =>
+						$validation['claim_refs'],
 				]];
 			}
 			$category = 'content_validation';
@@ -1222,8 +1230,15 @@ class SalesMessageService
 		}
 		return [$generated, [
 			'method' => 'template_fallback',
+			'model' => $generated['model'] ?? null,
 			'failure_category' => $category,
 			'correlation_id' => $correlationId,
+			'personalization' =>
+				SalesOutreachPolicy::personalizationClassification(
+					$context,
+					$validation['assertions']
+				),
+			'evidence_refs_used' => $validation['claim_refs'],
 		]];
 	}
 

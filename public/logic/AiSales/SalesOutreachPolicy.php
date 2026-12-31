@@ -583,7 +583,21 @@ final class SalesOutreachPolicy
 		$capabilities = SalesProductKnowledge::relevantCapabilities(
 			$characteristics
 		);
-		$angle = self::commercialAngle($evidence, $capabilities);
+		// Rank evidence first, then connect the strongest
+		// meaningful evidence to a supported capability;
+		// the angle capability leads the capability list
+		// the model/template may use.
+		$angle = self::commercialAngle(
+			$evidence,
+			SalesProductKnowledge::all()['capabilities']
+		);
+		$angleKey = $angle['product_ref'] !== null
+			? substr($angle['product_ref'], 8) : null;
+		if ($angleKey !== null) {
+			$capabilities = [$angleKey =>
+				SalesProductKnowledge::all()['capabilities'][$angleKey]]
+				+ $capabilities;
+		}
 		return [
 			'product' => [
 				'name' => 'AllStockControl',
@@ -609,6 +623,13 @@ final class SalesOutreachPolicy
 			'contact' => self::contactIdentity($contact),
 			'evidence' => $evidence,
 			'commercial_angle' => $angle,
+			'personalization' => [
+				'classification' => $angle['classification'],
+				'meaningful_evidence_required' =>
+					$angle['meaningful'],
+				'meaningful_evidence_refs' =>
+					$angle['meaningful_evidence_refs'],
+			],
 			'language' => $language,
 			'channel' => 'EMAIL',
 			'preliminary' => $evidence['preliminary'],
@@ -634,20 +655,187 @@ final class SalesOutreachPolicy
 		return null;
 	}
 
-	/** Concise operator-visible angle from grounded refs. */
+	/**
+	 * Commercial relevance of one confirmed evidence item.
+	 * Business activity, product categories, distribution,
+	 * physical inventory, branches and warehouse operations
+	 * outrank generic identity/geographic information.
+	 */
+	public static function evidenceRelevance(array $item): int
+	{
+		$text = self::fold((string)($item['text'] ?? ''));
+		$field = (string)($item['field'] ?? '');
+		$score = match ($field) {
+			'business_activity', 'activity' => 20,
+			'operations' => 15,
+			'industry' => 5,
+			default => 0,
+		};
+		$weights = [
+			'/\b(distribu\w*|wholesale|mayorista|grossist)\b/' => 35,
+			'/\b(warehouse|almacen\w*|lagerlokal\w*|branch\w*|sucursal\w*|filial\w*)\b/' => 30,
+			'/\b(inventory|inventario|lager|stock|existencias)\b/' => 25,
+			'/\b(automotive|automotriz|repuestos|reservdelar|parts|catalog\w*|catalogo|katalog|sku|products?|productos|produkter)\b/' => 25,
+			'/\b(retail|minorista|detaljhandel|tienda|butik|import\w*)\b/' => 25,
+		];
+		foreach ($weights as $pattern => $weight) {
+			if (preg_match($pattern, $text)) {
+				$score += $weight;
+			}
+		}
+		if (preg_match(
+			'/\b(country|pais|land|city|ciudad|stad|founded|fundada|grundat|headquarters|sede|huvudkontor)\b/',
+			$text
+		) && $score < 45) {
+			$score -= 30;
+		}
+		return $score;
+	}
+
+	/** Meaningful = commercially specific, not identity only. */
+	public static function evidenceMeaningful(array $item): bool
+	{
+		return self::evidenceRelevance($item) >= 45;
+	}
+
+	/**
+	 * Confirmed evidence ranked by commercial relevance,
+	 * most relevant first; stable for equal scores.
+	 *
+	 * @return array<int,array>
+	 */
+	public static function rankedEvidence(array $evidence): array
+	{
+		$items = array_values($evidence['confirmed'] ?? []);
+		foreach ($items as $i => $item) {
+			$items[$i]['relevance'] =
+				self::evidenceRelevance($item);
+			$items[$i]['meaningful'] =
+				$items[$i]['relevance'] >= 45;
+			$items[$i]['_order'] = $i;
+		}
+		usort($items, static fn ($a, $b) =>
+			($b['relevance'] <=> $a['relevance'])
+			?: ($a['_order'] <=> $b['_order']));
+		foreach ($items as $i => $item) {
+			unset($items[$i]['_order']);
+		}
+		return $items;
+	}
+
+	/**
+	 * Capability best connected to the ranked evidence:
+	 * branches/warehouse -> multi-location (transfers when
+	 * several locations are evidenced), distribution ->
+	 * low-stock alerts, product range -> catalog, physical
+	 * inventory -> real-time movements. Never the first
+	 * capability by list order alone.
+	 */
+	private static function angleCapability(
+		?array $top,
+		array $capabilities
+	): ?string {
+		if ($capabilities === []) {
+			return null;
+		}
+		$text = self::fold((string)($top['text'] ?? ''));
+		$scores = array_fill_keys(array_keys($capabilities), 0);
+		$add = static function (string $key, int $points)
+			use (&$scores): void {
+			if (isset($scores[$key])) {
+				$scores[$key] += $points;
+			}
+		};
+		if (preg_match('/\b(branch\w*|sucursal\w*|filial\w*)\b/', $text)) {
+			$add('multi_location', 55);
+			$add('transfers', 35);
+		}
+		if (preg_match('/\b(warehouse|almacen\w*|lagerlokal\w*)\b/', $text)) {
+			$add('multi_location', 50);
+			$add('real_time_movements', 20);
+		}
+		if (preg_match('/\b(distribu\w*|wholesale|mayorista|grossist)\b/', $text)) {
+			$add('low_stock_alerts', 45);
+			$add('real_time_movements', 15);
+		}
+		if (preg_match('/\b(catalog\w*|catalogo|katalog|sku|repuestos|reservdelar|parts)\b/', $text)) {
+			$add('catalog', 30);
+			$add('search', 15);
+		}
+		if (preg_match('/\b(retail|minorista|detaljhandel|tienda|butik)\b/', $text)) {
+			$add('low_stock_alerts', 25);
+			$add('catalog', 15);
+		}
+		if (preg_match('/\b(inventory|inventario|lager|stock)\b/', $text)) {
+			$add('real_time_movements', 30);
+		}
+		$best = null;
+		$bestScore = 0;
+		foreach ($scores as $key => $score) {
+			if ($score > $bestScore) {
+				$bestScore = $score;
+				$best = $key;
+			}
+		}
+		return $best ?? (isset($capabilities['real_time_movements'])
+			? 'real_time_movements' : array_key_first($capabilities));
+	}
+
+	/** Operator-visible angle from ranked grounded refs. */
 	public static function commercialAngle(
 		array $evidence,
 		array $capabilities
 	): array {
-		$evidenceRef = $evidence['confirmed'][0]['ref'] ?? null;
-		$productKey = array_key_first($capabilities);
+		$ranked = self::rankedEvidence($evidence);
+		$meaningful = array_values(array_filter(
+			$ranked,
+			static fn ($item) => $item['meaningful']
+		));
+		$top = $meaningful[0] ?? ($ranked[0] ?? null);
+		$productKey = self::angleCapability($top, $capabilities);
 		return [
-			'evidence_ref' => $evidenceRef,
+			'evidence_ref' => $top['ref'] ?? null,
+			'evidence_text' => $top['text'] ?? null,
+			'evidence_relevance' => $top['relevance'] ?? 0,
+			'meaningful' => $meaningful !== [],
+			'meaningful_evidence_refs' => array_map(
+				static fn ($item) => $item['ref'],
+				$meaningful
+			),
+			'classification' => $meaningful !== []
+				? 'personalized' : 'exploratory',
 			'product_ref' => $productKey === null
 				? null : 'product:' . $productKey,
 			'preliminary' => !empty($evidence['preliminary']),
 			'limitations' => $evidence['limitations'] ?? [],
 		];
+	}
+
+	/**
+	 * Personalization classification of a generated draft:
+	 * genuinely personalized (meaningful company fact in
+	 * the body), grounded but generic, or exploratory
+	 * (no meaningful evidence existed to personalize with).
+	 */
+	public static function personalizationClassification(
+		array $context,
+		array $assertions
+	): string {
+		$meaningfulRefs = $context['commercial_angle']
+			['meaningful_evidence_refs'] ?? [];
+		if ($meaningfulRefs === []) {
+			return 'exploratory';
+		}
+		foreach ($assertions as $assertion) {
+			if (($assertion['kind'] ?? '') === 'company_fact'
+				&& array_intersect(
+					$assertion['refs'] ?? [],
+					$meaningfulRefs
+				) !== []) {
+				return 'personalized';
+			}
+		}
+		return 'generic_grounded';
 	}
 
 	/** Complete material snapshot, canonicalized. */
@@ -1023,7 +1211,7 @@ final class SalesOutreachPolicy
 			'i','pa','av','till','som','ar','er','ert','era',
 			'allstockcontrol','hola','hello','hej','gracias',
 			'thanks','tack','saludos','regards','vanliga',
-			'halsningar','equipo','team','teamets','vimos','saw','sag','desde','fran','que','att','that','trabaja','arbetar','works','inom','opera','operates',
+			'halsningar','equipo','team','teamets','ofrece','offers','erbjuder','gestiona','manages','hanterar','tiene','has','har','fisico','physical','fysiskt','vimos','saw','sag','desde','fran','que','att','that','trabaja','arbetar','works','inom','opera','operates',
 		]);
 		$out = [];
 		foreach (explode(' ', self::fold($text)) as $token) {
@@ -1081,7 +1269,7 @@ final class SalesOutreachPolicy
 			'tiempo' => 'time', 'realtid' => 'time',
 			'real' => 'time', 'niveles' => 'levels',
 			'nivaer' => 'levels', 'minimos' => 'minimum',
-			'miniminivaer' => 'minimum', 'distribuye'=>'distributes','distribution'=>'distributes','distribucion'=>'distributes','distribuidor'=>'distributes','distribuidora'=>'distributes','distribuerar'=>'distributes','grossist'=>'wholesale','mayorista'=>'wholesale','repuestos'=>'parts','reservdelar'=>'parts','automotriz'=>'automotive','automotrices'=>'automotive','fordon'=>'automotive','almacen'=>'warehouse','lagerlokal'=>'warehouse','sucursal'=>'branch','filial'=>'branch','butik'=>'branch','tienda'=>'retail','detaljhandel'=>'retail','importador'=>'importer','importor'=>'importer','trabaja'=>'works','comercio'=>'retail','minorista'=>'retail','importacion'=>'importer','import'=>'importer','importing'=>'importer','opera'=>'operates','operates'=>'operates','arbetar'=>'works','vimos'=>'saw','sag'=>'saw',
+			'miniminivaer' => 'minimum', 'distribuye'=>'distributes','distribution'=>'distributes','distribucion'=>'distributes','distribuidor'=>'distributes','distribuidora'=>'distributes','distribuerar'=>'distributes','grossist'=>'wholesale','mayorista'=>'wholesale','repuestos'=>'parts','reservdelar'=>'parts','automotriz'=>'automotive','automotrices'=>'automotive','fordon'=>'automotive','almacen'=>'warehouse','lagerlokal'=>'warehouse','sucursal'=>'branch','filial'=>'branch','butik'=>'branch','tienda'=>'retail','detaljhandel'=>'retail','importador'=>'importer','importor'=>'importer','trabaja'=>'works','comercio'=>'retail','minorista'=>'retail','importacion'=>'importer','import'=>'importer','branches'=>'branch','mayor'=>'wholesale','grossistled'=>'wholesale','warehouses'=>'warehouse','locations'=>'location','ubicacion'=>'location','importing'=>'importer','opera'=>'operates','operates'=>'operates','arbetar'=>'works','vimos'=>'saw','sag'=>'saw',
 		];
 		// Support tokens also count under their normalized
 		// synonym form (e.g. evidence "distribution" supports
@@ -1229,6 +1417,58 @@ final class SalesOutreachPolicy
 		if ($cleanRefs === []) {
 			$errors[] = 'missing_claim_refs';
 		}
+		// Mandatory meaningful personalization: when usable
+		// confirmed business evidence exists, the body must
+		// carry at least one company-specific factual
+		// assertion grounded in that evidence. A company
+		// name in the subject, greeting or body alone does
+		// not satisfy it. Without meaningful evidence the
+		// draft is exploratory and no fact is fabricated.
+		$meaningfulRefs = $context['commercial_angle']
+			['meaningful_evidence_refs']
+			?? array_map(
+				static fn ($item) => $item['ref'],
+				array_filter(
+					self::rankedEvidence(
+						$context['evidence'] ?? []
+					),
+					static fn ($item) => $item['meaningful']
+				)
+			);
+		if ($meaningfulRefs !== []) {
+			$companyTokens = array_flip(self::tokens(
+				(string)($context['company']['name'] ?? '')
+			));
+			$personalized = false;
+			foreach ($cleanAssertions as $assertion) {
+				if ($assertion['kind'] !== 'company_fact'
+					|| array_intersect(
+						$assertion['refs'],
+						$meaningfulRefs
+					) === []) {
+					continue;
+				}
+				$specific = array_filter(
+					self::tokens($assertion['text']),
+					static fn ($t) => !isset($companyTokens[$t])
+				);
+				if (count($specific) >= 2) {
+					$personalized = true;
+				}
+			}
+			if (!$personalized) {
+				$errors[] = 'missing_meaningful_personalization';
+			}
+		}
+		$hasProduct = false;
+		foreach ($cleanAssertions as $assertion) {
+			if ($assertion['kind'] === 'product_capability') {
+				$hasProduct = true;
+			}
+		}
+		if (!$hasProduct) {
+			$errors[] = 'missing_product_capability';
+		}
 		// Every sentence carrying factual/commercial terms
 		// must be an assertion, greeting, CTA, opt-out or
 		// signature. This is not blacklist-only validation.
@@ -1267,7 +1507,7 @@ final class SalesOutreachPolicy
 				. 'avregistrera|vill inte ta emot|'
 				. 'le gustaria|would you|skulle det|'
 				. 'conversar|chat|prata|relevante|relevant|'
-				. 'interesa|interest|intressant|'
+				. 'interesa|interesaria|interest|intressant|exploratoria|exploratory|utforskande|presentarle|presentera|introduce|'
 				. 'escribo|writing|skriver|contacto|contact)/iu',
 				$sentence
 			) && !preg_match(
@@ -1288,7 +1528,7 @@ final class SalesOutreachPolicy
 				$errors[] = 'unmapped_factual_sentence';
 			}
 		}
-		$subjectAllowed = array_flip(array_merge(self::tokens((string)($context['company']['name']??'')), ['allstockcontrol','para','for','inventario','inventory','lager','stock','conversacion','conversation','samtal']));
+		$subjectAllowed = array_flip(array_merge(self::tokens((string)($context['company']['name']??'')), ['allstockcontrol','para','for','inventario','inventory','lager','stock','conversacion','conversation','samtal','control','gestion','hantering','management','disponible','available','tillganglig','lagerkontroll']));
 		foreach (self::tokens($subject) as $t) if (!isset($subjectAllowed[$t])) $errors[]='unsupported_subject_claim';
 		$lang=(string)($context['language']??'en');
 		$foreign=['es'=>'/(track inventory|would you|opt out|hello|distributes .* from a warehouse|registrerar lager)/iu','en'=>'/(hola|saludos|dejaremos de escribir|hej|vanliga halsningar|avregistrera|distribuye .* almacen)/iu','sv'=>'/(hello|would you|opt out|hola|saludos|dejaremos|distributes .* warehouse|distribuye)/iu'];
@@ -1330,6 +1570,18 @@ final class SalesOutreachPolicy
 		if (self::looksLikeInjection($subject . "\n" . $message)) {
 			$errors[] = 'prompt_injection_content';
 		}
+		// Low-pressure interest-based CTA only: proposing
+		// or scheduling a call/meeting is not part of the
+		// configured outreach strategy.
+		if (preg_match(
+			'/(conversaci[oó]n breve|brief conversation|kort samtal'
+			. '|llamada|agendar|programar una|reuni[oó]n'
+			. '|schedule a (call|meeting)|book a (call|meeting)'
+			. '|boka (ett )?(samtal|m[oö]te)|ringa upp)/iu',
+			$message
+		)) {
+			$errors[] = 'call_cta_not_allowed';
+		}
 		if (!preg_match(
 			'/(opt.out|unsubscribe|no (quiero|deseo|desea|quiere) recibir'
 			. '|dejar de recibir|dejaremos de escribir'
@@ -1345,80 +1597,244 @@ final class SalesOutreachPolicy
 	 * Deterministic constrained-template fallback. Used
 	 * only when AI output cannot be grounded; assertions
 	 * quote verified evidence / product capability text.
+	 * The opening personalizes from the highest-ranked
+	 * meaningful evidence; without meaningful evidence the
+	 * draft is explicitly exploratory and fabricates no
+	 * company fact. CTA is interest-based, never a call.
 	 */
 	public static function templateDraft(array $context): array
 	{
 		$language = (string)($context['language'] ?? 'en');
-		$confirmed = $context['evidence']['confirmed'][0] ?? null;
+		$lang = in_array($language, ['es', 'en', 'sv'], true)
+			? $language : 'en';
+		$ranked = self::rankedEvidence($context['evidence'] ?? []);
+		$meaningful = array_values(array_filter(
+			$ranked,
+			static fn ($item) => $item['meaningful']
+		));
+		$top = $meaningful[0] ?? null;
 		$capabilities = $context['product']['capabilities'] ?? [];
 		$angleKey = $context['commercial_angle']['product_ref'] ?? null;
-		$productKey = is_string($angleKey) && str_starts_with($angleKey,'product:')
-			? substr($angleKey,8) : array_key_first($capabilities);
-		if ($productKey === null || !isset($capabilities[$productKey])) $productKey = array_key_first($capabilities);
-		$companyName = trim((string)($context['company']['name'] ?? ''));
+		$productKey = is_string($angleKey)
+			&& str_starts_with($angleKey, 'product:')
+			? substr($angleKey, 8) : array_key_first($capabilities);
+		if ($productKey === null
+			|| !isset($capabilities[$productKey])) {
+			$productKey = array_key_first($capabilities);
+		}
+		$companyName = trim((string)(
+			$context['company']['name'] ?? ''
+		));
 		$contactName = $context['contact']['name'] ?? null;
-		$assertions = []; $lines = [];
-		$evidenceText = $confirmed !== null ? self::fold((string)$confirmed['text']) : '';
-		$category = null;
-		if (preg_match('/distribu|wholesale|mayorista|grossist/u',$evidenceText)) $category='distribution';
-		elseif (preg_match('/retail|tienda|butik|detalj/u',$evidenceText)) $category='retail';
-		elseif (preg_match('/import/u',$evidenceText)) $category='import';
-		elseif (preg_match('/warehouse|almacen|lagerlokal/u',$evidenceText)) $category='warehouse';
-		$auto = (bool)preg_match('/automotive|automotriz|repuesto|reservdel/u',$evidenceText);
-		$warehouse = (bool)preg_match('/warehouse|almacen|lagerlokal/u',$evidenceText);
-		$evidenceSentence = null;
-		if ($confirmed !== null && $category !== null) {
-			$categoryText = [
-				'es' => [
-					'distribution' => ' distribuye'.($auto ? ' repuestos automotrices' : '').($warehouse ? ' desde un almacén' : ''),
-					'retail' => ' trabaja en comercio minorista',
-					'import' => ' trabaja en importación',
-					'warehouse' => ' opera desde un almacén',
-				],
-				'sv' => [
-					'distribution' => ' distribuerar'.($auto ? ' reservdelar till fordon' : '').($warehouse ? ' från en lagerlokal' : ''),
-					'retail' => ' arbetar inom detaljhandel',
-					'import' => ' arbetar med import',
-					'warehouse' => ' arbetar från en lagerlokal',
-				],
-				'en' => [
-					'distribution' => ' distributes'.($auto ? ' automotive parts' : '').($warehouse ? ' from a warehouse' : ''),
-					'retail' => ' works in retail',
-					'import' => ' works in importing',
-					'warehouse' => ' operates from a warehouse',
-				],
+		$department = $context['contact']['department'] ?? null;
+		$assertions = [];
+		$lines = [];
+		$evidenceSentence = $top !== null
+			? self::evidenceSentence($top, $companyName, $lang)
+			: null;
+		$greeting = self::greeting(
+			$lang, $contactName, $department
+		);
+		$lines[] = $greeting;
+		if ($evidenceSentence !== null) {
+			$lines[] = $evidenceSentence;
+			$assertions[] = [
+				'text' => $evidenceSentence,
+				'kind' => 'company_fact',
+				'refs' => [$top['ref']],
 			];
-			$langKey = isset($categoryText[$language]) ? $language : 'en';
-			$prefix = ['es' => 'Vimos que ', 'sv' => 'Vi såg att ', 'en' => 'We saw that '][$langKey];
-			$evidenceSentence = $prefix.$companyName.$categoryText[$langKey][$category].'.';
-		}
-		if ($language==='es') {
-			$lines[] = $contactName ? 'Hola '.$contactName.',' : 'Hola,';
-			if ($evidenceSentence) { $lines[]=$evidenceSentence; $assertions[]=['text'=>$evidenceSentence,'kind'=>'company_fact','refs'=>[$confirmed['ref']]]; }
-			if ($productKey!==null) { $t=SalesProductKnowledge::capabilityText($productKey,'es'); $lines[]=$t; $assertions[]=['text'=>$t,'kind'=>'product_capability','refs'=>['product:'.$productKey]]; }
-			$lines[]='¿Le gustaría una conversación breve para ver si encaja con su operación?';
-			$lines[]="Saludos,\nEquipo de AllStockControl";
-			$lines[]='Si no desea recibir estos correos, responda y dejaremos de escribir.';
-			$subject='AllStockControl para '.$companyName;
-		} elseif ($language==='sv') {
-			$lines[] = $contactName ? 'Hej '.$contactName.',' : 'Hej,';
-			if ($evidenceSentence) { $lines[]=$evidenceSentence; $assertions[]=['text'=>$evidenceSentence,'kind'=>'company_fact','refs'=>[$confirmed['ref']]]; }
-			if ($productKey!==null) { $t=SalesProductKnowledge::capabilityText($productKey,'sv'); $lines[]=$t; $assertions[]=['text'=>$t,'kind'=>'product_capability','refs'=>['product:'.$productKey]]; }
-			$lines[]='Skulle ett kort samtal vara relevant för att se om det passar er verksamhet?';
-			$lines[]="Vänliga hälsningar,\nTeamet på AllStockControl";
-			$lines[]='Om ni inte vill ta emot dessa mejl, svara så avregistrerar vi er.';
-			$subject='AllStockControl för '.$companyName;
 		} else {
-			$lines[] = $contactName ? 'Hello '.$contactName.',' : 'Hello,';
-			if ($evidenceSentence) { $lines[]=$evidenceSentence; $assertions[]=['text'=>$evidenceSentence,'kind'=>'company_fact','refs'=>[$confirmed['ref']]]; }
-			if ($productKey!==null) { $t=SalesProductKnowledge::capabilityText($productKey,'en'); $lines[]=$t; $assertions[]=['text'=>$t,'kind'=>'product_capability','refs'=>['product:'.$productKey]]; }
-			$lines[]='Would a brief conversation be useful to see whether it fits your operation?';
-			$lines[]="Regards,\nThe AllStockControl team";
-			$lines[]='If you prefer to opt out, reply and we will unsubscribe you.';
-			$subject='AllStockControl for '.$companyName;
+			$lines[] = [
+				'es' => 'Le escribimos de forma exploratoria '
+					. 'para presentarle AllStockControl.',
+				'en' => 'We are writing on an exploratory '
+					. 'basis to introduce AllStockControl.',
+				'sv' => 'Vi skriver i utforskande syfte för '
+					. 'att presentera AllStockControl.',
+			][$lang];
 		}
-		$refs=[]; foreach($assertions as $a) $refs=array_merge($refs,$a['refs']);
-		return ['subject'=>$subject,'message'=>implode("\n\n",$lines),'model'=>'template-fallback-v2','assertions'=>$assertions,'claim_refs'=>array_values(array_unique($refs))];
+		if ($productKey !== null) {
+			$text = SalesProductKnowledge::capabilityText(
+				$productKey, $lang
+			);
+			$lines[] = $text;
+			$assertions[] = [
+				'text' => $text,
+				'kind' => 'product_capability',
+				'refs' => ['product:' . $productKey],
+			];
+		}
+		$lines[] = [
+			'es' => '¿Le interesaría recibir más información '
+				. 'sobre cómo funciona?',
+			'en' => 'Would you be interested in receiving '
+				. 'more information about how it works?',
+			'sv' => 'Skulle det vara intressant att få mer '
+				. 'information om hur det fungerar?',
+		][$lang];
+		$lines[] = [
+			'es' => "Saludos,\nEquipo de AllStockControl",
+			'en' => "Regards,\nThe AllStockControl team",
+			'sv' => "Vänliga hälsningar,\nTeamet på AllStockControl",
+		][$lang];
+		$lines[] = [
+			'es' => 'Si no desea recibir estos correos, '
+				. 'responda y dejaremos de escribir.',
+			'en' => 'If you prefer to opt out, reply and '
+				. 'we will unsubscribe you.',
+			'sv' => 'Om ni inte vill ta emot dessa mejl, '
+				. 'svara så avregistrerar vi er.',
+		][$lang];
+		$subject = [
+			'es' => 'Control de inventario para ' . $companyName,
+			'en' => 'Inventory control for ' . $companyName,
+			'sv' => 'Lagerkontroll för ' . $companyName,
+		][$lang];
+		$refs = [];
+		foreach ($assertions as $assertion) {
+			$refs = array_merge($refs, $assertion['refs']);
+		}
+		return [
+			'subject' => $subject,
+			'message' => implode("\n\n", $lines),
+			'model' => 'template-fallback-v2',
+			'assertions' => $assertions,
+			'claim_refs' => array_values(array_unique($refs)),
+			'personalization' =>
+				self::personalizationClassification(
+					$context, $assertions
+				),
+		];
+	}
+
+	/** Named/departmental greeting; never invented identity. */
+	private static function greeting(
+		string $lang,
+		?string $contactName,
+		?string $department
+	): string {
+		$hello = ['es' => 'Hola', 'en' => 'Hello', 'sv' => 'Hej'][$lang];
+		if ($contactName !== null
+			&& trim($contactName) !== '') {
+			return $hello . ' ' . trim($contactName) . ',';
+		}
+		$departments = [
+			'sales' => ['es' => 'equipo de ventas',
+				'en' => 'sales team',
+				'sv' => 'försäljningsteamet'],
+			'ventas' => ['es' => 'equipo de ventas',
+				'en' => 'sales team',
+				'sv' => 'försäljningsteamet'],
+			'operations' => ['es' => 'equipo de operaciones',
+				'en' => 'operations team',
+				'sv' => 'driftteamet'],
+			'operaciones' => ['es' => 'equipo de operaciones',
+				'en' => 'operations team',
+				'sv' => 'driftteamet'],
+			'purchasing' => ['es' => 'equipo de compras',
+				'en' => 'purchasing team',
+				'sv' => 'inköpsteamet'],
+			'compras' => ['es' => 'equipo de compras',
+				'en' => 'purchasing team',
+				'sv' => 'inköpsteamet'],
+		];
+		$key = self::fold((string)($department ?? ''));
+		if (isset($departments[$key])) {
+			return $hello . ' ' . $departments[$key][$lang] . ',';
+		}
+		return $hello . ',';
+	}
+
+	/**
+	 * Company-specific opening composed only from traits
+	 * present in the ranked evidence item. Returns null
+	 * when no trait can be phrased in the draft language,
+	 * so the caller falls back to exploratory wording
+	 * instead of fabricating personalization.
+	 */
+	private static function evidenceSentence(
+		array $item,
+		string $companyName,
+		string $lang
+	): ?string {
+		$text = self::fold((string)($item['text'] ?? ''));
+		$has = static fn (string $pattern): bool =>
+			(bool)preg_match($pattern, $text);
+		$distribution = $has('/\b(distribu\w*)\b/');
+		$wholesale = $has('/\b(wholesale|mayorista|grossist)\b/');
+		$autoParts = $has(
+			'/\b(automotive|automotriz|repuestos|reservdelar)\b/'
+		);
+		$warehouse = $has('/\b(warehouse|almacen\w*|lagerlokal\w*)\b/');
+		$branches = $has('/\b(branch\w*|sucursal\w*|filial\w*)\b/');
+		$retail = $has('/\b(retail|minorista|detaljhandel|tienda|butik)\b/');
+		$import = $has('/\b(import\w*)\b/');
+		$catalog = $has('/\b(catalog\w*|catalogo|katalog|sku)\b/');
+		$products = $has('/\b(products?|productos|produkter)\b/');
+		$inventory = $has('/\b(inventory|inventario|lager|stock)\b/');
+		$traits = [];
+		if ($distribution || $wholesale) {
+			$traits[] = [
+				'es' => 'distribuye'
+					. ($wholesale ? ' al por mayor' : '')
+					. ($autoParts ? ' repuestos automotrices' : ''),
+				'en' => 'distributes'
+					. ($wholesale ? ' wholesale' : '')
+					. ($autoParts ? ' automotive parts' : ''),
+				'sv' => 'distribuerar'
+					. ($wholesale ? ' i grossistled' : '')
+					. ($autoParts ? ' reservdelar till fordon' : ''),
+			][$lang];
+		} elseif ($retail) {
+			$traits[] = [
+				'es' => 'trabaja en comercio minorista',
+				'en' => 'works in retail',
+				'sv' => 'arbetar inom detaljhandel',
+			][$lang];
+		} elseif ($import) {
+			$traits[] = [
+				'es' => 'trabaja en importación',
+				'en' => 'works in importing',
+				'sv' => 'arbetar med import',
+			][$lang];
+		} elseif ($catalog || $products) {
+			$traits[] = [
+				'es' => 'ofrece un catálogo de productos',
+				'en' => 'offers a product catalog',
+				'sv' => 'erbjuder en produktkatalog',
+			][$lang];
+		} elseif ($inventory) {
+			$traits[] = [
+				'es' => 'gestiona inventario físico',
+				'en' => 'manages physical inventory',
+				'sv' => 'hanterar fysiskt lager',
+			][$lang];
+		}
+		if ($warehouse) {
+			$traits[] = [
+				'es' => 'opera desde un almacén',
+				'en' => 'operates from a warehouse',
+				'sv' => 'arbetar från en lagerlokal',
+			][$lang];
+		}
+		if ($branches) {
+			$traits[] = [
+				'es' => 'tiene sucursales',
+				'en' => 'has branches',
+				'sv' => 'har filialer',
+			][$lang];
+		}
+		if ($traits === []) {
+			return null;
+		}
+		$prefix = [
+			'es' => 'Vimos que ',
+			'en' => 'We saw that ',
+			'sv' => 'Vi såg att ',
+		][$lang];
+		$joiner = ['es' => ' y ', 'en' => ' and ', 'sv' => ' och '][$lang];
+		return $prefix . $companyName . ' '
+			. implode($joiner, $traits) . '.';
 	}
 
 }

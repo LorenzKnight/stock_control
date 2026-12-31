@@ -599,9 +599,10 @@ STRICT RULES:
 - Keep the outreach concise, professional, natural, and low pressure.
 - Explain briefly why AllStockControl may be relevant based only on the
   verified context.
-- End with a simple, low-pressure question about whether the topic is
-  relevant to them.
-- Do not propose or schedule a call.
+- End with a simple, low-pressure, interest-based question, such as
+  asking whether they would like more information about how it works.
+- Do not propose or schedule a call or meeting, and do not suggest a
+  brief conversation.
 - Do not promise future actions.
 - Do not mention another sales representative, department, or employee.
 - Do not output HTML.
@@ -624,9 +625,24 @@ STRICT RULES:
   exploratory language.
 - Never mention scores, qualification, research process
   or internal diagnostics.
-- Greet a named contact by name only if supplied; for a
-  departmental/generic contact use a neutral greeting.
-  Never invent a name, title or responsibility.
+- Greet a named contact by name only if supplied; greet a verified
+  department as that department's team; otherwise use a neutral
+  greeting. Never invent a name, title or responsibility.
+- MANDATORY PERSONALIZATION: when the context personalization block
+  says meaningful_evidence_required is true, the message body MUST
+  contain at least one meaningful company-specific factual statement
+  grounded in the ranked meaningful evidence (commercial_angle /
+  meaningful_evidence_refs), stated as a company_fact assertion
+  referencing that evidence. The company name in the subject,
+  greeting or body alone does NOT satisfy personalization. Connect
+  that confirmed business activity to the commercial angle product
+  capability and its credible potential benefit, using exploratory
+  wording for any unconfirmed opportunity.
+- When meaningful_evidence_required is false, do not fabricate
+  personalization: write an explicitly exploratory introduction and
+  state only supported product capabilities.
+- The subject must be meaningful and relevant (for example inventory
+  control for the company), never a generic placeholder.
 - Include a professional signature for AllStockControl
   and one short opt-out line in the outreach language.
 - Return claim_refs listing every evidence ref and

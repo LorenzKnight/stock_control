@@ -124,5 +124,29 @@ assert(source.includes('ai-sales-draft-subject-editor'));
 assert(source.includes('regenerate_outreach'));
 assert(source.includes('register-sales-suppression') || source.includes('register_sales_suppression.php'));
 assert(source.includes('register-suppression-btn'));
+// Generation diagnostics render method/model/failure/
+// personalization, localized, with generic labeled.
+const diag = context.aiSalesOutreachDiagnosticsHtml({
+	generation: {
+		method: 'template_fallback', model: 'template-fallback-v2',
+		failure_category: 'provider_rate_limited',
+		correlation_id: 'abc123', personalization: 'personalized',
+		evidence_refs_used: ['claim:0', 'product:multi_location']
+	}
+}, {
+	outreach_method_fallback: 'Fallback determinista',
+	outreach_personalized: 'Personalizado con evidencia'
+}, v => String(v));
+assert(diag.includes('Fallback determinista'));
+assert(diag.includes('template-fallback-v2'));
+assert(diag.includes('provider_rate_limited'));
+assert(diag.includes('abc123'));
+assert(diag.includes('Personalizado con evidencia'));
+assert(diag.includes('product:multi_location'));
+// Selection recovery + inline approval error contracts.
+assert(source.includes('aiSalesSelectedCompanyId'));
+assert(source.includes('ai-sales-approval-error'));
+assert(source.includes('outreach_approval_blocked'));
+assert(source.includes('refreshAiSalesCurrentCompany'));
 console.log('AiSalesOutreachTest OK');
 // CI retrigger after syntax-check timeout (no behavior change).

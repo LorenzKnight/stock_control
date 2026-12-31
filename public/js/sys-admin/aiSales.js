@@ -4843,6 +4843,12 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 		if (!companyDetails) return;
 
 		selectedCompanyId = Number(company.sales_company_id);
+		try {
+			sessionStorage.setItem(
+				'aiSalesSelectedCompanyId',
+				String(selectedCompanyId)
+			);
+		} catch (e) { /* selection recovery is best-effort */ }
 
 		companyDetails.innerHTML = `
 			<div class="ai-sales-detail-layout">
@@ -6109,11 +6115,12 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 						${message.outreach_review ? `<div class="ai-sales-outreach-review ai-sales-operational-panel ai-sales-operational-panel--info">
 							<div><strong>${escapeHtml(trd.outreach_recipient||'Recipient')}:</strong> ${escapeHtml(message.outreach_review.recipient_name || '')} &lt;${escapeHtml(message.outreach_review.recipient_email || '')}&gt;</div>
 							<div><strong>${escapeHtml(trd.outreach_channel||'Channel')}:</strong> ${escapeHtml(message.outreach_review.channel || 'EMAIL')} · <strong>${escapeHtml(trd.outreach_language||'Language')}:</strong> ${escapeHtml(message.outreach_review.language || '')}</div>
-							<div><strong>${escapeHtml(trd.outreach_angle||'Commercial angle')}:</strong> ${escapeHtml([message.outreach_review.commercial_angle?.evidence_ref, message.outreach_review.commercial_angle?.product_ref].filter(Boolean).join(' → '))}${message.outreach_review.preliminary ? ' (preliminary)' : ''}</div>
+							<div><strong>${escapeHtml(trd.outreach_angle||'Commercial angle')}:</strong> ${escapeHtml([message.outreach_review.commercial_angle?.evidence_ref, message.outreach_review.commercial_angle?.product_ref].filter(Boolean).join(' → '))}${message.outreach_review.preliminary ? ' (' + escapeHtml(trd.outreach_preliminary||'preliminary') + ')' : ''}</div>
 							<div><strong>${escapeHtml(trd.outreach_evidence_refs||'Evidence')}:</strong><ul>${(message.outreach_review.evidence||[]).map(ev => `<li>${escapeHtml(ev.ref)}: ${escapeHtml(ev.text)}</li>`).join('')}</ul></div>
 							<div><strong>${escapeHtml(trd.outreach_product_refs||'Product')}:</strong> ${escapeHtml((message.outreach_review.product_refs||[]).join(', '))}</div>
+							${aiSalesOutreachDiagnosticsHtml(message.outreach_review, trd, escapeHtml)}
 							${aiSalesOutreachReviewStatesHtml(message.outreach_review, message.status, trd, escapeHtml)}
-							<button type="button" class="neutral-btn register-suppression-btn" data-company-id="${message.outreach_review.company_id||''}" data-contact-id="${message.outreach_review.recipient_contact_id||''}">${escapeHtml(trd.outreach_register_opt_out||'Register opt-out / do not contact')}</button>${(message.outreach_assertions||[]).length ? `<div><strong>Assertions:</strong><ul>${message.outreach_assertions.map(a => `<li>${escapeHtml(a.kind)} [${escapeHtml((a.refs||[]).join(', '))}]: ${escapeHtml(a.text)}</li>`).join('')}</ul></div>` : ''}
+							<button type="button" class="neutral-btn register-suppression-btn" data-company-id="${message.outreach_review.company_id||''}" data-contact-id="${message.outreach_review.recipient_contact_id||''}">${escapeHtml(trd.outreach_register_opt_out||'Register opt-out / do not contact')}</button>${(message.outreach_assertions||[]).length ? `<div><strong>${escapeHtml(trd.outreach_assertions||'Assertions')}:</strong><ul>${message.outreach_assertions.map(a => `<li>${escapeHtml(trd['outreach_kind_' + a.kind] || a.kind)} [${escapeHtml((a.refs||[]).join(', '))}]: ${escapeHtml(a.text)}</li>`).join('')}</ul></div>` : ''}
 						</div>` : ''}
 
 							<div class="ai-sales-message-meta">
@@ -6208,7 +6215,7 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 								message.status === 'PENDING_APPROVAL'
 								? `
 									<div class="ai-sales-message-actions ai-sales-draft-toolbar"><div class="ai-sales-draft-toolbar__primary">
-										<button type="button" class="button-style-agree approve-sales-message-btn" ${(message.possibly_stale || (message.outreach_review && !message.outreach_review.eligible_for_approval)) ? 'disabled' : ''} data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(message.outreach_review ? (trd.outreach_approve_exact||'Approve reviewed recipient, subject and content') : (trd.approve||'Approve'))}</button>${message.outreach_review ? `<label class="ai-sales-outreach-confirm"><input type="checkbox" class="ai-sales-outreach-confirm-checkbox" data-message-id="${message.sales_message_id}"> ${escapeHtml(trd.outreach_confirm_eligibility||'I confirm this recipient may be contacted by email')}</label>` : ''}</div><div class="ai-sales-draft-toolbar__secondary">
+										<button type="button" class="button-style-agree approve-sales-message-btn" ${(message.possibly_stale || (message.outreach_review && !message.outreach_review.eligible_for_approval)) ? 'disabled' : ''} data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(message.outreach_review ? (trd.outreach_approve_exact||'Approve reviewed recipient, subject and content') : (trd.approve||'Approve'))}</button>${message.outreach_review ? `<label class="ai-sales-outreach-confirm"><input type="checkbox" class="ai-sales-outreach-confirm-checkbox" data-message-id="${message.sales_message_id}"> ${escapeHtml(trd.outreach_confirm_eligibility||'I confirm this recipient may be contacted by email')}</label><p class="ai-sales-approval-error" role="alert" hidden></p>` : ''}</div><div class="ai-sales-draft-toolbar__secondary">
 										<button type="button" class="neutral-btn edit-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.edit||'Edit')}</button>
 										${message.can_regenerate ? `<button type="button" class="neutral-btn regenerate-sales-message-btn" data-outreach-kind="${message.outreach_kind || ''}" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.regenerate||'Regenerate')}</button>` : `<span class="bubble bubble-warning">${escapeHtml(trd.legacy_no_source||'')}</span>`}
 										<button type="button" class="neutral-btn discard-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.discard||'Discard')}</button>
@@ -6498,11 +6505,23 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 			'.ai-sales-outreach-confirm-checkbox'
 		);
 		if (confirmCheckbox && !confirmCheckbox.checked) {
-			alert(
-				(window.__aiSalesTranslations || {})
+			// Localized actionable inline error; approval
+			// rejection is never silent.
+			const errorEl = button.closest(
+				'.ai-sales-message'
+			)?.querySelector('.ai-sales-approval-error');
+			const text = (window.__aiSalesTranslations || {})
+				.outreach_approval_blocked
+				|| (window.__aiSalesTranslations || {})
 					.outreach_confirmation_required
-				|| 'Communication confirmation required'
-			);
+				|| 'Communication confirmation required';
+			if (errorEl) {
+				errorEl.textContent = text;
+				errorEl.hidden = false;
+			} else {
+				alert(text);
+			}
+			confirmCheckbox.focus();
 			return;
 		}
 
@@ -8610,6 +8629,27 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 
 					companyContainer.appendChild(row);
 				});
+				// Selection recovery after browser refresh:
+				// restore the previously selected prospect
+				// once, only on the unfiltered initial list.
+				if (!selectedCompanyId && !searchTerm) {
+					let stored = null;
+					try {
+						stored = Number(sessionStorage.getItem(
+							'aiSalesSelectedCompanyId'
+						));
+					} catch (e) { stored = null; }
+					const restored = stored
+						? data.data.find(item =>
+							Number(item.sales_company_id) === stored)
+						: null;
+					if (restored) {
+						companyContainer.querySelector(
+							`.ai-sales-company-row[data-company-id="${stored}"]`
+						)?.classList.add('selected-user');
+						renderCompanyDetails(restored);
+					}
+				}
 
 			} else {
 				companyContainer.innerHTML = `
@@ -9000,6 +9040,37 @@ function aiSalesOutreachReasonList(codes, tr) {
 // recipient blocked reasons, material staleness,
 // communication confirmation and approval status are
 // independent chips, never one conflated stale label.
+// Sanitized generation diagnostics: method, actual
+// model, fallback failure category/correlation and
+// personalization class. Grounded-but-generic content
+// is labeled as such, never as personalized.
+function aiSalesOutreachDiagnosticsHtml(review, tr, esc) {
+	const gen = review?.generation;
+	if (!gen) return '';
+	const method = gen.method === 'template_fallback'
+		? (tr.outreach_method_fallback || 'Deterministic fallback')
+		: (tr.outreach_method_ai || 'AI-generated');
+	const personalization = gen.personalization
+		? (tr['outreach_' + gen.personalization]
+			|| gen.personalization) : '';
+	const parts = [
+		`<div><strong>${esc(tr.outreach_generation_method || 'Generation')}:</strong> ${esc(method)}`
+		+ (gen.model ? ` · <strong>${esc(tr.outreach_model || 'Model')}:</strong> ${esc(gen.model)}` : '')
+		+ '</div>'
+	];
+	if (gen.failure_category) {
+		parts.push(`<div><strong>${esc(tr.outreach_failure_category || 'Failure category')}:</strong> ${esc(gen.failure_category)}`
+			+ (gen.correlation_id ? ` · <strong>${esc(tr.outreach_correlation_id || 'Correlation ID')}:</strong> ${esc(gen.correlation_id)}` : '')
+			+ '</div>');
+	}
+	if (personalization) {
+		parts.push(`<div><strong>${esc(tr.outreach_personalization || 'Personalization')}:</strong> ${esc(personalization)}</div>`);
+	}
+	if (gen.evidence_refs_used?.length) {
+		parts.push(`<div><strong>${esc(tr.outreach_evidence_used || 'Evidence used')}:</strong> ${esc(gen.evidence_refs_used.join(', '))}</div>`);
+	}
+	return parts.join('');
+}
 function aiSalesOutreachReviewStatesHtml(
 	review, status, tr, esc
 ) {
@@ -9168,7 +9239,15 @@ async function aiSalesPollOutreachJob(jobId, statusEl) {
 			if (job.status === 'COMPLETED') {
 				if (statusEl) statusEl.textContent =
 					tr.outreach_completed || 'Draft ready.';
-				window.location.reload();
+				// Refresh in place so the selected prospect
+				// and scroll context survive job completion;
+				// full reload only as a last resort (the
+				// selection is persisted for recovery).
+				if (window.refreshAiSalesCurrentCompany) {
+					await window.refreshAiSalesCurrentCompany();
+				} else {
+					window.location.reload();
+				}
 				return true;
 			}
 			if (job.status === 'FAILED') {
