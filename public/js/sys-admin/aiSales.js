@@ -9036,6 +9036,26 @@ function aiSalesOutreachReasonList(codes, tr) {
 		code => aiSalesOutreachReasonLabel(code, tr)
 	).join(', ');
 }
+// Failed-attempt diagnostics are separate from the
+// preserved draft's generation metadata: stage, failure
+// category, correlation id, validation codes, whether
+// fallback was attempted and whether usable
+// personalization evidence existed.
+function aiSalesOutreachFailureText(job, tr) {
+	const base = (tr.outreach_failed || 'Failed.') + ' '
+		+ (job?.last_error || '');
+	const d = job?.failure_diagnostics;
+	if (!d) return base;
+	const parts = [];
+	if (d.stage) parts.push(d.stage);
+	if (d.failure_category) parts.push(d.failure_category);
+	if (d.validation_codes?.length) {
+		parts.push(d.validation_codes.join(','));
+	}
+	if (d.correlation_id) parts.push(d.correlation_id);
+	return parts.length
+		? base + ' [' + parts.join(' · ') + ']' : base;
+}
 // Separated review states: generation eligibility,
 // recipient blocked reasons, material staleness,
 // communication confirmation and approval status are
@@ -9208,8 +9228,7 @@ async function aiSalesHydrateOutreachPanel(panel) {
 				aiSalesPollOutreachJob(job.sales_outreach_job_id, statusEl);
 			} else if (job.status === 'FAILED') {
 				statusEl.textContent =
-					(tr.outreach_failed || 'Failed.') + ' '
-					+ (job.last_error || '');
+					aiSalesOutreachFailureText(job, tr);
 			} else if (job.status === 'COMPLETED') {
 				statusEl.textContent =
 					tr.outreach_completed || 'Draft ready.';
@@ -9252,8 +9271,7 @@ async function aiSalesPollOutreachJob(jobId, statusEl) {
 			}
 			if (job.status === 'FAILED') {
 				if (statusEl) statusEl.textContent =
-					(tr.outreach_failed || 'Failed.') + ' '
-					+ (job.last_error || '');
+					aiSalesOutreachFailureText(job, tr);
 				return false;
 			}
 		} catch (e) { /* keep polling durable job */ }

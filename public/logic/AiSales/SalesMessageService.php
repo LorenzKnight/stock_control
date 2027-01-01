@@ -1223,9 +1223,24 @@ class SalesMessageService
 			$generated, $context
 		);
 		if (!$validation['valid']) {
+			// Failed-attempt diagnostics stay on the job;
+			// the preserved existing draft and its
+			// generation metadata are never overwritten.
 			throw new DraftGenerationDefinitiveException(
 				'OUTREACH_INVALID_DRAFT: '
-				. implode(',', $validation['errors'])
+				. implode(',', $validation['errors']),
+				[
+					'stage' => 'fallback_validation',
+					'failure_category' => $category,
+					'correlation_id' => $correlationId,
+					'validation_codes' =>
+						$validation['errors'],
+					'fallback_attempted' => true,
+					'usable_personalization_evidence' =>
+						($context['commercial_angle']
+							['usable_evidence_refs'] ?? [])
+							!== [],
+				]
 			);
 		}
 		return [$generated, [
