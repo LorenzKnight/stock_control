@@ -94,6 +94,15 @@ try {
 				}
 				SalesReplyTemplateCatalog::assertNoPlaceholders($subject);
 				SalesReplyTemplateCatalog::assertNoPlaceholders($message);
+				// Exact snapshot identity, classification,
+				// staleness and restrictions, fail closed.
+				(new SalesMessageService(
+					$repository,
+					new SalesConversationRepository(),
+					new SalesLeadRepository(),
+					new SalesCompanyRepository(),
+					new SalesContactRepository()
+				))->assertReplyDraftEditable($salesMessageId);
 				$recipient = $repository
 					->recipientEmailForMessage($salesMessageId);
 				if ($recipient === null) {

@@ -2927,9 +2927,11 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$jobs = new \App\AiSales\SalesAiDraftJobRepository();
 		$jobs->enqueue($sourceId);
 
-		// Another worker holds the conversation lock,
-		// e.g. an active generation past the stale
-		// threshold: no duplicate generation may occur.
+		// Another operation holds the short draft lock:
+		// the provider call runs lock-free (manual
+		// independence), but fenced finalization
+		// conflicts, so nothing is persisted and the
+		// job is released without consuming an attempt.
 		$other = self::connect();
 		pg_query_params(
 			$other,
@@ -2940,8 +2942,13 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		$agent = $this->createMock(
 			\App\AiSales\AiSalesAgentClient::class
 		);
-		$agent->expects($this->never())
-			->method('generateReply');
+		$agent->expects($this->once())
+			->method('generateReply')
+			->willReturn([
+				'subject' => 'Re: Hello',
+				'message' => 'Draft answer.',
+				'model' => 'test',
+			]);
 
 		$processor = new \App\AiSales\SalesAiDraftJobProcessor(
 			$jobs,
@@ -3068,10 +3075,20 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			'INSERT INTO sales_messages ' .
 			'(conversation_id, direction, sender_type, ' .
 			'subject, message, status, approved, ' .
-			'source_inbound_message_id) VALUES ' .
-			'($1, \'OUTBOUND\', \'AI\', \'Re: Hello\', ' .
+			'source_inbound_message_id, ' .
+			'reply_recipient_contact_id, ' .
+			'reply_recipient_email) ' .
+			'SELECT $1, \'OUTBOUND\', \'AI\', ' .
+			'\'Re: Hello\', ' .
 			'\'Draft body. Reply to opt out.\', ' .
-			'\'APPROVED\', TRUE, $2) ' .
+			'\'APPROVED\', TRUE, $2, ' .
+			'conv.sales_contact_id, ' .
+			'lower(trim(c.email)) ' .
+			'FROM sales_conversations conv ' .
+			'JOIN sales_contacts c ' .
+			'ON c.sales_contact_id = ' .
+			'conv.sales_contact_id ' .
+			'WHERE conv.conversation_id = $1 ' .
 			'RETURNING sales_message_id',
 			[$conversationId, $sourceId]
 		);
@@ -3082,14 +3099,30 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		int $conversationId,
 		$sender
 	): \App\AiSales\SalesMessageService {
+		$convRow = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT conv.sales_lead_id, ' .
+			'conv.sales_contact_id, c.email, ' .
+			'l.sales_company_id ' .
+			'FROM sales_conversations conv ' .
+			'JOIN sales_contacts c ' .
+			'ON c.sales_contact_id = ' .
+			'conv.sales_contact_id ' .
+			'JOIN sales_leads l ' .
+			'ON l.sales_lead_id = conv.sales_lead_id ' .
+			'WHERE conv.conversation_id = $1',
+			[$conversationId]
+		));
 		$conversationRepository = $this->createMock(
 			\App\AiSales\SalesConversationRepository::class
 		);
 		$conversationRepository->method('findById')
 			->willReturn([
 				'conversation_id' => $conversationId,
-				'sales_lead_id' => 1,
-				'sales_contact_id' => 1,
+				'sales_lead_id' =>
+					(int)$convRow['sales_lead_id'],
+				'sales_contact_id' =>
+					(int)$convRow['sales_contact_id'],
 				'channel' => 'EMAIL',
 				'status' => 'OPEN'
 			]);
@@ -3102,9 +3135,12 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 		$leadRepository->method('findById')
 			->willReturn([
-				'sales_lead_id' => 1,
-				'sales_company_id' => 1,
-				'primary_contact_id' => 1,
+				'sales_lead_id' =>
+					(int)$convRow['sales_lead_id'],
+				'sales_company_id' =>
+					(int)$convRow['sales_company_id'],
+				'primary_contact_id' =>
+					(int)$convRow['sales_contact_id'],
 				'stage' => 'NEW'
 			]);
 		$leadRepository
@@ -3116,9 +3152,11 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 		);
 		$contactRepository->method('findById')
 			->willReturn([
-				'sales_contact_id' => 1,
-				'sales_company_id' => 1,
-				'email' => 'contact@example.com',
+				'sales_contact_id' =>
+					(int)$convRow['sales_contact_id'],
+				'sales_company_id' =>
+					(int)$convRow['sales_company_id'],
+				'email' => $convRow['email'],
 				'do_not_contact' => false,
 				'verification_status' => 'OFFICIAL_PUBLISHED',
 				'channel_provenance' => json_encode([
@@ -4677,7 +4715,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				->sendMessage(
 					$draftId, $this->versionOf($draftId)
 				);
-		} catch (\RuntimeException $e) {
+		} catch (\Throwable $e) {
 			$threw = true;
 			$this->assertStringContainsString(
 				'STALE_DRAFT',
@@ -6696,14 +6734,30 @@ WORKER
 		$sender,
 		\App\AiSales\SalesOperationalNotifier $notifier
 	): \App\AiSales\SalesMessageService {
+		$convRow = pg_fetch_assoc(pg_query_params(
+			self::$connection,
+			'SELECT conv.sales_lead_id, ' .
+			'conv.sales_contact_id, c.email, ' .
+			'l.sales_company_id ' .
+			'FROM sales_conversations conv ' .
+			'JOIN sales_contacts c ' .
+			'ON c.sales_contact_id = ' .
+			'conv.sales_contact_id ' .
+			'JOIN sales_leads l ' .
+			'ON l.sales_lead_id = conv.sales_lead_id ' .
+			'WHERE conv.conversation_id = $1',
+			[$conversationId]
+		));
 		$conversationRepository = $this->createMock(
 			\App\AiSales\SalesConversationRepository::class
 		);
 		$conversationRepository->method('findById')
 			->willReturn([
 				'conversation_id' => $conversationId,
-				'sales_lead_id' => 1,
-				'sales_contact_id' => 1,
+				'sales_lead_id' =>
+					(int)$convRow['sales_lead_id'],
+				'sales_contact_id' =>
+					(int)$convRow['sales_contact_id'],
 				'channel' => 'EMAIL',
 				'status' => 'OPEN'
 			]);
@@ -6716,9 +6770,12 @@ WORKER
 		);
 		$leadRepository->method('findById')
 			->willReturn([
-				'sales_lead_id' => 1,
-				'sales_company_id' => 1,
-				'primary_contact_id' => 1,
+				'sales_lead_id' =>
+					(int)$convRow['sales_lead_id'],
+				'sales_company_id' =>
+					(int)$convRow['sales_company_id'],
+				'primary_contact_id' =>
+					(int)$convRow['sales_contact_id'],
 				'stage' => 'NEW'
 			]);
 		$leadRepository
@@ -6730,9 +6787,11 @@ WORKER
 		);
 		$contactRepository->method('findById')
 			->willReturn([
-				'sales_contact_id' => 1,
-				'sales_company_id' => 1,
-				'email' => 'contact@example.com',
+				'sales_contact_id' =>
+					(int)$convRow['sales_contact_id'],
+				'sales_company_id' =>
+					(int)$convRow['sales_company_id'],
+				'email' => $convRow['email'],
 				'do_not_contact' => false
 			]);
 

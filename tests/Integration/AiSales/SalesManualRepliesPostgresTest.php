@@ -89,6 +89,31 @@ final class SalesManualRepliesPostgresTest
 			pg_last_error(self::$connection)
 		);
 		$GLOBALS['sql'] = self::$connection;
+		// Isolation: advisory locks held by a previous
+		// test class on this connection must not leak
+		// into restarted-identity fixtures.
+		pg_query(
+			self::$connection,
+			'SELECT pg_advisory_unlock_all()'
+		);
+		// Avoid message-id collisions with advisory
+		// locks still held by earlier test classes.
+		pg_query(
+			self::$connection,
+			"SELECT setval('sales_messages_"
+			. "sales_message_id_seq', 100000)"
+		);
+		foreach (
+			['heldSendLocks', 'heldRecipientLocks']
+			as $property
+		) {
+			$ref = new ReflectionProperty(
+				SalesMessageRepository::class,
+				$property
+			);
+			$ref->setAccessible(true);
+			$ref->setValue(null, []);
+		}
 		$this->query(
 			"INSERT INTO users (user_id, email, password)"
 			. " VALUES (1, 'op@example.com', 'x')"
@@ -354,7 +379,9 @@ final class SalesManualRepliesPostgresTest
 		$row = (new SalesMessageRepository())->findById(
 			(int)$draft['sales_message_id']
 		);
-		$this->expectException(\RuntimeException::class);
+		$this->expectException(
+			\App\AiSales\DraftGenerationDefinitiveException::class
+		);
 		$this->service()->approveMessage(
 			(int)$draft['sales_message_id'],
 			1,
@@ -485,6 +512,557 @@ final class SalesManualRepliesPostgresTest
 		);
 	}
 
+	private function insertEvent(
+		array $seed,
+		int $uid,
+		string $classification,
+		string $processing = 'PROCESSED',
+		string $review = 'NOT_REQUIRED'
+	): void {
+		$this->query(
+			"INSERT INTO sales_inbound_events
+				(mailbox_key, folder, uidvalidity, uid,
+				 processing_status, match_status,
+				 classification, review_status,
+				 conversation_id, sales_message_id)
+			 VALUES ('mb', 'INBOX', 1, $1,
+				 $2, 'MATCHED', $3, $4, $5, $6)",
+			[
+				$uid,
+				$processing,
+				$classification,
+				$review,
+				$seed['conversation'],
+				$seed['source'],
+			]
+		);
+	}
+
+	public function testLegacyOptOutWithoutThreadingOrEventBlocked(): void
+	{
+		$seed = $this->seed();
+		// Legacy row: no classification event and no
+		// threading metadata; content alone must block.
+		$this->query(
+			"UPDATE sales_messages
+			 SET message = 'No quiero recibir más '
+				|| 'correos, quiero darme de baja.',
+				 provider_message_id = NULL
+			 WHERE sales_message_id = $1",
+			[$seed['source']]
+		);
+		$this->expectException(
+			\App\AiSales\DraftGenerationDefinitiveException::class
+		);
+		$this->expectExceptionMessage('OPT_OUT');
+		$this->service()->createManualReplyDraft(
+			(int)$seed['conversation'],
+			(int)$seed['source'],
+			'Re: Hola',
+			'No debe crearse'
+		);
+	}
+
+	public function testSnapshotPersistedAndDuplicateEventCannotOverride(): void
+	{
+		$seed = $this->seed();
+		$this->insertEvent($seed, 1, 'COMMERCIAL_REPLY');
+		// Later duplicate claiming opt-out + pending
+		// review must not override the canonical event.
+		$this->insertEvent(
+			$seed,
+			2,
+			'OPT_OUT',
+			'DUPLICATE',
+			'PENDING_REVIEW'
+		);
+		$draft = $this->service()->createManualReplyDraft(
+			(int)$seed['conversation'],
+			(int)$seed['source'],
+			'Re: Hola',
+			'Borrador válido'
+		);
+		$row = pg_fetch_assoc($this->query(
+			'SELECT reply_recipient_contact_id,
+					reply_recipient_email
+			 FROM sales_messages
+			 WHERE sales_message_id = $1',
+			[$draft['sales_message_id']]
+		));
+		$this->assertSame(
+			(int)$seed['contact'],
+			(int)$row['reply_recipient_contact_id']
+		);
+		$this->assertSame(
+			$seed['email'],
+			$row['reply_recipient_email']
+		);
+	}
+
+	public function testCanonicalOptOutNotOverriddenByDuplicateCommercial(): void
+	{
+		$seed = $this->seed();
+		$this->insertEvent($seed, 1, 'OPT_OUT');
+		$this->insertEvent(
+			$seed,
+			2,
+			'COMMERCIAL_REPLY',
+			'DUPLICATE'
+		);
+		$this->expectException(
+			\App\AiSales\DraftGenerationDefinitiveException::class
+		);
+		$this->service()->createManualReplyDraft(
+			(int)$seed['conversation'],
+			(int)$seed['source'],
+			'Re: Hola',
+			'No debe crearse'
+		);
+	}
+
+	public function testMissingConversationContactBlockedDespiteLeadPrimary(): void
+	{
+		$seed = $this->seed();
+		$this->query(
+			'UPDATE sales_conversations
+			 SET sales_contact_id = NULL
+			 WHERE conversation_id = $1',
+			[$seed['conversation']]
+		);
+		$this->expectException(
+			\App\AiSales\DraftGenerationDefinitiveException::class
+		);
+		$this->expectExceptionMessage(
+			'Sales contact not found for conversation.'
+		);
+		$this->service()->createManualReplyDraft(
+			(int)$seed['conversation'],
+			(int)$seed['source'],
+			'Re: Hola',
+			'No debe crearse'
+		);
+	}
+
+	public function testEmailChangeAfterDraftAndApprovalBlocks(): void
+	{
+		$seed = $this->seed();
+		$draft = $this->service()->createManualReplyDraft(
+			(int)$seed['conversation'],
+			(int)$seed['source'],
+			'Re: Hola',
+			'Borrador válido'
+		);
+		$repo = new SalesMessageRepository();
+		$row = $repo->findById(
+			(int)$draft['sales_message_id']
+		);
+		$this->query(
+			"UPDATE sales_contacts
+			 SET email = 'changed@example.com'
+			 WHERE sales_contact_id = $1",
+			[$seed['contact']]
+		);
+		try {
+			$this->service()->approveMessage(
+				(int)$draft['sales_message_id'],
+				1,
+				(string)$row['updated_at']
+			);
+			$this->fail('Approve must block after change');
+		} catch (\Throwable $e) {
+			$this->assertStringContainsString(
+				'recipient changed',
+				$e->getMessage()
+			);
+		}
+		// Restore, approve, then change again: the final
+		// send claim must refuse the redirected draft.
+		$this->query(
+			'UPDATE sales_contacts SET email = $1
+			 WHERE sales_contact_id = $2',
+			[$seed['email'], $seed['contact']]
+		);
+		$this->service()->approveMessage(
+			(int)$draft['sales_message_id'],
+			1,
+			(string)$row['updated_at']
+		);
+		$row = $repo->findById(
+			(int)$draft['sales_message_id']
+		);
+		$this->query(
+			"UPDATE sales_contacts
+			 SET email = 'changed@example.com'
+			 WHERE sales_contact_id = $1",
+			[$seed['contact']]
+		);
+		$this->assertFalse($repo->claimForSend(
+			(int)$draft['sales_message_id'],
+			'token-change',
+			(string)$row['updated_at'],
+			null,
+			null,
+			null,
+			null,
+			(string)$seed['email']
+		));
+	}
+
+	public function testClaimExactRecipientValidation(): void
+	{
+		$seed = $this->seed();
+		$draft = $this->service()->createManualReplyDraft(
+			(int)$seed['conversation'],
+			(int)$seed['source'],
+			'Re: Hola',
+			'Borrador válido'
+		);
+		$repo = new SalesMessageRepository();
+		$row = $repo->findById(
+			(int)$draft['sales_message_id']
+		);
+		$this->service()->approveMessage(
+			(int)$draft['sales_message_id'],
+			1,
+			(string)$row['updated_at']
+		);
+		$row = $repo->findById(
+			(int)$draft['sales_message_id']
+		);
+		// Caller-supplied different recipient: refused.
+		$this->assertFalse($repo->claimForSend(
+			(int)$draft['sales_message_id'],
+			'token-mismatch',
+			(string)$row['updated_at'],
+			null,
+			null,
+			null,
+			null,
+			'other@example.com'
+		));
+		// Unknown message lookup: fail closed.
+		$this->assertFalse($repo->claimForSend(
+			999999,
+			'token-missing',
+			(string)$row['updated_at']
+		));
+		// Omitted recipient uses the persisted snapshot.
+		$this->assertTrue($repo->claimForSend(
+			(int)$draft['sales_message_id'],
+			'token-ok',
+			(string)$row['updated_at']
+		));
+		$repo->releaseSendLock(
+			(int)$draft['sales_message_id']
+		);
+	}
+
+	public function testLegacyDraftWithoutSnapshotBlockedEverywhere(): void
+	{
+		$seed = $this->seed();
+		$draftId = (int)$this->scalar(
+			"INSERT INTO sales_messages
+				(conversation_id, direction, sender_type,
+				 subject, message, status,
+				 source_inbound_message_id,
+				 reply_generation_method)
+			 VALUES ($1, 'OUTBOUND', 'USER', 'Re: Hola',
+				 'Borrador legacy', 'PENDING_APPROVAL',
+				 $2, 'MANUAL')
+			 RETURNING sales_message_id",
+			[$seed['conversation'], $seed['source']]
+		);
+		$repo = new SalesMessageRepository();
+		$this->assertNull(
+			$repo->recipientEmailForMessage($draftId)
+		);
+		$row = $repo->findById($draftId);
+		try {
+			$this->service()->approveMessage(
+				$draftId,
+				1,
+				(string)$row['updated_at']
+			);
+			$this->fail('Legacy draft must not approve');
+		} catch (\Throwable $e) {
+			$this->assertStringContainsString(
+				'no exact recipient snapshot',
+				$e->getMessage()
+			);
+		}
+		$this->assertFalse($repo->claimForSend(
+			$draftId,
+			'token-legacy',
+			(string)$row['updated_at'],
+			null,
+			null,
+			null,
+			null,
+			(string)$seed['email']
+		));
+	}
+
+	public function testClassificationChangeAfterDraftBlocksApproveAndClaim(): void
+	{
+		$seed = $this->seed();
+		$this->insertEvent($seed, 1, 'COMMERCIAL_REPLY');
+		$draft = $this->service()->createManualReplyDraft(
+			(int)$seed['conversation'],
+			(int)$seed['source'],
+			'Re: Hola',
+			'Borrador válido'
+		);
+		$repo = new SalesMessageRepository();
+		$row = $repo->findById(
+			(int)$draft['sales_message_id']
+		);
+		$this->query(
+			"UPDATE sales_inbound_events
+			 SET classification = 'OPT_OUT'
+			 WHERE sales_message_id = $1",
+			[$seed['source']]
+		);
+		try {
+			$this->service()->approveMessage(
+				(int)$draft['sales_message_id'],
+				1,
+				(string)$row['updated_at']
+			);
+			$this->fail('Approve must block');
+		} catch (\Throwable $e) {
+			$this->assertStringContainsString(
+				'OPT_OUT',
+				$e->getMessage()
+			);
+		}
+		$this->assertFalse($repo->claimForSend(
+			(int)$draft['sales_message_id'],
+			'token-class',
+			(string)$row['updated_at'],
+			null,
+			null,
+			null,
+			null,
+			(string)$seed['email']
+		));
+	}
+
+	public function testManualDuringSlowAiWinsAndDiscardedNotRecreated(): void
+	{
+		$seed = $this->seed();
+		$service = $this->service();
+		$manualId = null;
+		$ai = $this->createMock(AiSalesAgentClient::class);
+		$ai->method('generateReply')
+			->willReturnCallback(
+				function () use (
+					$service,
+					$seed,
+					&$manualId
+				): array {
+					// Operator creates a manual draft
+					// while the provider call runs.
+					$manual = $service
+						->createManualReplyDraft(
+							(int)$seed['conversation'],
+							(int)$seed['source'],
+							'Re: Hola',
+							'Manual concurrente'
+						);
+					$manualId = (int)$manual
+						['sales_message_id'];
+					return [
+						'subject' => 'Re: Hola',
+						'message' => 'Respuesta IA',
+						'model' => 'test-model',
+					];
+				}
+			);
+		$result = $this->service($ai)->generateAiDraft(
+			(int)$seed['conversation'],
+			(int)$seed['source']
+		);
+		$this->assertSame($manualId, $result['sales_message_id']);
+		$this->assertFalse($result['created']);
+		$this->assertSame(
+			'Manual concurrente',
+			(string)$this->scalar(
+				'SELECT message FROM sales_messages
+				 WHERE sales_message_id = $1',
+				[$manualId]
+			)
+		);
+		$this->assertSame(
+			1,
+			(int)$this->scalar(
+				'SELECT COUNT(*) FROM sales_messages
+				 WHERE source_inbound_message_id = $1
+				   AND status <> \'DISCARDED\'',
+				[$seed['source']]
+			)
+		);
+
+		// Created and discarded during AI: the stale AI
+		// job must not recreate operator-discarded work.
+		$this->setUp();
+		$seed = $this->seed();
+		$service = $this->service();
+		$repo = new SalesMessageRepository();
+		$ai = $this->createMock(AiSalesAgentClient::class);
+		$ai->method('generateReply')
+			->willReturnCallback(
+				function () use (
+					$service,
+					$seed,
+					$repo
+				): array {
+					$manual = $service
+						->createManualReplyDraft(
+							(int)$seed['conversation'],
+							(int)$seed['source'],
+							'Re: Hola',
+							'Manual descartado'
+						);
+					$row = $repo->findById(
+						(int)$manual['sales_message_id']
+					);
+					$repo->discardDraft(
+						(int)$manual['sales_message_id'],
+						(string)$row['updated_at']
+					);
+					return [
+						'subject' => 'Re: Hola',
+						'message' => 'Respuesta IA',
+						'model' => 'test-model',
+					];
+				}
+			);
+		try {
+			$this->service($ai)->generateAiDraft(
+				(int)$seed['conversation'],
+				(int)$seed['source']
+			);
+			$this->fail('Discarded must not be recreated');
+		} catch (\Throwable $e) {
+			$this->assertStringContainsString(
+				'draft_discarded',
+				$e->getMessage()
+			);
+		}
+		$this->assertSame(
+			0,
+			(int)$this->scalar(
+				'SELECT COUNT(*) FROM sales_messages
+				 WHERE source_inbound_message_id = $1
+				   AND status <> \'DISCARDED\'',
+				[$seed['source']]
+			)
+		);
+	}
+
+	public function testClosedAndDoNotContactBlockClaim(): void
+	{
+		$seed = $this->seed();
+		$draft = $this->service()->createManualReplyDraft(
+			(int)$seed['conversation'],
+			(int)$seed['source'],
+			'Re: Hola',
+			'Borrador válido'
+		);
+		$repo = new SalesMessageRepository();
+		$row = $repo->findById(
+			(int)$draft['sales_message_id']
+		);
+		$this->service()->approveMessage(
+			(int)$draft['sales_message_id'],
+			1,
+			(string)$row['updated_at']
+		);
+		$row = $repo->findById(
+			(int)$draft['sales_message_id']
+		);
+		$this->query(
+			"UPDATE sales_conversations
+			 SET status = 'CLOSED'
+			 WHERE conversation_id = $1",
+			[$seed['conversation']]
+		);
+		$this->assertFalse($repo->claimForSend(
+			(int)$draft['sales_message_id'],
+			'token-closed',
+			(string)$row['updated_at'],
+			null,
+			null,
+			null,
+			null,
+			(string)$seed['email']
+		));
+		$this->query(
+			"UPDATE sales_conversations
+			 SET status = 'OPEN'
+			 WHERE conversation_id = $1",
+			[$seed['conversation']]
+		);
+		$this->query(
+			'UPDATE sales_contacts
+			 SET do_not_contact = TRUE
+			 WHERE sales_contact_id = $1',
+			[$seed['contact']]
+		);
+		$this->assertFalse($repo->claimForSend(
+			(int)$draft['sales_message_id'],
+			'token-dnc',
+			(string)$row['updated_at'],
+			null,
+			null,
+			null,
+			null,
+			(string)$seed['email']
+		));
+	}
+
+	public function testDirectClaimLegacyOptOutBlocked(): void
+	{
+		$seed = $this->seed();
+		$this->query(
+			"UPDATE sales_messages
+			 SET message = 'Please unsubscribe me.'
+			 WHERE sales_message_id = $1",
+			[$seed['source']]
+		);
+		$draftId = (int)$this->scalar(
+			"INSERT INTO sales_messages
+				(conversation_id, direction, sender_type,
+				 subject, message, status, approved,
+				 source_inbound_message_id,
+				 reply_generation_method,
+				 reply_recipient_contact_id,
+				 reply_recipient_email)
+			 VALUES ($1, 'OUTBOUND', 'USER', 'Re: Hola',
+				 'Borrador', 'APPROVED', TRUE, $2,
+				 'MANUAL', $3, $4)
+			 RETURNING sales_message_id",
+			[
+				$seed['conversation'],
+				$seed['source'],
+				$seed['contact'],
+				$seed['email'],
+			]
+		);
+		$repo = new SalesMessageRepository();
+		$row = $repo->findById($draftId);
+		$this->assertFalse($repo->claimForSend(
+			$draftId,
+			'token-legacy-optout',
+			(string)$row['updated_at'],
+			null,
+			null,
+			null,
+			null,
+			(string)$seed['email']
+		));
+	}
+
 	public function testMigration010Shape(): void
 	{
 		$sql = file_get_contents(
@@ -495,6 +1073,14 @@ final class SalesManualRepliesPostgresTest
 		$this->assertNotFalse($sql);
 		$this->assertStringContainsString(
 			'reply_generation_method',
+			$sql
+		);
+		$this->assertStringContainsString(
+			'reply_recipient_contact_id',
+			$sql
+		);
+		$this->assertStringContainsString(
+			'reply_recipient_email',
 			$sql
 		);
 		$this->assertStringContainsString(

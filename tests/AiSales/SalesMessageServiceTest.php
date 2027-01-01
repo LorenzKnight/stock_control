@@ -36,7 +36,10 @@ final class SalesMessageServiceTest extends TestCase
 					"2026-10-01 09:00:00",
 				"updated_at" =>
 					"2026-10-01 10:00:00",
-				"source_inbound_message_id" => 9
+				"source_inbound_message_id" => 9,
+				"reply_recipient_contact_id" => 40,
+				"reply_recipient_email" =>
+					"anna@example.com"
 			],
 			$overrides
 		);
@@ -717,20 +720,40 @@ final class SalesMessageServiceTest extends TestCase
 				SalesLeadRepository::class
 			);
 
-		$messageRepository
-			->expects($this->once())
-			->method('findById')
-			->with(10)
-			->willReturn(
-				$this->validMessage([
-					"status" =>
-						"PENDING_APPROVAL",
-					"direction" =>
-						"OUTBOUND",
-					"approved" =>
-						false
-				])
+		$contactRepository =
+			$this->createMock(
+				SalesContactRepository::class
 			);
+
+		$contactRepository
+			->method('findById')
+			->willReturn($this->validContact());
+
+		$messageRepository
+			->method('findById')
+			->willReturnMap([
+				[10, $this->validMessage([
+					"status" => "PENDING_APPROVAL",
+					"direction" => "OUTBOUND",
+					"approved" => false,
+				])],
+				[9, [
+					"sales_message_id" => 9,
+					"conversation_id" => 20,
+					"direction" => "INBOUND",
+					"status" => "RECEIVED",
+					"subject" => "Re: Hola",
+					"message" => "Me interesa, gracias.",
+				]],
+			]);
+
+		$conversationRepository
+			->method('findById')
+			->willReturn($this->validConversation());
+
+		$leadRepository
+			->method('findById')
+			->willReturn($this->validLead());
 
 		$messageRepository
 			->expects($this->once())
@@ -744,7 +767,9 @@ final class SalesMessageServiceTest extends TestCase
 			new SalesMessageService(
 				$messageRepository,
 				$conversationRepository,
-				$leadRepository
+				$leadRepository,
+				null,
+				$contactRepository
 			);
 		$service->setSuppressionProvider(
 			static fn () => []
@@ -1360,6 +1385,8 @@ final class SalesMessageServiceTest extends TestCase
 					'direction' => 'INBOUND',
 					'status' => 'RECEIVED',
 					'provider_message_id' => '<in@example.com>',
+					'subject' => 'Re: Hola',
+					'message' => 'Me interesa, gracias.',
 				]],
 			]);
 
@@ -1378,7 +1405,7 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 		$contactRepository
-			->expects($this->once())
+			->expects($this->atLeastOnce())
 			->method('findById')
 			->with(40)
 			->willReturn(
@@ -1529,6 +1556,8 @@ final class SalesMessageServiceTest extends TestCase
 					'direction' => 'INBOUND',
 					'status' => 'RECEIVED',
 					'provider_message_id' => '<in@example.com>',
+					'subject' => 'Re: Hola',
+					'message' => 'Me interesa, gracias.',
 				] : $this->validMessage()
 			);
 
@@ -2926,11 +2955,11 @@ final class SalesMessageServiceTest extends TestCase
 
 
 		$messageRepository
-			->method('acquireAiDraftLock')
+			->expects($this->never())->method('acquireAiDraftLock')
 			->willReturn(true);
 
 		$messageRepository
-			->expects($this->once())
+			->expects($this->never())
 			->method('releaseAiDraftLock')
 			->with(20);
 
@@ -3058,11 +3087,11 @@ final class SalesMessageServiceTest extends TestCase
 
 
 		$messageRepository
-			->method('acquireAiDraftLock')
+			->expects($this->never())->method('acquireAiDraftLock')
 			->willReturn(true);
 
 		$messageRepository
-			->expects($this->once())
+			->expects($this->never())
 			->method('releaseAiDraftLock')
 			->with(20);
 
@@ -3174,7 +3203,7 @@ final class SalesMessageServiceTest extends TestCase
 			->with(20);
 
 		$conversationRepository
-			->expects($this->once())
+			->expects($this->atLeastOnce())
 			->method('findById')
 			->with(20)
 			->willReturn(
@@ -3182,7 +3211,7 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 		$leadRepository
-			->expects($this->once())
+			->expects($this->atLeastOnce())
 			->method('findById')
 			->with(30)
 			->willReturn(
@@ -3192,7 +3221,7 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 		$companyRepository
-			->expects($this->once())
+			->expects($this->atLeastOnce())
 			->method('findById')
 			->with(50)
 			->willReturn(
@@ -3200,7 +3229,7 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 		$contactRepository
-			->expects($this->once())
+			->expects($this->atLeastOnce())
 			->method('findById')
 			->with(40)
 			->willReturn(
@@ -3522,11 +3551,11 @@ final class SalesMessageServiceTest extends TestCase
 
 
 		$messageRepository
-			->method('acquireAiDraftLock')
+			->expects($this->never())->method('acquireAiDraftLock')
 			->willReturn(true);
 
 		$messageRepository
-			->expects($this->once())
+			->expects($this->never())
 			->method('releaseAiDraftLock')
 			->with(20);
 
@@ -3615,7 +3644,7 @@ final class SalesMessageServiceTest extends TestCase
 	}
 
 
-	public function testGenerateAiDraftReleaseFailureAfterSuccessSurfacesErrorAndKeepsDraft(): void
+	public function testGenerateAiDraftReleaseFailureAfterSuccessKeepsDraftAndReturnsIt(): void
 	{
 		$messageRepository =
 			$this->createMock(
@@ -3663,7 +3692,7 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 		$conversationRepository
-			->expects($this->once())
+			->expects($this->atLeastOnce())
 			->method('findById')
 			->with(20)
 			->willReturn(
@@ -3671,7 +3700,7 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 		$leadRepository
-			->expects($this->once())
+			->expects($this->atLeastOnce())
 			->method('findById')
 			->with(30)
 			->willReturn(
@@ -3681,7 +3710,7 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 		$companyRepository
-			->expects($this->once())
+			->expects($this->atLeastOnce())
 			->method('findById')
 			->with(50)
 			->willReturn(
@@ -3689,7 +3718,7 @@ final class SalesMessageServiceTest extends TestCase
 			);
 
 		$contactRepository
-			->expects($this->once())
+			->expects($this->atLeastOnce())
 			->method('findById')
 			->with(40)
 			->willReturn(
@@ -3940,57 +3969,42 @@ final class SalesMessageServiceTest extends TestCase
 		);
 
 
-		// The draft is persisted (createAiDraft expectation above)
-		// before the lock release fails; the release error is
-		// surfaced to the caller instead of a success result.
-		$this->expectException(
-			RuntimeException::class
-		);
-
-		$this->expectExceptionMessage(
-			"Could not release AI draft lock."
-		);
-
-
-		$service->generateAiDraft(
-			20
-		);
+		// The draft is persisted before the lock release
+		// fails; success is returned and the release
+		// failure is only logged.
+		$result = $service->generateAiDraft(20);
+		$this->assertTrue($result["created"]);
 	}
 
 
-	public function testGenerateAiDraftRejectsWhenLockIsOccupied(): void
+	public function testGenerateAiDraftFinalizationLockConflictIsRetryable(): void
 	{
-		$messageRepository =
-			$this->createMock(
-				SalesMessageRepository::class
-			);
+		[$service, $messageRepository, $aiSalesAgentClient]
+			= $this->aiDraftMocks();
 
-		$conversationRepository =
-			$this->createMock(
-				SalesConversationRepository::class
-			);
+		$messageRepository
+			->method('findByConversationId')
+			->willReturn([
+				"success" => true,
+				"data" => [
+					$this->inboundMessage(
+						1,
+						"Could you send pricing information?"
+					),
+				],
+			]);
 
-		$leadRepository =
-			$this->createMock(
-				SalesLeadRepository::class
-			);
+		$aiSalesAgentClient
+			->expects($this->once())
+			->method('generateReply')
+			->willReturn([
+				"subject" => "Re: Pricing",
+				"message" => "Draft answer.",
+				"model" => "test-model",
+			]);
 
-		$companyRepository =
-			$this->createMock(
-				SalesCompanyRepository::class
-			);
-
-		$contactRepository =
-			$this->createMock(
-				SalesContactRepository::class
-			);
-
-		$aiSalesAgentClient =
-			$this->createMock(
-				AiSalesAgentClient::class
-			);
-
-
+		// The provider call runs without the draft lock; only
+		// the short finalization section can conflict.
 		$messageRepository
 			->expects($this->once())
 			->method('acquireAiDraftLock')
@@ -4005,45 +4019,18 @@ final class SalesMessageServiceTest extends TestCase
 			->expects($this->never())
 			->method('createAiDraft');
 
-		$conversationRepository
-			->expects($this->never())
-			->method('findById');
-
-		$aiSalesAgentClient
-			->expects($this->never())
-			->method('generateReply');
-
-
-		$service =
-			new SalesMessageService(
-				$messageRepository,
-				$conversationRepository,
-				$leadRepository,
-				$companyRepository,
-				$contactRepository,
-				$aiSalesAgentClient
+		try {
+			$service->generateAiDraft(20);
+			$this->fail("Expected lock conflict.");
+		} catch (\App\AiSales\DraftGenerationLockConflictException $e) {
+			$this->assertStringContainsString(
+				"retry in a few seconds",
+				$e->getMessage()
 			);
-		$service->setSuppressionProvider(
-			static fn () => []
-		);
-
-
-		$this->expectException(
-			RuntimeException::class
-		);
-
-		$this->expectExceptionMessage(
-			"AI draft generation is already running for this conversation."
-		);
-
-
-		$service->generateAiDraft(
-			20
-		);
+		}
 	}
 
-
-	public function testGenerateAiDraftReleaseFailureDoesNotMaskAgentException(): void
+	public function testGenerateAiDraftAgentFailureAcquiresNoDraftLock(): void
 	{
 		$messageRepository =
 			$this->createMock(
@@ -4077,18 +4064,12 @@ final class SalesMessageServiceTest extends TestCase
 
 
 		$messageRepository
-			->method('acquireAiDraftLock')
-			->willReturn(true);
+			->expects($this->never())
+			->method('acquireAiDraftLock');
 
 		$messageRepository
-			->expects($this->once())
-			->method('releaseAiDraftLock')
-			->with(20)
-			->willThrowException(
-				new RuntimeException(
-					"Could not release AI draft lock."
-				)
-			);
+			->expects($this->never())
+			->method('releaseAiDraftLock');
 
 		$conversationRepository
 			->method('findById')
@@ -4383,11 +4364,11 @@ final class SalesMessageServiceTest extends TestCase
 		] = $this->aiDraftMocks();
 
 		$messageRepository
-			->method('acquireAiDraftLock')
+			->expects($this->never())->method('acquireAiDraftLock')
 			->willReturn(true);
 
 		$messageRepository
-			->expects($this->once())
+			->expects($this->never())
 			->method('releaseAiDraftLock')
 			->with(20);
 
@@ -4435,11 +4416,11 @@ final class SalesMessageServiceTest extends TestCase
 		] = $this->aiDraftMocks();
 
 		$messageRepository
-			->method('acquireAiDraftLock')
+			->expects($this->never())->method('acquireAiDraftLock')
 			->willReturn(true);
 
 		$messageRepository
-			->expects($this->once())
+			->expects($this->never())
 			->method('releaseAiDraftLock')
 			->with(20);
 
@@ -4496,11 +4477,11 @@ final class SalesMessageServiceTest extends TestCase
 		] = $this->aiDraftMocks();
 
 		$messageRepository
-			->method('acquireAiDraftLock')
+			->expects($this->never())->method('acquireAiDraftLock')
 			->willReturn(true);
 
 		$messageRepository
-			->expects($this->once())
+			->expects($this->never())
 			->method('releaseAiDraftLock')
 			->with(20);
 
@@ -4580,11 +4561,11 @@ final class SalesMessageServiceTest extends TestCase
 		] = $this->aiDraftMocks();
 
 		$messageRepository
-			->method('acquireAiDraftLock')
+			->expects($this->never())->method('acquireAiDraftLock')
 			->willReturn(true);
 
 		$messageRepository
-			->expects($this->once())
+			->expects($this->never())
 			->method('releaseAiDraftLock')
 			->with(20);
 
@@ -4856,11 +4837,11 @@ final class SalesMessageServiceTest extends TestCase
 		] = $this->aiDraftMocks();
 
 		$messageRepository
-			->method('acquireAiDraftLock')
+			->expects($this->never())->method('acquireAiDraftLock')
 			->willReturn(true);
 
 		$messageRepository
-			->expects($this->once())
+			->expects($this->never())
 			->method('releaseAiDraftLock')
 			->with(20);
 
@@ -5091,7 +5072,7 @@ final class SalesMessageServiceTest extends TestCase
 
 
 		$contactRepository
-			->expects($this->once())
+			->expects($this->atLeastOnce())
 			->method('findById')
 			->with(40)
 			->willReturn(

@@ -55,6 +55,8 @@ class SalesMessageRepository
 				"reply_generation_method",
 				"reply_template_key",
 				"reply_language",
+				"reply_recipient_contact_id",
+				"reply_recipient_email",
 				"approved",
 				"approved_by_user_id",
 				"approved_at",
@@ -63,6 +65,8 @@ class SalesMessageRepository
 				"reply_generation_method",
 				"reply_template_key",
 				"reply_language",
+				"reply_recipient_contact_id",
+				"reply_recipient_email",
 				"outreach_kind",
 				"outreach_snapshot",
 				"outreach_claim_refs",
@@ -185,6 +189,8 @@ class SalesMessageRepository
 				"reply_generation_method",
 				"reply_template_key",
 				"reply_language",
+				"reply_recipient_contact_id",
+				"reply_recipient_email",
 				"outreach_kind",
 				"outreach_snapshot",
 				"outreach_claim_refs",
@@ -328,6 +334,32 @@ class SalesMessageRepository
 				// Recipient identity must not have changed
 				// between derivation and lock acquisition.
 				if ($this->recipientEmailForMessage($salesMessageId) !== $replyRecipientEmail) {
+					throw new \RuntimeException('OUTREACH_STALE: recipient_changed');
+				}
+				// Exact identity: snapshot contact/email must
+				// still be the conversation contact. A contact
+				// email change after draft creation blocks
+				// approval instead of redirecting the draft.
+				$identity = pg_query_params($conn,
+					"SELECT 1 FROM sales_messages m
+					 JOIN sales_conversations conv
+					   ON conv.conversation_id = m.conversation_id
+					 JOIN sales_contacts c
+					   ON c.sales_contact_id = conv.sales_contact_id
+					 WHERE m.sales_message_id = $1
+					   AND m.reply_recipient_contact_id IS NOT NULL
+					   AND m.reply_recipient_contact_id =
+					       conv.sales_contact_id
+					   AND lower(trim(m.reply_recipient_email)) = $2
+					   AND lower(trim(c.email)) = $2
+					   AND COALESCE(c.do_not_contact, FALSE) = FALSE
+					   AND upper(COALESCE(conv.status, 'OPEN'))
+					       <> 'CLOSED'",
+					[$salesMessageId, $replyRecipientEmail]);
+				if ($identity === false) {
+					throw new \RuntimeException('OUTREACH_STALE: suppression_unverifiable');
+				}
+				if (pg_num_rows($identity) !== 1) {
 					throw new \RuntimeException('OUTREACH_STALE: recipient_changed');
 				}
 			}
@@ -777,6 +809,8 @@ class SalesMessageRepository
 			        source_inbound_message_id, ai_model,
 			        reply_generation_method,
 			        reply_template_key, reply_language,
+			        reply_recipient_contact_id,
+			        reply_recipient_email,
 			        subject, message, created_at, updated_at
 			 FROM sales_messages
 			 WHERE source_inbound_message_id = $1
@@ -798,12 +832,18 @@ class SalesMessageRepository
 	public function inboundClassificationForMessage(
 		int $salesMessageId
 	): ?array {
+		// Canonical event: the earliest non-duplicate
+		// association wins. A later duplicate delivery
+		// must never override the classification (or
+		// pending review) of the original event.
 		$result = pg_query_params(
 			$this->connection(),
-			"SELECT classification, review_status
+			"SELECT classification, review_status,
+			        processing_status, match_status
 			 FROM sales_inbound_events
 			 WHERE sales_message_id = $1
-			 ORDER BY sales_inbound_event_id DESC
+			 ORDER BY (processing_status = 'DUPLICATE') ASC,
+			          sales_inbound_event_id ASC
 			 LIMIT 1",
 			[$salesMessageId]
 		);
@@ -816,17 +856,30 @@ class SalesMessageRepository
 		return $row === false ? null : $row;
 	}
 
-	/** Exact reply recipient email for a draft, or null. */
+	/**
+	 * Exact reply recipient email bound to a draft, or
+	 * null. Reply drafts (source inbound set) resolve
+	 * only from their persisted recipient snapshot:
+	 * legacy drafts without a snapshot fail closed
+	 * (null) instead of inheriting whatever contact the
+	 * conversation points at today. Non-reply messages
+	 * keep the exact conversation-contact derivation.
+	 */
 	public function recipientEmailForMessage(
 		int $salesMessageId
 	): ?string {
 		$result = pg_query_params(
 			$this->connection(),
-			"SELECT lower(trim(c.email)) AS email
+			"SELECT m.source_inbound_message_id,
+			        lower(trim(COALESCE(
+			            m.reply_recipient_email, '')))
+			            AS snapshot_email,
+			        lower(trim(COALESCE(c.email, '')))
+			            AS contact_email
 			 FROM sales_messages m
 			 JOIN sales_conversations conv
 			   ON conv.conversation_id = m.conversation_id
-			 JOIN sales_contacts c
+			 LEFT JOIN sales_contacts c
 			   ON c.sales_contact_id =
 			      conv.sales_contact_id
 			 WHERE m.sales_message_id = $1",
@@ -840,8 +893,31 @@ class SalesMessageRepository
 		if (pg_num_rows($result) !== 1) {
 			return null;
 		}
-		$email = trim((string)pg_fetch_result($result, 0, 0));
+		$row = pg_fetch_assoc($result) ?: [];
+		$email = ($row['source_inbound_message_id'] ?? null)
+			!== null
+			? trim((string)($row['snapshot_email'] ?? ''))
+			: trim((string)($row['contact_email'] ?? ''));
 		return $email === '' ? null : $email;
+	}
+
+	/** Highest draft id ever created for a source, or 0. */
+	public function maxDraftIdForSource(
+		int $sourceInboundMessageId
+	): int {
+		$result = pg_query_params(
+			$this->connection(),
+			"SELECT COALESCE(MAX(sales_message_id), 0)
+			 FROM sales_messages
+			 WHERE source_inbound_message_id = $1",
+			[$sourceInboundMessageId]
+		);
+		if ($result === false) {
+			throw new \RuntimeException(
+				'Could not read reply draft fence.'
+			);
+		}
+		return (int)pg_fetch_result($result, 0, 0);
 	}
 
 	public function acquireAiDraftLock(
@@ -978,20 +1054,33 @@ class SalesMessageRepository
 
 		self::$heldSendLocks[$salesMessageId] = $conn;
 		$recipientEmail = $recipientEmail !== null ? mb_strtolower(trim($recipientEmail)) : null;
-		if ($recipientEmail === null || $recipientEmail === '') {
-			// Fail closed for reply drafts even when a caller
-			// omits the recipient: derive the exact
-			// conversation recipient so suppression/hold
-			// checks below always run.
-			$src = pg_query_params($conn, 'SELECT source_inbound_message_id FROM sales_messages WHERE sales_message_id = $1', [$salesMessageId]);
-			if ($src !== false && pg_num_rows($src) === 1
-				&& pg_fetch_result($src, 0, 0) !== null) {
-				$recipientEmail = $this->recipientEmailForMessage($salesMessageId);
-				if ($recipientEmail === null) {
-					$this->releaseSendLock($salesMessageId);
-					return false;
-				}
+		// Fail closed on any source/snapshot lookup
+		// failure: a reply draft must never proceed to
+		// claim without exact recipient validation, and
+		// a caller-supplied recipient that differs from
+		// the persisted snapshot is rejected outright.
+		$src = pg_query_params($conn,
+			'SELECT source_inbound_message_id,'
+			. ' lower(trim(COALESCE(reply_recipient_email, \'\')))'
+			. ' FROM sales_messages WHERE sales_message_id = $1',
+			[$salesMessageId]);
+		if ($src === false || pg_num_rows($src) !== 1) {
+			$this->releaseSendLock($salesMessageId);
+			return false;
+		}
+		$isReply = pg_fetch_result($src, 0, 0) !== null;
+		if ($isReply) {
+			$snapshotEmail = trim((string)pg_fetch_result($src, 0, 1));
+			if ($snapshotEmail === ''
+				|| ($recipientEmail !== null
+					&& $recipientEmail !== ''
+					&& $recipientEmail !== $snapshotEmail)) {
+				$this->releaseSendLock($salesMessageId);
+				return false;
 			}
+			$recipientEmail = $snapshotEmail;
+		} elseif ($recipientEmail === null || $recipientEmail === '') {
+			$recipientEmail = $this->recipientEmailForMessage($salesMessageId);
 		}
 		if ($recipientEmail !== null && $recipientEmail !== '') {
 			// Global lock order 6954 -> 6958 -> 6955:
@@ -1071,6 +1160,109 @@ class SalesMessageRepository
 				// between this check and SMTP.
 				$supp = pg_query_params($conn, "SELECT 1 FROM sales_contact_suppressions WHERE lower(email)=$1 UNION ALL SELECT 1 FROM sales_communication_holds WHERE lower(email)=$1 AND status='ACTIVE'", [$recipientEmail]);
 				if ($supp === false || pg_num_rows($supp) > 0) { pg_query($conn,'ROLLBACK'); $transactionStarted=false; return false; }
+			}
+			if ($isReply) {
+				// Final exact-identity + classification gate
+				// under 6954 -> 6958 -> 6955: snapshot still
+				// equals the conversation contact, contact
+				// is not do-not-contact, conversation is not
+				// closed, and the canonical inbound event
+				// (earliest non-duplicate) is not classified
+				// non-commercial or pending review. Lookup
+				// failure fails closed.
+				$gate = pg_query_params($conn,
+					"SELECT 1 FROM sales_messages m
+					 JOIN sales_conversations conv
+					   ON conv.conversation_id = m.conversation_id
+					 JOIN sales_contacts c
+					   ON c.sales_contact_id = conv.sales_contact_id
+					 WHERE m.sales_message_id = $1
+					   AND m.reply_recipient_contact_id =
+					       conv.sales_contact_id
+					   AND lower(trim(m.reply_recipient_email)) = $2
+					   AND lower(trim(c.email)) = $2
+					   AND COALESCE(c.do_not_contact, FALSE) = FALSE
+					   AND upper(COALESCE(conv.status, 'OPEN'))
+					       <> 'CLOSED'
+					   AND NOT EXISTS (
+					       SELECT 1 FROM (
+					           SELECT classification, review_status
+					           FROM sales_inbound_events e
+					           WHERE e.sales_message_id =
+					               m.source_inbound_message_id
+					           ORDER BY
+					             (e.processing_status = 'DUPLICATE') ASC,
+					             e.sales_inbound_event_id ASC
+					           LIMIT 1
+					       ) canon
+					       WHERE canon.review_status = 'PENDING_REVIEW'
+					          OR (canon.classification IS NOT NULL
+					              AND canon.classification
+					                  <> 'COMMERCIAL_REPLY')
+					   )",
+					[$salesMessageId, $recipientEmail]);
+				if ($gate === false || pg_num_rows($gate) !== 1) {
+					pg_query($conn, 'ROLLBACK');
+					$transactionStarted = false;
+					return false;
+				}
+				// Legacy source without a persisted
+				// classification is classified from its
+				// actual content at claim time too, so a
+				// direct claim cannot bypass the service
+				// gate for opt-out/auto/OOO/bounce text.
+				$legacy = pg_query_params($conn,
+					"SELECT src.subject, src.message,
+					        canon.classification
+					 FROM sales_messages m
+					 JOIN sales_messages src
+					   ON src.sales_message_id =
+					      m.source_inbound_message_id
+					 LEFT JOIN LATERAL (
+					     SELECT classification
+					     FROM sales_inbound_events e
+					     WHERE e.sales_message_id =
+					         m.source_inbound_message_id
+					     ORDER BY
+					       (e.processing_status =
+					          'DUPLICATE') ASC,
+					       e.sales_inbound_event_id ASC
+					     LIMIT 1
+					 ) canon ON TRUE
+					 WHERE m.sales_message_id = $1",
+					[$salesMessageId]);
+				if ($legacy === false
+					|| pg_num_rows($legacy) !== 1) {
+					pg_query($conn, 'ROLLBACK');
+					$transactionStarted = false;
+					return false;
+				}
+				$legacyRow = pg_fetch_assoc($legacy);
+				$classification = trim((string)(
+					$legacyRow['classification'] ?? ''
+				));
+				if ($classification === '') {
+					$classification =
+						(new SalesInboundClassifier())
+							->classify([
+								'subject' => (string)(
+									$legacyRow['subject']
+										?? ''
+								),
+								'body_text' => (string)(
+									$legacyRow['message']
+										?? ''
+								),
+								'from_email' =>
+									$recipientEmail,
+							])['classification'];
+				}
+				if ($classification !==
+					SalesInboundClassifier::COMMERCIAL_REPLY) {
+					pg_query($conn, 'ROLLBACK');
+					$transactionStarted = false;
+					return false;
+				}
 			}
 			$result = pg_query_params(
 				$conn,

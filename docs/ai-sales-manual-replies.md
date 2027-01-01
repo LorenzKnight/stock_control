@@ -41,9 +41,15 @@ cannot create commercial reply drafts.
   message, enforced by a partial unique index
   (migration 010). Discarded drafts remain as history and
   a new manual/template/AI draft may then be created.
-- Manual, template and AI creation serialize on the same
-  per-conversation draft lock (6953); the unique index is
-  the database backstop.
+- The per-conversation draft lock (6953) is held only for
+  short creation/finalization sections, never during an
+  AI provider call, so a slow or unavailable provider
+  cannot block manual/template creation. AI persistence
+  is fenced: a manual draft created during generation
+  wins and is returned, a draft created and discarded
+  during generation is never recreated, and eligibility
+  is revalidated before persisting. The partial unique
+  index is the database backstop.
 - Editing a reply draft invalidates approval and marks
   the content operator-authored (`MANUAL`).
 - A newer inbound message makes older-source drafts stale;
@@ -53,17 +59,31 @@ cannot create commercial reply drafts.
 
 ## Safety
 
-Suppression and active communication holds are checked
-fail-closed at reply creation, editing, approval and final
-send claim, under the existing global lock order
-6954 → 6958 → 6955. Approval and send derive the exact
-conversation recipient for reply drafts even when a caller
-omits it. No automatic approval or sending anywhere.
+Suppression, active communication holds, do-not-contact,
+source classification (canonical earliest non-duplicate
+event; NULL/legacy content classified deterministically,
+only `COMMERCIAL_REPLY` proceeds), closed conversations
+and staleness are checked fail-closed at reply creation,
+editing, regeneration, approval and final send claim,
+under the existing global lock order 6954 → 6958 → 6955.
+
+Every reply draft binds an exact recipient snapshot
+(`reply_recipient_contact_id`, `reply_recipient_email`)
+at creation. Approval/sending compare the snapshot with
+the current conversation contact and fail closed on any
+change instead of redirecting the draft; a missing
+conversation contact never falls back to the lead
+primary. Legacy drafts without a snapshot (conversation
+had no contact at migration time) are blocked at
+edit/approval/send and must be discarded and recreated
+once the exact recipient is established. No automatic
+approval or sending anywhere.
 
 ## Migration 010
 
 Additive: `reply_generation_method`, `reply_template_key`,
-`reply_language` on `sales_messages` (unambiguous existing
+`reply_language`, `reply_recipient_contact_id` and
+`reply_recipient_email` on `sales_messages` (unambiguous existing
 AI/manual reply drafts backfilled, legacy unknown stays
 NULL) and the active-draft partial unique index replacing
 the previous all-status unique index. Canonical dump is

@@ -856,6 +856,10 @@ CREATE TABLE IF NOT EXISTS sales_messages (
 			reply_language IS NULL
 			OR reply_language IN ('es', 'en', 'sv')
 		),
+	reply_recipient_contact_id INTEGER NULL
+		REFERENCES sales_contacts(sales_contact_id)
+		ON DELETE SET NULL,
+	reply_recipient_email VARCHAR(320) NULL,
 	status VARCHAR(30) DEFAULT 'DRAFT', -- DRAFT | PENDING_APPROVAL | APPROVED | SENDING | SEND_UNCERTAIN | SENT | DELIVERED | RECEIVED | FAILED
 	ai_generated BOOLEAN DEFAULT FALSE,
 	ai_model VARCHAR(100) NULL,
