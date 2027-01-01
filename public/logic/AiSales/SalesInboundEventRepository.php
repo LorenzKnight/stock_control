@@ -1,0 +1,708 @@
+<?php
+
+namespace App\AiSales;
+
+/**
+ * Durable inbound event log and mailbox sync state
+ * (migration 008, Phase 5A-1).
+ *
+ * Guarantees:
+ * - One event per (mailbox, folder, uidvalidity, uid),
+ *   enforced by a UNIQUE constraint.
+ * - The UID cursor advances in the same transaction
+ *   that persists the event, so it can never skip an
+ *   unpersisted message and a database failure cannot
+ *   cause silent email loss.
+ * - Persisted PENDING/FAILED events are retried from
+ *   the event log; recovery never moves the IMAP
+ *   cursor backward.
+ * - Bootstrap is fail-closed: without a valid UIDNEXT
+ *   boundary no state is initialized or reset, so
+ *   historical mail can never be misclassified as
+ *   active. Cursor updates are scoped to the expected
+ *   UIDVALIDITY namespace; a stale namespace rolls
+ *   back the event persistence too.
+ *
+ * Lock ordering: the per-mailbox session advisory lock
+ * (namespace 6960) is acquired before any message-id
+ * lock and before the conversation lock (6955). No
+ * other flow acquires 6960, so it cannot cycle with
+ * the global 6954 -> 6958 -> 6955 order.
+ */
+class SalesInboundEventRepository
+{
+    public const SYNC_LOCK_NAMESPACE = 6960;
+
+    private function connection()
+    {
+        global $sql;
+
+        if (!$sql) {
+            $sql = \get_pg_connection();
+        }
+
+        if (!$sql) {
+            throw new \RuntimeException(
+                "PostgreSQL connection unavailable."
+            );
+        }
+
+        return $sql;
+    }
+
+    /**
+     * Try to acquire the per-mailbox sync session lock.
+     * Returns false when another worker already holds
+     * it; the caller must releaseSyncLock() in finally.
+     */
+    public function tryAcquireSyncLock(
+        string $mailboxKey,
+        string $folder
+    ): bool {
+        $result = pg_query_params(
+            $this->connection(),
+            "SELECT pg_try_advisory_lock($1, hashtext($2))",
+            [
+                self::SYNC_LOCK_NAMESPACE,
+                $mailboxKey . '|' . $folder
+            ]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not acquire mailbox sync lock."
+            );
+        }
+
+        return pg_fetch_result($result, 0, 0) === 't';
+    }
+
+    public function releaseSyncLock(
+        string $mailboxKey,
+        string $folder
+    ): void {
+        $result = pg_query_params(
+            $this->connection(),
+            "SELECT pg_advisory_unlock($1, hashtext($2))",
+            [
+                self::SYNC_LOCK_NAMESPACE,
+                $mailboxKey . '|' . $folder
+            ]
+        );
+
+        if (
+            $result === false
+            || pg_fetch_result($result, 0, 0) !== 't'
+        ) {
+            throw new \RuntimeException(
+                "Could not release mailbox sync lock."
+            );
+        }
+    }
+
+    public function getSyncState(
+        string $mailboxKey,
+        string $folder
+    ): ?array {
+        $result = pg_query_params(
+            $this->connection(),
+            "SELECT * FROM sales_mailbox_sync_state
+             WHERE mailbox_key = $1 AND folder = $2",
+            [$mailboxKey, $folder]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not retrieve mailbox sync state."
+            );
+        }
+
+        $row = pg_fetch_assoc($result);
+
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * Create the sync state on first synchronization, or
+     * reset it after a UIDVALIDITY change.
+     *
+     * Bootstrap semantics: $uidnext is the boundary
+     * observed now. Messages below it are historical
+     * (ingested durably, never replayed commercially);
+     * the active cursor starts at $uidnext - 1 so only
+     * messages arriving from now on are processed as
+     * new commercial replies.
+     */
+    public function initializeSyncState(
+        string $mailboxKey,
+        string $folder,
+        int $uidvalidity,
+        ?int $uidnext
+    ): array {
+        if ($uidvalidity <= 0) {
+            throw new SalesInboundSyncException(
+                'invalid_uidvalidity'
+            );
+        }
+
+        $existing = $this->getSyncState(
+            $mailboxKey,
+            $folder
+        );
+
+        $needsBootstrap = $existing === null
+            || ($existing['uidvalidity'] ?? null) === null
+            || (int)$existing['uidvalidity']
+                !== $uidvalidity
+            || ($existing['bootstrap_uidnext'] ?? null)
+                === null;
+
+        if (!$needsBootstrap) {
+            // Already bootstrapped under this namespace:
+            // keep cursors; UIDNEXT is not needed and a
+            // missing/invalid one must not reset them.
+            return $existing;
+        }
+
+        if ($uidnext === null || $uidnext <= 0) {
+            // Fail closed. Never fabricate a boundary
+            // (the previous default of 1 classified the
+            // whole historical mailbox as active). No
+            // state is created or reset here; the caller
+            // records the controlled diagnostic.
+            throw new SalesInboundSyncException(
+                'invalid_uidnext'
+            );
+        }
+
+        $boundary = $uidnext;
+
+        $result = pg_query_params(
+            $this->connection(),
+            "INSERT INTO sales_mailbox_sync_state
+                (mailbox_key, folder, uidvalidity,
+                 last_uid, bootstrap_uidnext,
+                 historical_last_uid)
+             VALUES ($1, $2, $3, $4, $5, 0)
+             ON CONFLICT (mailbox_key, folder)
+             DO UPDATE SET
+                uidvalidity = EXCLUDED.uidvalidity,
+                last_uid = EXCLUDED.last_uid,
+                bootstrap_uidnext =
+                    EXCLUDED.bootstrap_uidnext,
+                historical_last_uid = 0,
+                bootstrap_completed_at = NULL,
+                last_error = NULL,
+                updated_at = CURRENT_TIMESTAMP
+             WHERE sales_mailbox_sync_state.uidvalidity
+                    IS NULL
+                OR sales_mailbox_sync_state.uidvalidity
+                    <> EXCLUDED.uidvalidity
+                OR sales_mailbox_sync_state
+                        .bootstrap_uidnext IS NULL
+             RETURNING *",
+            [
+                $mailboxKey,
+                $folder,
+                $uidvalidity,
+                $boundary - 1,
+                $boundary
+            ]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not initialize mailbox sync state."
+            );
+        }
+
+        $row = pg_fetch_assoc($result);
+
+        if ($row !== false) {
+            return $row;
+        }
+
+        // Concurrent initialization under the same
+        // namespace won the race: keep its cursors, but
+        // only if it really completed bootstrap setup.
+        $existing = $this->getSyncState(
+            $mailboxKey,
+            $folder
+        );
+
+        if (
+            $existing === null
+            || (int)($existing['uidvalidity'] ?? 0)
+                !== $uidvalidity
+            || ($existing['bootstrap_uidnext'] ?? null)
+                === null
+        ) {
+            throw new SalesInboundSyncException(
+                'invalid_uidnext'
+            );
+        }
+
+        return $existing;
+    }
+
+    /**
+     * Persist one event and advance the given cursor in
+     * a single transaction. Idempotent on the UNIQUE
+     * mailbox message identity: a duplicate UID returns
+     * the existing event with created=false.
+     *
+     * @param string $cursorField last_uid|historical_last_uid
+     * @return array{event:array,created:bool}
+     */
+    public function persistEventAndAdvanceCursor(
+        array $event,
+        string $cursorField
+    ): array {
+        if (
+            !in_array(
+                $cursorField,
+                ['last_uid', 'historical_last_uid'],
+                true
+            )
+        ) {
+            throw new \InvalidArgumentException(
+                "Invalid cursor field."
+            );
+        }
+
+        if (
+            (int)($event['uidvalidity'] ?? 0) <= 0
+            || (int)($event['uid'] ?? 0) <= 0
+        ) {
+            throw new SalesInboundSyncException(
+                'invalid_uidvalidity'
+            );
+        }
+
+        $connection = $this->connection();
+
+        if (!pg_query($connection, "BEGIN")) {
+            throw new \RuntimeException(
+                "Could not begin transaction."
+            );
+        }
+
+        try {
+            // The event and the cursor belong to one
+            // UIDVALIDITY namespace. Lock the state row
+            // and reject a stale namespace before writing
+            // anything; the cursor UPDATE below repeats
+            // the condition so a namespace change can
+            // never be overwritten by this transaction.
+            $stateResult = pg_query_params(
+                $connection,
+                "SELECT uidvalidity
+                 FROM sales_mailbox_sync_state
+                 WHERE mailbox_key = $1 AND folder = $2
+                 FOR UPDATE",
+                [
+                    $event['mailbox_key'],
+                    $event['folder']
+                ]
+            );
+
+            if ($stateResult === false) {
+                throw new \RuntimeException(
+                    "Could not load mailbox sync state."
+                );
+            }
+
+            $stateRow = pg_fetch_assoc($stateResult);
+
+            if ($stateRow === false) {
+                throw new SalesInboundSyncException(
+                    'sync_state_missing'
+                );
+            }
+
+            if (
+                (int)($stateRow['uidvalidity'] ?? 0)
+                    !== (int)$event['uidvalidity']
+            ) {
+                throw new SalesInboundSyncException(
+                    'uidvalidity_changed'
+                );
+            }
+
+            $result = pg_query_params(
+                $connection,
+                "INSERT INTO sales_inbound_events
+                    (mailbox_key, folder, uidvalidity,
+                     uid, provider_message_id_normalized,
+                     from_email, to_email, subject,
+                     email_date_at, body_text, headers,
+                     processing_status, match_status,
+                     status_reason, conversation_id,
+                     sales_contact_id, sales_message_id)
+                 VALUES
+                    ($1, $2, $3, $4, $5, $6, $7, $8,
+                     $9, $10, $11::jsonb, $12, $13, $14,
+                     $15, $16, $17)
+                 ON CONFLICT
+                    (mailbox_key, folder, uidvalidity, uid)
+                 DO NOTHING
+                 RETURNING *",
+                [
+                    $event['mailbox_key'],
+                    $event['folder'],
+                    $event['uidvalidity'],
+                    $event['uid'],
+                    $event['provider_message_id_normalized']
+                        ?? null,
+                    $event['from_email'] ?? null,
+                    $event['to_email'] ?? null,
+                    $event['subject'] ?? null,
+                    $event['email_date_at'] ?? null,
+                    $event['body_text'] ?? null,
+                    json_encode(
+                        (object)($event['headers'] ?? []),
+                        JSON_UNESCAPED_SLASHES
+                    ),
+                    $event['processing_status'] ?? 'PENDING',
+                    $event['match_status']
+                        ?? 'NOT_EVALUATED',
+                    $event['status_reason'] ?? null,
+                    $event['conversation_id'] ?? null,
+                    $event['sales_contact_id'] ?? null,
+                    $event['sales_message_id'] ?? null
+                ]
+            );
+
+            if ($result === false) {
+                throw new \RuntimeException(
+                    "Could not persist inbound event."
+                );
+            }
+
+            $row = pg_fetch_assoc($result);
+            $created = $row !== false;
+
+            if (!$created) {
+                $existing = pg_query_params(
+                    $connection,
+                    "SELECT * FROM sales_inbound_events
+                     WHERE mailbox_key = $1
+                       AND folder = $2
+                       AND uidvalidity = $3
+                       AND uid = $4",
+                    [
+                        $event['mailbox_key'],
+                        $event['folder'],
+                        $event['uidvalidity'],
+                        $event['uid']
+                    ]
+                );
+
+                if ($existing === false) {
+                    throw new \RuntimeException(
+                        "Could not load existing inbound event."
+                    );
+                }
+
+                $row = pg_fetch_assoc($existing);
+
+                if ($row === false) {
+                    throw new \RuntimeException(
+                        "Inbound event conflict without row."
+                    );
+                }
+            }
+
+            $advance = pg_query_params(
+                $connection,
+                "UPDATE sales_mailbox_sync_state
+                 SET {$cursorField} = GREATEST(
+                        {$cursorField}, $3::bigint),
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE mailbox_key = $1 AND folder = $2
+                   AND uidvalidity = $4",
+                [
+                    $event['mailbox_key'],
+                    $event['folder'],
+                    $event['uid'],
+                    $event['uidvalidity']
+                ]
+            );
+
+            if ($advance === false) {
+                throw new \RuntimeException(
+                    "Could not advance mailbox cursor."
+                );
+            }
+
+            if (pg_affected_rows($advance) !== 1) {
+                // Namespace changed under us: roll back
+                // the event insert with the cursor.
+                throw new SalesInboundSyncException(
+                    'uidvalidity_changed'
+                );
+            }
+
+            if (!pg_query($connection, "COMMIT")) {
+                throw new \RuntimeException(
+                    "Could not commit inbound event."
+                );
+            }
+
+            return ['event' => $row, 'created' => $created];
+        } catch (\Throwable $e) {
+            pg_query($connection, "ROLLBACK");
+            throw $e;
+        }
+    }
+
+    public function findEvent(int $eventId): ?array
+    {
+        $result = pg_query_params(
+            $this->connection(),
+            "SELECT * FROM sales_inbound_events
+             WHERE sales_inbound_event_id = $1",
+            [$eventId]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not retrieve inbound event."
+            );
+        }
+
+        $row = pg_fetch_assoc($result);
+
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * Events awaiting (re)processing from the durable
+     * log, oldest first. Recovery path after a crash
+     * between persistence and processing.
+     *
+     * @return array<int,array>
+     */
+    public function dueEvents(
+        string $mailboxKey,
+        string $folder,
+        int $limit
+    ): array {
+        // Scoped to the mailbox/folder whose sync lock
+        // the caller holds, so one mailbox worker can
+        // never process (or race) another mailbox's
+        // events. Deliberately NOT scoped by
+        // uidvalidity: pending events from a previous
+        // namespace stay recoverable after a reset.
+        $result = pg_query_params(
+            $this->connection(),
+            "SELECT * FROM sales_inbound_events
+             WHERE mailbox_key = $1
+               AND folder = $2
+               AND ((processing_status = 'PENDING'
+                    AND (next_attempt_at IS NULL
+                         OR next_attempt_at
+                                <= CURRENT_TIMESTAMP))
+                OR (processing_status = 'FAILED'
+                    AND next_attempt_at IS NOT NULL
+                    AND next_attempt_at
+                            <= CURRENT_TIMESTAMP))
+             ORDER BY sales_inbound_event_id ASC
+             LIMIT $3",
+            [$mailboxKey, $folder, $limit]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not retrieve due inbound events."
+            );
+        }
+
+        $rows = [];
+
+        while ($row = pg_fetch_assoc($result)) {
+            $rows[] = $row;
+        }
+
+        return $rows;
+    }
+
+    /**
+     * Update processing outcome. Only allowlisted
+     * columns can be written.
+     */
+    public function updateEvent(
+        int $eventId,
+        array $fields
+    ): void {
+        $allowed = [
+            'processing_status',
+            'match_status',
+            'status_reason',
+            'conversation_id',
+            'sales_contact_id',
+            'sales_message_id',
+            'attempts',
+            'next_attempt_at',
+            'last_error',
+            'processed_at'
+        ];
+
+        $sets = [];
+        $params = [$eventId];
+
+        foreach ($fields as $column => $value) {
+            if (!in_array($column, $allowed, true)) {
+                throw new \InvalidArgumentException(
+                    "Invalid inbound event field."
+                );
+            }
+
+            $params[] = $value;
+            $sets[] = $column . ' = $' . count($params);
+        }
+
+        if ($sets === []) {
+            return;
+        }
+
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_inbound_events SET "
+            . implode(', ', $sets)
+            . ", updated_at = CURRENT_TIMESTAMP
+               WHERE sales_inbound_event_id = $1",
+            $params
+        );
+
+        if (
+            $result === false
+            || pg_affected_rows($result) !== 1
+        ) {
+            throw new \RuntimeException(
+                "Could not update inbound event."
+            );
+        }
+    }
+
+    public function markBootstrapCompleted(
+        string $mailboxKey,
+        string $folder,
+        int $expectedUidvalidity
+    ): void {
+        $result = pg_query_params(
+            $this->connection(),
+            "UPDATE sales_mailbox_sync_state
+             SET bootstrap_completed_at =
+                    COALESCE(bootstrap_completed_at,
+                             CURRENT_TIMESTAMP),
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE mailbox_key = $1 AND folder = $2
+               AND uidvalidity = $3",
+            [$mailboxKey, $folder, $expectedUidvalidity]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not complete mailbox bootstrap."
+            );
+        }
+
+        if (pg_affected_rows($result) !== 1) {
+            throw new SalesInboundSyncException(
+                'uidvalidity_changed'
+            );
+        }
+    }
+
+    /**
+     * Persist the controlled outcome category of a sync
+     * run (null only on complete success). Creates a
+     * diagnostic-only state row when the very first
+     * sync fails before bootstrap: uidvalidity and
+     * bootstrap_uidnext stay NULL, so the next run
+     * still requires a valid boundary and no mail is
+     * classified active. A stale worker never
+     * overwrites the diagnostic of a newer namespace.
+     */
+    public function recordSyncOutcome(
+        string $mailboxKey,
+        string $folder,
+        ?string $errorCategory,
+        ?int $expectedUidvalidity = null
+    ): void {
+        if (
+            $errorCategory !== null
+            && !in_array(
+                $errorCategory,
+                SalesInboundSyncException::CATEGORIES,
+                true
+            )
+        ) {
+            $errorCategory = 'sync_failed';
+        }
+
+        $result = pg_query_params(
+            $this->connection(),
+            "INSERT INTO sales_mailbox_sync_state
+                (mailbox_key, folder, uidvalidity,
+                 last_uid, bootstrap_uidnext,
+                 historical_last_uid, last_sync_at,
+                 last_error)
+             VALUES ($1, $2, NULL, 0, NULL, 0,
+                     CURRENT_TIMESTAMP, $3)
+             ON CONFLICT (mailbox_key, folder)
+             DO UPDATE SET
+                last_sync_at = CURRENT_TIMESTAMP,
+                last_error = EXCLUDED.last_error,
+                updated_at = CURRENT_TIMESTAMP
+             WHERE $4::bigint IS NULL
+                OR sales_mailbox_sync_state.uidvalidity
+                        IS NULL
+                OR sales_mailbox_sync_state.uidvalidity
+                        = $4::bigint",
+            [
+                $mailboxKey,
+                $folder,
+                $errorCategory,
+                $expectedUidvalidity
+            ]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not record mailbox sync outcome."
+            );
+        }
+    }
+
+    /**
+     * Operational visibility: event counts by status.
+     *
+     * @return array<string,int>
+     */
+    public function countsByStatus(): array
+    {
+        $result = pg_query(
+            $this->connection(),
+            "SELECT processing_status, COUNT(*) AS total
+             FROM sales_inbound_events
+             GROUP BY processing_status"
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not count inbound events."
+            );
+        }
+
+        $counts = [];
+
+        while ($row = pg_fetch_assoc($result)) {
+            $counts[$row['processing_status']] =
+                (int)$row['total'];
+        }
+
+        return $counts;
+    }
+}
