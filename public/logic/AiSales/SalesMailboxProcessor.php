@@ -10,11 +10,13 @@ namespace App\AiSales;
  * unmatched mail without a trace.
  *
  * Flow per run (bounded by $limit per batch):
- * 1. Retry due PENDING/FAILED events from the durable
- *    log (crash recovery; cursor never moves backward).
- * 2. Read folder UIDVALIDITY/UIDNEXT. First sync (or a
+ * 1. Read folder UIDVALIDITY/UIDNEXT. First sync (or a
  *    UIDVALIDITY reset) records a bootstrap boundary:
  *    older mail is historical, newer mail is active.
+ * 2. Retry due PENDING/FAILED events of this mailbox
+ *    from the durable log (crash recovery, including
+ *    events from previous UIDVALIDITY namespaces;
+ *    cursor never moves backward).
  * 3. Fetch active messages by ascending UID after the
  *    durable cursor. Each message is persisted as an
  *    event and the cursor advances in the same
@@ -27,6 +29,16 @@ namespace App\AiSales;
  *    bootstrap boundary as HISTORICAL events. They
  *    never generate drafts, change lead stages or
  *    replay commercial actions.
+ *
+ * Bootstrap is fail-closed: first sync and UIDVALIDITY
+ * resets require a valid UIDNEXT boundary, otherwise
+ * the run fails with a controlled diagnostic and no
+ * commercial effect. Every fetch is verified against
+ * the expected UIDVALIDITY namespace, and the outcome
+ * is reported honestly as success, partial (some
+ * errors, sync completed) or failure (sync aborted),
+ * with the controlled error category persisted in
+ * sales_mailbox_sync_state.last_error.
  *
  * No database transaction is held open during IMAP
  * operations. Messages are never deleted, moved,
@@ -83,6 +95,8 @@ class SalesMailboxProcessor
             "duplicates" => 0,
             "retried" => 0,
             "concurrent_skip" => false,
+            "outcome" => null,
+            "error_category" => null,
             "uidvalidity" => null,
             "cursor" => null,
             "historical_cursor" => null,
@@ -109,17 +123,25 @@ class SalesMailboxProcessor
             )
         ) {
             $stats["concurrent_skip"] = true;
+            $stats["outcome"] = "concurrent_skip";
             $stats["skipped"]++;
 
             return $stats;
         }
 
-        $errorCategory = null;
+        $failureCategory = null;
+        $partialCategory = null;
+        $expectedUidvalidity = null;
+        $state = null;
 
         try {
-            $this->retryDueEvents($limit, $stats);
-
-            $status = $this->mailbox->status();
+            // Status and bootstrap first: a missing
+            // UIDNEXT boundary (first sync or namespace
+            // reset) fails closed before any commercial
+            // effect, including recovery processing.
+            $status = $this->validatedStatus();
+            $expectedUidvalidity =
+                $status["uidvalidity"];
             $stats["uidvalidity"] =
                 $status["uidvalidity"];
 
@@ -130,31 +152,74 @@ class SalesMailboxProcessor
                 $status["uidnext"]
             );
 
-            $this->syncActiveBatch(
+            if (
+                (int)($state["uidvalidity"] ?? 0)
+                    !== $expectedUidvalidity
+                || ($state["bootstrap_uidnext"] ?? null)
+                    === null
+            ) {
+                throw new SalesInboundSyncException(
+                    'uidvalidity_changed'
+                );
+            }
+
+            // Invariant: the active cursor never sits
+            // below the bootstrap boundary, otherwise
+            // historical mail would be processed as new.
+            if (
+                (int)$state["last_uid"]
+                    < (int)$state["bootstrap_uidnext"] - 1
+                || (int)$state["historical_last_uid"]
+                    > (int)$state["bootstrap_uidnext"] - 1
+            ) {
+                throw new SalesInboundSyncException(
+                    'sync_state_invalid'
+                );
+            }
+
+            $partialCategory = $this->retryDueEvents(
+                $mailboxKey,
+                $folder,
+                $limit,
+                $stats
+            ) ?? $partialCategory;
+
+            $partialCategory = $this->syncActiveBatch(
                 $mailboxKey,
                 $folder,
                 $state,
                 $limit,
                 $stats
-            );
+            ) ?? $partialCategory;
 
             $state = $this->events->getSyncState(
                 $mailboxKey,
                 $folder
             ) ?? $state;
 
-            $this->syncHistoricalBatch(
-                $mailboxKey,
-                $folder,
+            $this->assertStateNamespace(
                 $state,
-                $limit,
-                $stats
+                $expectedUidvalidity
             );
+
+            $partialCategory =
+                $this->syncHistoricalBatch(
+                    $mailboxKey,
+                    $folder,
+                    $state,
+                    $limit,
+                    $stats
+                ) ?? $partialCategory;
 
             $state = $this->events->getSyncState(
                 $mailboxKey,
                 $folder
             ) ?? $state;
+
+            $this->assertStateNamespace(
+                $state,
+                $expectedUidvalidity
+            );
 
             $stats["cursor"] = (int)$state["last_uid"];
             $stats["historical_cursor"] =
@@ -162,24 +227,62 @@ class SalesMailboxProcessor
             $stats["bootstrap_completed"] =
                 $state["bootstrap_completed_at"] !== null;
         } catch (\Throwable $e) {
-            $errorCategory = "sync_failed";
+            $failureCategory =
+                SalesInboundSyncException::categoryOf(
+                    $e,
+                    'sync_failed'
+                );
             $stats["errors"][] = [
+                "category" => $failureCategory,
                 "error" => "Mailbox synchronization " .
-                    "failed (" .
-                    (new \ReflectionClass($e))
-                        ->getShortName() . ")."
+                    "failed (" . $failureCategory . ")."
             ];
         } finally {
+            if (
+                $state !== null
+                && $stats["cursor"] === null
+                && (int)($state["uidvalidity"] ?? 0)
+                    === $expectedUidvalidity
+            ) {
+                $stats["cursor"] =
+                    (int)$state["last_uid"];
+                $stats["historical_cursor"] =
+                    (int)$state["historical_last_uid"];
+                $stats["bootstrap_completed"] =
+                    $state["bootstrap_completed_at"]
+                        !== null;
+            }
+
+            $stats["outcome"] = $failureCategory !== null
+                ? "failure"
+                : ($stats["errors"] !== []
+                    ? "partial"
+                    : "success");
+            $stats["error_category"] =
+                $failureCategory ?? $partialCategory;
+
             try {
                 $this->events->recordSyncOutcome(
                     $mailboxKey,
                     $folder,
-                    $errorCategory
+                    $stats["error_category"],
+                    $expectedUidvalidity
                 );
             } catch (\Throwable) {
-                // Sync state may not exist yet when the
-                // mailbox itself is unreachable; the
-                // original outcome is already in stats.
+                // The outcome is already in stats; a
+                // diagnostic write failure must not mask
+                // it or leak the sync lock.
+                if ($stats["outcome"] === "success") {
+                    $stats["outcome"] = "partial";
+                    $stats["error_category"] =
+                        'sync_failed';
+                    $stats["errors"][] = [
+                        "category" => 'sync_failed',
+                        "error" => "Mailbox sync " .
+                            "diagnostic could not be " .
+                            "recorded (sync_failed)."
+                    ];
+                }
             }
 
             try {
@@ -195,6 +298,114 @@ class SalesMailboxProcessor
         return $stats;
     }
 
+    /**
+     * Validate the adapter status shape. A missing or
+     * invalid UIDNEXT stays null here; whether it is
+     * fatal depends on bootstrap need and is decided
+     * fail-closed by initializeSyncState().
+     *
+     * @return array{uidvalidity:int,uidnext:?int,exists:int}
+     */
+    private function validatedStatus(): array
+    {
+        try {
+            /** @var array<string,mixed> $status */
+            $status = $this->mailbox->status();
+        } catch (SalesInboundSyncException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            throw new SalesInboundSyncException(
+                'mailbox_status_failed'
+            );
+        }
+
+        $uidvalidity = $status["uidvalidity"] ?? null;
+
+        if (!is_int($uidvalidity) || $uidvalidity <= 0) {
+            throw new SalesInboundSyncException(
+                'invalid_uidvalidity'
+            );
+        }
+
+        $uidnext = $status["uidnext"] ?? null;
+
+        if (!is_int($uidnext) || $uidnext <= 0) {
+            $uidnext = null;
+        }
+
+        return [
+            "uidvalidity" => $uidvalidity,
+            "uidnext" => $uidnext,
+            "exists" => max(
+                0,
+                (int)($status["exists"] ?? 0)
+            )
+        ];
+    }
+
+    private function assertStateNamespace(
+        array $state,
+        int $expectedUidvalidity
+    ): void {
+        if (
+            (int)($state["uidvalidity"] ?? 0)
+                !== $expectedUidvalidity
+        ) {
+            throw new SalesInboundSyncException(
+                'uidvalidity_changed'
+            );
+        }
+    }
+
+    /**
+     * A fetched batch must be strictly ascending above
+     * the cursor before anything is persisted, so a
+     * misordered or duplicate batch can never advance
+     * the cursor past an unpersisted UID.
+     */
+    private function assertFetchOrder(
+        array $messages,
+        int $afterUid
+    ): void {
+        $previous = $afterUid;
+
+        foreach ($messages as $message) {
+            $uid = $message["uid"] ?? null;
+
+            if (!is_int($uid) || $uid <= $previous) {
+                throw new SalesInboundSyncException(
+                    'fetch_order_invalid'
+                );
+            }
+
+            $previous = $uid;
+        }
+    }
+
+    private function fetchBatch(
+        int $afterUid,
+        int $limit,
+        int $expectedUidvalidity
+    ): array {
+        try {
+            $messages = $this->mailbox->fetchAfterUid(
+                $afterUid,
+                $limit,
+                $expectedUidvalidity
+            );
+        } catch (SalesInboundSyncException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            throw new SalesInboundSyncException(
+                'fetch_failed'
+            );
+        }
+
+        $this->assertFetchOrder($messages, $afterUid);
+
+        return $messages;
+    }
+
     private function dryRun(
         string $mailboxKey,
         string $folder,
@@ -202,7 +413,7 @@ class SalesMailboxProcessor
         array $stats
     ): array {
         try {
-            $status = $this->mailbox->status();
+            $status = $this->validatedStatus();
             $stats["uidvalidity"] =
                 $status["uidvalidity"];
 
@@ -211,18 +422,38 @@ class SalesMailboxProcessor
                 $folder
             );
 
-            $afterUid = $state !== null
+            $bootstrapped = $state !== null
                 && (int)($state["uidvalidity"] ?? 0)
                     === $status["uidvalidity"]
-                ? (int)$state["last_uid"]
-                : max(0, ($status["uidnext"] ?? 1) - 1);
+                && ($state["bootstrap_uidnext"] ?? null)
+                    !== null;
+
+            if ($bootstrapped) {
+                $afterUid = (int)$state["last_uid"];
+            } elseif ($status["uidnext"] !== null) {
+                $afterUid = $status["uidnext"] - 1;
+            } else {
+                // Fail closed: without a boundary a dry
+                // run would report historical mail as new.
+                $stats["outcome"] = "failure";
+                $stats["error_category"] =
+                    'invalid_uidnext';
+                $stats["errors"][] = [
+                    "category" => 'invalid_uidnext',
+                    "error" => "Mailbox synchronization " .
+                        "failed (invalid_uidnext)."
+                ];
+
+                return $stats;
+            }
 
             $stats["cursor"] = $afterUid;
 
             foreach (
-                $this->mailbox->fetchAfterUid(
+                $this->fetchBatch(
                     $afterUid,
-                    $limit
+                    $limit,
+                    $status["uidvalidity"]
                 ) as $message
             ) {
                 $stats["scanned"]++;
@@ -247,6 +478,8 @@ class SalesMailboxProcessor
                     $stats["skipped"]++;
                 }
             }
+
+            $stats["outcome"] = "success";
         } finally {
             $this->mailbox->disconnect();
         }
@@ -254,29 +487,57 @@ class SalesMailboxProcessor
         return $stats;
     }
 
+    /**
+     * @return ?string first controlled error category
+     *                 when any retried event failed
+     */
     private function retryDueEvents(
+        string $mailboxKey,
+        string $folder,
         int $limit,
         array &$stats
-    ): void {
+    ): ?string {
+        $category = null;
+
         foreach (
-            $this->events->dueEvents($limit) as $event
+            $this->events->dueEvents(
+                $mailboxKey,
+                $folder,
+                $limit
+            ) as $event
         ) {
             $stats["retried"]++;
-            $this->processEventSafely($event, $stats);
+
+            if (!$this->processEventSafely(
+                $event,
+                $stats
+            )) {
+                $category ??=
+                    'event_processing_failed';
+            }
         }
+
+        return $category;
     }
 
+    /**
+     * @return ?string first controlled error category
+     *                 when the batch was incomplete
+     */
     private function syncActiveBatch(
         string $mailboxKey,
         string $folder,
         array $state,
         int $limit,
         array &$stats
-    ): void {
-        $messages = $this->mailbox->fetchAfterUid(
+    ): ?string {
+        $uidvalidity = (int)$state["uidvalidity"];
+        $messages = $this->fetchBatch(
             (int)$state["last_uid"],
-            $limit
+            $limit,
+            $uidvalidity
         );
+        $category = null;
 
         foreach ($messages as $message) {
             $stats["scanned"]++;
@@ -287,22 +548,49 @@ class SalesMailboxProcessor
                         $this->buildEvent(
                             $mailboxKey,
                             $folder,
-                            (int)$state["uidvalidity"],
+                            $uidvalidity,
                             $message,
                             false
                         ),
                         'last_uid'
                     );
+            } catch (SalesInboundSyncException $e) {
+                if (
+                    $e->category
+                        === 'uidvalidity_changed'
+                    || $e->category
+                        === 'sync_state_missing'
+                ) {
+                    // Namespace is gone: abort the whole
+                    // run instead of persisting anything
+                    // else under the stale namespace.
+                    throw $e;
+                }
+
+                $category ??=
+                    'event_persistence_failed';
+                $stats["errors"][] = [
+                    "uid" => (int)$message["uid"],
+                    "category" =>
+                        'event_persistence_failed',
+                    "error" => "Inbound event " .
+                        "persistence failed " .
+                        "(event_persistence_failed)."
+                ];
+                break;
             } catch (\Throwable $e) {
                 // Cursor did not advance past this UID:
                 // stop the batch so no later message can
                 // skip it. The next run retries here.
+                $category ??=
+                    'event_persistence_failed';
                 $stats["errors"][] = [
                     "uid" => (int)$message["uid"],
-                    "error" => "Inbound event persistence " .
-                        "failed (" .
-                        (new \ReflectionClass($e))
-                            ->getShortName() . ")."
+                    "category" =>
+                        'event_persistence_failed',
+                    "error" => "Inbound event " .
+                        "persistence failed " .
+                        "(event_persistence_failed)."
                 ];
                 break;
             }
@@ -313,40 +601,61 @@ class SalesMailboxProcessor
                 $stats["duplicates"]++;
             }
 
-            $this->processEventSafely(
+            if (!$this->processEventSafely(
                 $persisted["event"],
                 $stats
-            );
+            )) {
+                $category ??=
+                    'event_processing_failed';
+            }
         }
+
+        return $category;
     }
 
+    /**
+     * @return ?string first controlled error category
+     *                 when the batch was incomplete
+     */
     private function syncHistoricalBatch(
         string $mailboxKey,
         string $folder,
         array $state,
         int $limit,
         array &$stats
-    ): void {
+    ): ?string {
         if ($state["bootstrap_completed_at"] !== null) {
-            return;
+            return null;
         }
 
-        $boundary = (int)(
-            $state["bootstrap_uidnext"] ?? 1
-        );
+        $uidvalidity = (int)$state["uidvalidity"];
+        $boundary = $state["bootstrap_uidnext"] ?? null;
+
+        if (
+            $boundary === null
+            || (int)$boundary <= 0
+        ) {
+            throw new SalesInboundSyncException(
+                'invalid_uidnext'
+            );
+        }
+
+        $boundary = (int)$boundary;
         $afterUid = (int)$state["historical_last_uid"];
 
         if ($afterUid >= $boundary - 1) {
             $this->events->markBootstrapCompleted(
                 $mailboxKey,
-                $folder
+                $folder,
+                $uidvalidity
             );
-            return;
+            return null;
         }
 
-        $messages = $this->mailbox->fetchAfterUid(
+        $messages = $this->fetchBatch(
             $afterUid,
-            $limit
+            $limit,
+            $uidvalidity
         );
 
         $reachedBoundary = count($messages) < $limit;
@@ -365,21 +674,41 @@ class SalesMailboxProcessor
                         $this->buildEvent(
                             $mailboxKey,
                             $folder,
-                            (int)$state["uidvalidity"],
+                            $uidvalidity,
                             $message,
                             true
                         ),
                         'historical_last_uid'
                     );
+            } catch (SalesInboundSyncException $e) {
+                if (
+                    $e->category
+                        === 'uidvalidity_changed'
+                    || $e->category
+                        === 'sync_state_missing'
+                ) {
+                    throw $e;
+                }
+
+                $stats["errors"][] = [
+                    "uid" => (int)$message["uid"],
+                    "category" =>
+                        'historical_persistence_failed',
+                    "error" => "Historical event " .
+                        "persistence failed " .
+                        "(historical_persistence_failed)."
+                ];
+                return 'historical_persistence_failed';
             } catch (\Throwable $e) {
                 $stats["errors"][] = [
                     "uid" => (int)$message["uid"],
+                    "category" =>
+                        'historical_persistence_failed',
                     "error" => "Historical event " .
-                        "persistence failed (" .
-                        (new \ReflectionClass($e))
-                            ->getShortName() . ")."
+                        "persistence failed " .
+                        "(historical_persistence_failed)."
                 ];
-                return;
+                return 'historical_persistence_failed';
             }
 
             if ($persisted["created"]) {
@@ -392,9 +721,12 @@ class SalesMailboxProcessor
         if ($reachedBoundary) {
             $this->events->markBootstrapCompleted(
                 $mailboxKey,
-                $folder
+                $folder,
+                $uidvalidity
             );
         }
+
+        return null;
     }
 
     /**
@@ -525,9 +857,10 @@ class SalesMailboxProcessor
     private function processEventSafely(
         array $event,
         array &$stats
-    ): void {
+    ): bool {
         try {
             $this->processEvent($event, $stats);
+            return true;
         } catch (\Throwable $e) {
             $attempts = (int)($event["attempts"] ?? 0) + 1;
             $exhausted =
@@ -563,11 +896,13 @@ class SalesMailboxProcessor
             $stats["errors"][] = [
                 "event_id" =>
                     (int)$event["sales_inbound_event_id"],
+                "category" =>
+                    'event_processing_failed',
                 "error" => "Inbound event processing " .
-                    "failed (" .
-                    (new \ReflectionClass($e))
-                        ->getShortName() . ")."
+                    "failed (event_processing_failed)."
             ];
+
+            return false;
         }
     }
 

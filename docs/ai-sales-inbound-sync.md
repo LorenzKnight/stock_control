@@ -107,3 +107,63 @@ personal/commercial email content: keep access
 operator-only, and define a retention/purge policy
 for terminal events operationally before volume
 grows. No automatic deletion is introduced here.
+
+## Reliability corrections (technical review of PR #39)
+
+- **Bootstrap fail-closed.** First sync and UIDVALIDITY
+  resets require a valid (positive) UIDNEXT boundary.
+  Missing, zero or malformed UIDNEXT never defaults to
+  a fabricated boundary: the run fails with controlled
+  category `invalid_uidnext`, persists only a
+  diagnostic state row (`uidvalidity` and
+  `bootstrap_uidnext` NULL, `last_error` set), ingests
+  nothing and has no commercial effect. Once the
+  provider reports UIDNEXT, bootstrap proceeds and
+  older mail is historical. An already-bootstrapped
+  namespace does not need UIDNEXT and is not reset by
+  its absence.
+- **UIDVALIDITY consistency.** Every fetch carries the
+  expected namespace; the Webklex adapter EXAMINEs the
+  folder before and after retrieval (including after a
+  reconnect) and discards the batch on mismatch
+  (`uidvalidity_changed`). Event persistence locks the
+  sync-state row, rejects a stale namespace, and the
+  cursor UPDATE repeats the `uidvalidity` condition,
+  so a namespace change rolls back the event insert
+  with the cursor. Bootstrap completion is likewise
+  namespace-scoped, and a stale worker cannot
+  overwrite a newer namespace's diagnostic.
+- **Bounded recovery.** Due-event recovery is scoped
+  to the mailbox/folder whose advisory lock the worker
+  holds, so mailboxes never process or race each
+  other's events. It is deliberately not scoped by
+  UIDVALIDITY: pending events from a previous
+  namespace remain recoverable after a reset.
+- **Honest diagnostics.** Scheduler stats report
+  `outcome` (`success` / `partial` / `failure` /
+  `concurrent_skip`) and `error_category`; each error
+  entry carries its controlled category.
+  `sales_mailbox_sync_state.last_error` holds the
+  category of the last run and is NULL only after a
+  completely successful sync. Active/historical
+  persistence failures and event-processing failures
+  make the run `partial`, never success; aborted syncs
+  are `failure`. Categories are allowlisted codes
+  (`SalesInboundSyncException`), never raw provider or
+  database messages.
+- **Webklex retrieval order/completeness.** Vendored
+  6.2 `Query::get()` applies `limit()` to the SEARCH
+  result in server-returned order and `populate()`
+  silently omits UIDs whose header fetch returned
+  nothing. The adapter therefore searches first,
+  filters `uid > cursor`, sorts ascending and slices
+  the UID list before retrieving exactly that window
+  with `curate_messages()`, then verifies the
+  retrieved UID set equals the selected set. Partial
+  retrieval throws `incomplete_fetch` and returns no
+  subset, so the cursor can never advance past an
+  unretrieved UID. The processor additionally rejects
+  any non-ascending batch (`fetch_order_invalid`)
+  before persisting anything. Adapter behavior is
+  tested against a mocked IMAP protocol; no production
+  mailbox is touched.

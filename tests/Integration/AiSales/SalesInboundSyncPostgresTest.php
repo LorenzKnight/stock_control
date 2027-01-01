@@ -5,6 +5,7 @@ use App\AiSales\SalesConversationRepository;
 use App\AiSales\SalesInboundEventRepository;
 use App\AiSales\SalesInboundMailbox;
 use App\AiSales\SalesLeadRepository;
+use App\AiSales\SalesInboundSyncException;
 use App\AiSales\SalesMailboxProcessor;
 use App\AiSales\SalesMessageRepository;
 use App\AiSales\SalesMessageService;
@@ -724,6 +725,24 @@ final class SalesInboundSyncPostgresTest extends TestCase
 		$stats = $processor->process(50, false);
 
 		$this->assertNotSame([], $stats['errors']);
+		// Incomplete sync is partial, never success,
+		// and the controlled category is persisted.
+		$this->assertSame('partial', $stats['outcome']);
+		$this->assertSame(
+			'event_persistence_failed',
+			$stats['error_category']
+		);
+		$this->assertSame(
+			'event_persistence_failed',
+			$stats['errors'][0]['category']
+		);
+		$this->assertSame(
+			'event_persistence_failed',
+			$this->scalar(
+				'SELECT last_error
+				 FROM sales_mailbox_sync_state'
+			)
+		);
 		$this->assertSame(0, $stats['cursor']);
 		$this->assertSame(
 			'0',
@@ -739,6 +758,14 @@ final class SalesInboundSyncPostgresTest extends TestCase
 		$stats = $processor->process(50, false);
 		$this->assertSame(2, $stats['processed']);
 		$this->assertSame(2, $stats['cursor']);
+		$this->assertSame('success', $stats['outcome']);
+		$this->assertNull($stats['error_category']);
+		$this->assertNull(
+			$this->scalar(
+				'SELECT last_error
+				 FROM sales_mailbox_sync_state'
+			)
+		);
 	}
 
 	public function testConcurrentSyncSkips(): void
@@ -813,6 +840,561 @@ final class SalesInboundSyncPostgresTest extends TestCase
 		$this->assertFalse($stats['concurrent_skip']);
 	}
 
+	/**
+	 * Bootstrap must fail closed without a valid
+	 * UIDNEXT: no fabricated boundary, no historical
+	 * mail classified active, no commercial effect,
+	 * and a controlled diagnostic is persisted.
+	 */
+	public function testBootstrapInvalidUidnextFailsClosed(): void
+	{
+		foreach ([null, 0, -5] as $invalidUidnext) {
+			$this->setUp();
+			$seed = $this->seedConversation();
+			$mailbox = new FakeInboundMailbox(
+				uidvalidity: 111,
+				uidnext: $invalidUidnext,
+				messages: [
+					$this->reply(
+						10,
+						'historical@example.com',
+						$seed['anchor_id']
+					)
+				]
+			);
+
+			$stats = $this->processor($mailbox)
+				->process(50, false);
+
+			$this->assertSame(
+				'failure',
+				$stats['outcome']
+			);
+			$this->assertSame(
+				'invalid_uidnext',
+				$stats['error_category']
+			);
+			$this->assertSame(0, $stats['scanned']);
+			$this->assertSame(0, $stats['processed']);
+			$this->assertSame(
+				'0',
+				$this->scalar(
+					'SELECT COUNT(*)
+					 FROM sales_inbound_events'
+				)
+			);
+			$this->assertSame(
+				'1',
+				$this->scalar(
+					'SELECT COUNT(*) FROM sales_messages'
+				)
+			);
+			$this->assertSame(
+				'0',
+				$this->scalar(
+					'SELECT COUNT(*)
+					 FROM sales_ai_draft_jobs'
+				)
+			);
+			// Diagnostic-only state: no namespace or
+			// boundary was fabricated.
+			$this->assertNull(
+				$this->scalar(
+					'SELECT uidvalidity
+					 FROM sales_mailbox_sync_state'
+				)
+			);
+			$this->assertNull(
+				$this->scalar(
+					'SELECT bootstrap_uidnext
+					 FROM sales_mailbox_sync_state'
+				)
+			);
+			$this->assertSame(
+				'invalid_uidnext',
+				$this->scalar(
+					'SELECT last_error
+					 FROM sales_mailbox_sync_state'
+				)
+			);
+
+			// Once UIDNEXT is reported, the same mail
+			// bootstraps as historical, never replayed.
+			$mailbox->uidnext = 101;
+			$stats = $this->processor($mailbox)
+				->process(50, false);
+			$this->assertSame(
+				'success',
+				$stats['outcome']
+			);
+			$this->assertSame(1, $stats['historical']);
+			$this->assertSame(0, $stats['processed']);
+		}
+	}
+
+	public function testUidvalidityResetInvalidUidnextKeepsState(): void
+	{
+		$seed = $this->seedConversation();
+		$mailbox = new FakeInboundMailbox(
+			uidvalidity: 111,
+			uidnext: 1,
+			messages: []
+		);
+		$processor = $this->processor($mailbox);
+		$processor->process(50, false);
+		$mailbox->messages = [
+			$this->reply(
+				1,
+				'before@example.com',
+				$seed['anchor_id']
+			)
+		];
+		$mailbox->uidnext = 2;
+		$this->assertSame(
+			1,
+			$processor->process(50, false)['processed']
+		);
+
+		// Namespace reset without UIDNEXT: fail closed,
+		// old state/cursor untouched, nothing ingested.
+		$mailbox->uidvalidity = 222;
+		$mailbox->uidnext = null;
+		$mailbox->messages = [
+			$this->reply(
+				1,
+				'new-namespace@example.com',
+				$seed['anchor_id']
+			)
+		];
+		$stats = $processor->process(50, false);
+
+		$this->assertSame('failure', $stats['outcome']);
+		$this->assertSame(
+			'invalid_uidnext',
+			$stats['error_category']
+		);
+		$this->assertSame(
+			'111',
+			$this->scalar(
+				'SELECT uidvalidity
+				 FROM sales_mailbox_sync_state'
+			)
+		);
+		$this->assertSame(
+			'1',
+			$this->scalar(
+				'SELECT last_uid
+				 FROM sales_mailbox_sync_state'
+			)
+		);
+		$this->assertSame(
+			'1',
+			$this->scalar(
+				'SELECT COUNT(*) FROM sales_inbound_events'
+			)
+		);
+
+		// Valid boundary completes the reset; the
+		// message below it is historical.
+		$mailbox->uidnext = 5;
+		$stats = $processor->process(50, false);
+		$this->assertSame('success', $stats['outcome']);
+		$this->assertSame(1, $stats['historical']);
+		$this->assertSame(0, $stats['processed']);
+		$this->assertSame(
+			'222',
+			$this->scalar(
+				'SELECT uidvalidity
+				 FROM sales_mailbox_sync_state'
+			)
+		);
+	}
+
+	public function testMissingUidnextAfterBootstrapIsHarmless(): void
+	{
+		$mailbox = new FakeInboundMailbox(
+			uidvalidity: 111,
+			uidnext: 1,
+			messages: []
+		);
+		$processor = $this->processor($mailbox);
+		$processor->process(50, false);
+
+		$mailbox->uidnext = null;
+		$mailbox->messages = [$this->unmatched(1)];
+		$stats = $processor->process(50, false);
+
+		$this->assertSame('success', $stats['outcome']);
+		$this->assertSame(1, $stats['ingested']);
+		$this->assertSame(1, $stats['cursor']);
+	}
+
+	public function testUidvalidityChangeMidRunAborts(): void
+	{
+		$seed = $this->seedConversation();
+		$mailbox = new FakeInboundMailbox(
+			uidvalidity: 111,
+			uidnext: 1,
+			messages: []
+		);
+		$processor = $this->processor($mailbox);
+		$processor->process(50, false);
+
+		// Adapter detects the namespace changed between
+		// status and retrieval and discards the batch.
+		$mailbox->messages = [
+			$this->reply(
+				1,
+				'mid-run@example.com',
+				$seed['anchor_id']
+			)
+		];
+		$mailbox->uidnext = 2;
+		$mailbox->fetchException =
+			new SalesInboundSyncException(
+				'uidvalidity_changed'
+			);
+
+		$stats = $processor->process(50, false);
+
+		$this->assertSame('failure', $stats['outcome']);
+		$this->assertSame(
+			'uidvalidity_changed',
+			$stats['error_category']
+		);
+		$this->assertSame(
+			'uidvalidity_changed',
+			$this->scalar(
+				'SELECT last_error
+				 FROM sales_mailbox_sync_state'
+			)
+		);
+		$this->assertSame(
+			'0',
+			$this->scalar(
+				'SELECT last_uid
+				 FROM sales_mailbox_sync_state'
+			)
+		);
+		$this->assertSame(
+			'0',
+			$this->scalar(
+				'SELECT COUNT(*) FROM sales_inbound_events'
+			)
+		);
+		$this->assertSame(
+			'1',
+			$this->scalar(
+				'SELECT COUNT(*) FROM sales_messages'
+			)
+		);
+	}
+
+	public function testStaleNamespacePersistRollsBackEvent(): void
+	{
+		$mailbox = new FakeInboundMailbox(
+			uidvalidity: 222,
+			uidnext: 10,
+			messages: []
+		);
+		$this->processor($mailbox)->process(50, false);
+
+		$events = new SalesInboundEventRepository();
+
+		try {
+			$events->persistEventAndAdvanceCursor([
+				'mailbox_key' => $mailbox->mailboxKey(),
+				'folder' => 'INBOX',
+				'uidvalidity' => 111,
+				'uid' => 5,
+				'provider_message_id_normalized' =>
+					'stale@example.com',
+				'headers' => []
+			], 'last_uid');
+			$this->fail(
+				'Stale namespace must be rejected.'
+			);
+		} catch (SalesInboundSyncException $e) {
+			$this->assertSame(
+				'uidvalidity_changed',
+				$e->category
+			);
+		}
+
+		// Event insert rolled back with the cursor.
+		$this->assertSame(
+			'0',
+			$this->scalar(
+				'SELECT COUNT(*) FROM sales_inbound_events'
+			)
+		);
+		$this->assertSame(
+			'9',
+			$this->scalar(
+				'SELECT last_uid
+				 FROM sales_mailbox_sync_state'
+			)
+		);
+	}
+
+	public function testRecoveryScopedToMailboxAndOldNamespace(): void
+	{
+		$mailboxA = new FakeInboundMailbox(
+			uidvalidity: 111,
+			uidnext: 1,
+			messages: [],
+			key: 'a@imap.example.com'
+		);
+		$mailboxB = new FakeInboundMailbox(
+			uidvalidity: 111,
+			uidnext: 1,
+			messages: [],
+			key: 'b@imap.example.com'
+		);
+		$this->processor($mailboxA)->process(50, false);
+		$this->processor($mailboxB)->process(50, false);
+
+		// Pending unmatched events: A current namespace,
+		// A previous namespace (must stay recoverable),
+		// and B (must not be touched by A's worker).
+		foreach ([
+			['a@imap.example.com', 111, 1],
+			['a@imap.example.com', 999, 1],
+			['b@imap.example.com', 111, 1]
+		] as [$key, $uidvalidity, $uid]) {
+			$this->query(
+				"INSERT INTO sales_inbound_events
+					(mailbox_key, folder, uidvalidity,
+					 uid, provider_message_id_normalized,
+					 from_email, body_text, headers,
+					 processing_status)
+				 VALUES ($1, 'INBOX', $2, $3, $4,
+					 'noise@example.com', 'Hola',
+					 '{}'::jsonb, 'PENDING')",
+				[
+					$key,
+					$uidvalidity,
+					$uid,
+					"noise-{$key}-{$uidvalidity}"
+						. '@example.com'
+				]
+			);
+		}
+
+		$stats = $this->processor($mailboxA)
+			->process(50, false);
+
+		$this->assertSame(2, $stats['retried']);
+		$this->assertSame(2, $stats['quarantined']);
+		$this->assertSame(
+			'PENDING',
+			$this->scalar(
+				"SELECT processing_status
+				 FROM sales_inbound_events
+				 WHERE mailbox_key = 'b@imap.example.com'"
+			)
+		);
+		$this->assertSame(
+			'2',
+			$this->scalar(
+				"SELECT COUNT(*) FROM sales_inbound_events
+				 WHERE mailbox_key = 'a@imap.example.com'
+				   AND processing_status = 'QUARANTINED'"
+			)
+		);
+
+		// B's own worker recovers B's event.
+		$stats = $this->processor($mailboxB)
+			->process(50, false);
+		$this->assertSame(1, $stats['retried']);
+		$this->assertSame(
+			'QUARANTINED',
+			$this->scalar(
+				"SELECT processing_status
+				 FROM sales_inbound_events
+				 WHERE mailbox_key = 'b@imap.example.com'"
+			)
+		);
+	}
+
+	public function testOtherMailboxLockDoesNotBlockSync(): void
+	{
+		$mailboxA = new FakeInboundMailbox(
+			uidvalidity: 111,
+			uidnext: 1,
+			messages: [],
+			key: 'a@imap.example.com'
+		);
+		$mailboxB = new FakeInboundMailbox(
+			uidvalidity: 111,
+			uidnext: 1,
+			messages: [],
+			key: 'b@imap.example.com'
+		);
+
+		$config = AiSalesPostgresIntegrationTest::
+			validateTestDatabaseConfig([
+				'AI_SALES_PG_TESTS' =>
+					getenv('AI_SALES_PG_TESTS'),
+				'AI_SALES_PG_HOST' =>
+					getenv('AI_SALES_PG_HOST'),
+				'AI_SALES_PG_PORT' =>
+					getenv('AI_SALES_PG_PORT'),
+				'AI_SALES_PG_DB' =>
+					getenv('AI_SALES_PG_DB'),
+				'AI_SALES_PG_USER' =>
+					getenv('AI_SALES_PG_USER'),
+				'AI_SALES_PG_PASSWORD' =>
+					getenv('AI_SALES_PG_PASSWORD')
+			]);
+		$other = pg_connect(
+			"host={$config['host']} "
+			. "port={$config['port']} "
+			. "dbname={$config['dbname']} "
+			. "user={$config['user']} "
+			. "password={$config['password']}",
+			PGSQL_CONNECT_FORCE_NEW
+		);
+		$this->assertNotFalse($other);
+		$locked = pg_query_params(
+			$other,
+			'SELECT pg_try_advisory_lock($1, hashtext($2))',
+			[
+				SalesInboundEventRepository::
+					SYNC_LOCK_NAMESPACE,
+				'b@imap.example.com|INBOX'
+			]
+		);
+		$this->assertSame(
+			't',
+			pg_fetch_result($locked, 0, 0)
+		);
+
+		try {
+			// A's worker is unaffected by B's lock;
+			// B's worker skips as concurrent.
+			$statsA = $this->processor($mailboxA)
+				->process(50, false);
+			$this->assertFalse(
+				$statsA['concurrent_skip']
+			);
+			$this->assertSame(
+				'success',
+				$statsA['outcome']
+			);
+			$statsB = $this->processor($mailboxB)
+				->process(50, false);
+			$this->assertTrue(
+				$statsB['concurrent_skip']
+			);
+		} finally {
+			pg_query_params(
+				$other,
+				'SELECT pg_advisory_unlock($1, hashtext($2))',
+				[
+					SalesInboundEventRepository::
+						SYNC_LOCK_NAMESPACE,
+					'b@imap.example.com|INBOX'
+				]
+			);
+			pg_close($other);
+		}
+	}
+
+	public function testHistoricalPersistenceFailureDiagnostic(): void
+	{
+		$broken = $this->unmatched(10);
+		$broken['email_date_at'] = 'not-a-date';
+		$mailbox = new FakeInboundMailbox(
+			uidvalidity: 111,
+			uidnext: 101,
+			messages: [$broken]
+		);
+		$processor = $this->processor($mailbox);
+
+		$stats = $processor->process(50, false);
+
+		$this->assertSame('partial', $stats['outcome']);
+		$this->assertSame(
+			'historical_persistence_failed',
+			$stats['error_category']
+		);
+		$this->assertSame(
+			'historical_persistence_failed',
+			$this->scalar(
+				'SELECT last_error
+				 FROM sales_mailbox_sync_state'
+			)
+		);
+		$this->assertFalse($stats['bootstrap_completed']);
+		$this->assertSame(0, $stats['historical_cursor']);
+		$this->assertSame(
+			'0',
+			$this->scalar(
+				'SELECT COUNT(*) FROM sales_inbound_events'
+			)
+		);
+
+		$mailbox->messages[0]['email_date_at'] =
+			'2027-01-01 10:00:00+00';
+		$stats = $processor->process(50, false);
+		$this->assertSame('success', $stats['outcome']);
+		$this->assertSame(1, $stats['historical']);
+		$this->assertTrue($stats['bootstrap_completed']);
+		$this->assertNull(
+			$this->scalar(
+				'SELECT last_error
+				 FROM sales_mailbox_sync_state'
+			)
+		);
+	}
+
+	public function testMisorderedFetchBatchRejected(): void
+	{
+		$mailbox = new FakeInboundMailbox(
+			uidvalidity: 111,
+			uidnext: 1,
+			messages: []
+		);
+		$processor = $this->processor($mailbox);
+		$processor->process(50, false);
+
+		$mailbox->messages = [
+			$this->unmatched(1),
+			$this->unmatched(2)
+		];
+		$mailbox->uidnext = 3;
+		$mailbox->reverseFetch = true;
+
+		$stats = $processor->process(50, false);
+
+		$this->assertSame('failure', $stats['outcome']);
+		$this->assertSame(
+			'fetch_order_invalid',
+			$stats['error_category']
+		);
+		$this->assertSame(
+			'fetch_order_invalid',
+			$this->scalar(
+				'SELECT last_error
+				 FROM sales_mailbox_sync_state'
+			)
+		);
+		$this->assertSame(
+			'0',
+			$this->scalar(
+				'SELECT COUNT(*) FROM sales_inbound_events'
+			)
+		);
+		$this->assertSame(
+			'0',
+			$this->scalar(
+				'SELECT last_uid
+				 FROM sales_mailbox_sync_state'
+			)
+		);
+	}
+
 	public function testMigration008OnExistingDatabase(): void
 	{
 		$this->query(
@@ -850,22 +1432,27 @@ final class SalesInboundSyncPostgresTest extends TestCase
 final class FakeInboundMailbox
 	implements SalesInboundMailbox
 {
+	public ?\Throwable $fetchException = null;
+	public bool $reverseFetch = false;
+
 	/** @param array<int,array> $messages */
 	public function __construct(
 		public int $uidvalidity,
 		public ?int $uidnext,
-		public array $messages
+		public array $messages,
+		public string $key = 'sales@imap.example.com',
+		public string $folderName = 'INBOX'
 	) {
 	}
 
 	public function mailboxKey(): string
 	{
-		return 'sales@imap.example.com';
+		return $this->key;
 	}
 
 	public function folder(): string
 	{
-		return 'INBOX';
+		return $this->folderName;
 	}
 
 	public function status(): array
@@ -879,8 +1466,19 @@ final class FakeInboundMailbox
 
 	public function fetchAfterUid(
 		int $afterUid,
-		int $limit
+		int $limit,
+		int $expectedUidvalidity
 	): array {
+		if ($this->fetchException !== null) {
+			throw $this->fetchException;
+		}
+
+		if ($expectedUidvalidity !== $this->uidvalidity) {
+			throw new SalesInboundSyncException(
+				'uidvalidity_changed'
+			);
+		}
+
 		$messages = array_values(array_filter(
 			$this->messages,
 			static fn (array $m): bool =>
@@ -891,8 +1489,11 @@ final class FakeInboundMailbox
 			static fn (array $a, array $b): int =>
 				$a['uid'] <=> $b['uid']
 		);
+		$messages = array_slice($messages, 0, $limit);
 
-		return array_slice($messages, 0, $limit);
+		return $this->reverseFetch
+			? array_reverse($messages)
+			: $messages;
 	}
 
 	public function disconnect(): void
