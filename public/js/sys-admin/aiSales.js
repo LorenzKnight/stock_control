@@ -6220,9 +6220,17 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 					data.data.length - 1
 				];
 
-			const canGenerateAiReply =
+			const replySourceId =
 				latestMessage.direction === 'INBOUND' &&
-				latestMessage.status === 'RECEIVED';
+				latestMessage.status === 'RECEIVED'
+					? latestMessage.sales_message_id
+					: (latestMessage.status === 'DISCARDED' &&
+						latestMessage.source_inbound_message_id
+						? latestMessage.source_inbound_message_id
+						: 0);
+			const canGenerateAiReply = replySourceId > 0;
+			window.__aiSalesReplyTemplates =
+				data.reply_templates || {};
 
 			let contactName = researchTr('contact_label', 'CONTACT');
 
@@ -6329,6 +6337,7 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 									<span class="${getBubbleClass(message.status)}">
 										${escapeHtml(aiSalesEnumLabel('message_status_', message.status || 'DRAFT'))}
 									</span>
+									${message.reply_generation_method ? `<span class="bubble">${escapeHtml(trd.reply_method || 'Generation method')}: ${escapeHtml(trd['method_' + String(message.reply_generation_method).toLowerCase()] || message.reply_generation_method)}${message.reply_template_key ? ' · ' + escapeHtml(message.reply_template_key) : ''}${message.ai_model ? ' · ' + escapeHtml(message.ai_model) : ''}</span>` : ''}
 								</div>
 
 							</div>
@@ -6449,7 +6458,7 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 									<div class="ai-sales-message-actions ai-sales-draft-toolbar"><div class="ai-sales-draft-toolbar__primary">
 										<button type="button" class="button-style-agree approve-sales-message-btn" ${(message.possibly_stale || (message.outreach_review && !message.outreach_review.eligible_for_approval)) ? 'disabled' : ''} data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(message.outreach_review ? (trd.outreach_approve_exact||'Approve reviewed recipient, subject and content') : (trd.approve||'Approve'))}</button>${message.outreach_review ? `<label class="ai-sales-outreach-confirm"><input type="checkbox" class="ai-sales-outreach-confirm-checkbox" data-message-id="${message.sales_message_id}"> ${escapeHtml(trd.outreach_confirm_eligibility||'I confirm this recipient may be contacted by email')}</label><p class="ai-sales-approval-error" role="alert" hidden></p>` : ''}</div><div class="ai-sales-draft-toolbar__secondary">
 										<button type="button" class="neutral-btn edit-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.edit||'Edit')}</button>
-										${message.can_regenerate ? `<button type="button" class="neutral-btn regenerate-sales-message-btn" data-outreach-kind="${message.outreach_kind || ''}" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.regenerate||'Regenerate')}</button>` : `<span class="bubble bubble-warning">${escapeHtml(trd.legacy_no_source||'')}</span>`}
+										${message.can_regenerate ? `<button type="button" class="neutral-btn regenerate-sales-message-btn" data-method="${message.reply_generation_method || ''}" data-outreach-kind="${message.outreach_kind || ''}" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.regenerate||'Regenerate')}</button>` : `<span class="bubble bubble-warning">${escapeHtml(trd.legacy_no_source||'')}</span>`}
 										<button type="button" class="neutral-btn discard-sales-message-btn" data-message-id="${message.sales_message_id}" data-updated-at="${message.updated_at || ''}">${escapeHtml(trd.discard||'Discard')}</button>
 										</div>${message.possibly_stale ? `<div class="ai-sales-operational-panel ai-sales-operational-panel--warning ai-sales-stale-alert" role="alert">${escapeHtml(trd.stale_warning||'')}</div>` : ''}</div>
 								`
@@ -6476,23 +6485,26 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 									: ''
 							}
 
-							${
-								canGenerateAiReply &&
-								index === data.data.length - 1
-									? `
-										<div class="ai-sales-message-actions">
-											<button
-												type="button"
-												class="button-style-agree generate-ai-sales-reply-btn"
-												data-conversation-id="${conversationId}"
-											>
-												${escapeHtml(researchTr('generate_ai_reply', 'Generate AI reply'))}
-											</button>
-										</div>
-									`
-									: ''
-							}
-
+							${canGenerateAiReply && index === data.data.length - 1 ? `
+								<div class="ai-sales-message-actions ai-sales-reply-actions">
+									<button type="button" class="neutral-btn write-manual-reply-btn" data-conversation-id="${conversationId}" data-source-id="${replySourceId}">${escapeHtml(trd.write_manual_reply || 'Write manual reply')}</button>
+									<button type="button" class="neutral-btn use-template-reply-btn" data-conversation-id="${conversationId}" data-source-id="${replySourceId}">${escapeHtml(trd.use_template || 'Use reply template')}</button>
+									<button type="button" class="button-style-agree generate-ai-sales-reply-btn" data-conversation-id="${conversationId}">${escapeHtml(trd.generate_ai || researchTr('generate_ai_reply', 'Generate AI reply'))}</button>
+								</div>
+								<div class="ai-sales-reply-composer" hidden>
+									<label>${escapeHtml(trd.reply_language || 'Reply language')}
+									<select class="form-input-style ai-sales-reply-language"><option value="es">ES</option><option value="en">EN</option><option value="sv">SV</option></select></label>
+									<label class="ai-sales-reply-template-wrap" hidden>${escapeHtml(trd.use_template || 'Use reply template')}
+									<select class="form-input-style ai-sales-reply-template"></select></label>
+									<div class="ai-sales-reply-manual-fields">
+									<label>${escapeHtml(trd.reply_subject || 'Subject')}<input type="text" class="form-input-style ai-sales-reply-subject" style="width:100%;box-sizing:border-box"></label>
+									<label>${escapeHtml(trd.reply_body || 'Message')}<textarea class="form-input-style ai-sales-reply-body" rows="8" style="width:100%;box-sizing:border-box"></textarea></label>
+									</div>
+									<div style="display:flex;gap:8px;margin-top:8px">
+									<button type="button" class="button-style-agree create-reply-draft-btn" data-conversation-id="${conversationId}" data-source-id="${replySourceId}">${escapeHtml(trd.create_draft || 'Create draft')}</button>
+									<button type="button" class="neutral-btn cancel-reply-composer-btn">${escapeHtml(trd.cancel || 'Cancel')}</button>
+									</div>
+								</div>` : ''}
 						</div>
 					</div>
 				`).join('')}
@@ -9182,6 +9194,11 @@ document.addEventListener('click', async (e) => {
 				sales_message_id: regenBtn.dataset.messageId,
 				expected_updated_at: regenBtn.dataset.updatedAt || ''
 			};
+			if (!_isOutreach) {
+				// The confirmation above explicitly covers
+				// replacing operator-authored content.
+				_fields.overwrite_operator_content = '1';
+			}
 			if (_isOutreach) {
 				// Regeneration is internal draft preparation:
 				// no communication confirmation is sent or
@@ -9209,6 +9226,120 @@ document.addEventListener('click', async (e) => {
 		} else {
 			aiSalesDisableCard(regenBtn, false);
 			_consumePendingRefresh();
+		}
+		return;
+	}
+	const manualBtn = e.target.closest(
+		'.write-manual-reply-btn, .use-template-reply-btn');
+	if (manualBtn) {
+		const card = manualBtn.closest('.ai-sales-message');
+		const composer = card?.querySelector(
+			'.ai-sales-reply-composer');
+		if (!composer) return;
+		const isTemplate = manualBtn.classList.contains(
+			'use-template-reply-btn');
+		composer.dataset.mode = isTemplate
+			? 'template' : 'manual';
+		composer.hidden = false;
+		const templateWrap = composer.querySelector(
+			'.ai-sales-reply-template-wrap');
+		const manualFields = composer.querySelector(
+			'.ai-sales-reply-manual-fields');
+		if (templateWrap) templateWrap.hidden = !isTemplate;
+		if (manualFields) manualFields.hidden = isTemplate;
+		const fillTemplates = () => {
+			const lang = composer.querySelector(
+				'.ai-sales-reply-language')?.value || 'es';
+			const select = composer.querySelector(
+				'.ai-sales-reply-template');
+			if (!select) return;
+			const templates =
+				(window.__aiSalesReplyTemplates || {})[lang]
+				|| [];
+			select.replaceChildren(...templates.map(t => {
+				const option = document.createElement('option');
+				option.value = t.key;
+				option.textContent = t.subject;
+				return option;
+			}));
+		};
+		fillTemplates();
+		const langSelect = composer.querySelector(
+			'.ai-sales-reply-language');
+		if (langSelect && !langSelect.dataset.bound) {
+			langSelect.dataset.bound = '1';
+			langSelect.addEventListener(
+				'change', fillTemplates);
+		}
+		composer.querySelector(
+			isTemplate
+				? '.ai-sales-reply-template'
+				: '.ai-sales-reply-subject')?.focus();
+		return;
+	}
+	const cancelComposerBtn = e.target.closest(
+		'.cancel-reply-composer-btn');
+	if (cancelComposerBtn) {
+		const composer = cancelComposerBtn.closest(
+			'.ai-sales-reply-composer');
+		if (composer) composer.hidden = true;
+		return;
+	}
+	const createReplyBtn = e.target.closest(
+		'.create-reply-draft-btn');
+	if (createReplyBtn) {
+		if (createReplyBtn.disabled) return;
+		const composer = createReplyBtn.closest(
+			'.ai-sales-reply-composer');
+		const conversationId = Number(
+			createReplyBtn.dataset.conversationId);
+		const sourceId = Number(
+			createReplyBtn.dataset.sourceId);
+		if (!composer || !conversationId || !sourceId) return;
+		const mode = composer.dataset.mode || 'manual';
+		const fields = {
+			action: mode,
+			conversation_id: conversationId,
+			source_inbound_message_id: sourceId,
+			language: composer.querySelector(
+				'.ai-sales-reply-language')?.value || 'es'
+		};
+		if (mode === 'template') {
+			fields.template_key = composer.querySelector(
+				'.ai-sales-reply-template')?.value || '';
+		} else {
+			fields.subject = composer.querySelector(
+				'.ai-sales-reply-subject')?.value || '';
+			fields.message = composer.querySelector(
+				'.ai-sales-reply-body')?.value || '';
+		}
+		composer.querySelectorAll('button, select, input, textarea')
+			.forEach(el => { el.disabled = true; });
+		try {
+			const body = new FormData();
+			Object.entries(fields).forEach(([k, v]) =>
+				body.append(k, v));
+			const response = await fetch(
+				'api/create_sales_reply.php',
+				{ method: 'POST', body });
+			const data = await response.json();
+			if (!response.ok || !data.success) {
+				await aiSalesAlert(data.message
+					|| (window.__aiSalesTranslations || {})
+						.action_failed || '');
+				composer.querySelectorAll(
+					'button, select, input, textarea')
+					.forEach(el => { el.disabled = false; });
+				return;
+			}
+			window.__aiSalesRefresh(conversationId);
+		} catch (err) {
+			await aiSalesAlert(
+				(window.__aiSalesTranslations || {})
+					.connection_error || '');
+			composer.querySelectorAll(
+				'button, select, input, textarea')
+				.forEach(el => { el.disabled = false; });
 		}
 		return;
 	}

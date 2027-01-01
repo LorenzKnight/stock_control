@@ -341,6 +341,21 @@ class SalesMessageService
 			);
 		}
 
+		// Reply drafts: exact snapshot identity,
+		// classification, staleness and restrictions
+		// revalidated fail-closed before sending.
+		if ($channel === "EMAIL"
+			&& (int)($message["source_inbound_message_id"]
+				?? 0) > 0) {
+			$this->assertReplyDraftCurrent(
+				$message,
+				true,
+				[
+					'conversation' => $conversation,
+					'lead' => $lead,
+				]
+			);
+		}
 		// Sending uses only the confirmation bound into
 		// the approved snapshot; a caller-supplied
 		// confirmation can never substitute it.
@@ -464,6 +479,17 @@ class SalesMessageService
 					. implode(',', $sendReasons)
 				);
 			}
+			if ((int)($message["source_inbound_message_id"]
+					?? 0) > 0
+				&& (mb_strtolower(trim($email)) !== mb_strtolower(trim((string)(
+					$message['reply_recipient_email'] ?? ''
+				))) || $salesContactId !== (int)(
+					$message['reply_recipient_contact_id'] ?? 0
+				))) {
+				throw new \RuntimeException(
+					'OUTREACH_STALE: smtp_recipient_mismatch'
+				);
+			}
 			if ($this->isInitialLike($message)
 				&& (mb_strtolower($email) !== (string)(
 					$outreach['snapshot']['recipient_email'] ?? ''
@@ -581,6 +607,18 @@ class SalesMessageService
 					!== $expectedUpdatedAt) {
 				throw new \RuntimeException(
 					'OUTREACH_STALE: message_changed'
+				);
+			}
+			if ((int)($freshMessage[
+					"source_inbound_message_id"] ?? 0) > 0) {
+				$this->assertReplyDraftCurrent(
+					$freshMessage,
+					true,
+					[
+						'conversation' => $conversation,
+						'lead' => $lead,
+						'contact' => $contact,
+					]
 				);
 			}
 			$outreach = $this->assertOutreachCurrent(
@@ -1675,6 +1713,504 @@ class SalesMessageService
 	}
 
 
+	/**
+	 * Resolve and validate the exact reply context shared by
+	 * manual, template and AI reply generation. Fail closed
+	 * on identity mismatch, non-commercial classification,
+	 * suppression and active communication holds.
+	 *
+	 * @return array{conversation:array,lead:array,
+	 *   company:array,contact:array,source:array,
+	 *   recipient_email:string}
+	 */
+	private function replyContext(
+		int $conversationId,
+		int $sourceInboundMessageId,
+		bool $requireLatest = true,
+		?array $knownSource = null,
+		?array $known = null
+	): array {
+		$conversation = $known['conversation']
+			?? $this->conversationRepository
+				->findById($conversationId);
+		if ($conversation === null) {
+			throw new DraftGenerationDefinitiveException(
+				"Sales conversation not found."
+			);
+		}
+		if (strtoupper((string)(
+			$conversation["channel"] ?? "EMAIL"
+		)) !== "EMAIL") {
+			throw new DraftGenerationDefinitiveException(
+				"Reply drafts require an EMAIL conversation."
+			);
+		}
+		if (strtoupper(trim((string)(
+			$conversation["status"] ?? "OPEN"
+		))) === "CLOSED") {
+			throw new DraftGenerationDefinitiveException(
+				"Reply drafts require an open conversation."
+			);
+		}
+		$lead = $known['lead']
+			?? $this->leadRepository->findById(
+				(int)($conversation["sales_lead_id"] ?? 0)
+			);
+		if ($lead === null) {
+			throw new DraftGenerationDefinitiveException(
+				"Sales lead not found."
+			);
+		}
+		$company = $known['company']
+			?? ($this->companyRepository !== null
+				? $this->companyRepository->findById(
+					(int)($lead["sales_company_id"] ?? 0)
+				)
+				: [
+					"sales_company_id" => (int)(
+						$lead["sales_company_id"] ?? 0
+					),
+				]);
+		if ($company === null) {
+			throw new DraftGenerationDefinitiveException(
+				"Sales company not found."
+			);
+		}
+		// Exact recipient: the conversation contact only.
+		// The lead primary is never substituted, including
+		// when the conversation contact is missing: fail
+		// closed until the exact recipient is established.
+		$contactId = (int)(
+			$conversation["sales_contact_id"] ?? 0
+		);
+		if ($contactId <= 0) {
+			throw new DraftGenerationDefinitiveException(
+				"Sales contact not found for conversation."
+			);
+		}
+		$this->contactRepository ??=
+			new SalesContactRepository();
+		$contact = (isset($known['contact'])
+			&& (int)($known['contact']
+				["sales_contact_id"] ?? 0) === $contactId)
+			? $known['contact']
+			: $this->contactRepository
+				->findById($contactId);
+		if ($contact === null
+			|| (int)($contact["sales_company_id"] ?? 0)
+				!== (int)($company["sales_company_id"] ?? 0)) {
+			throw new DraftGenerationDefinitiveException(
+				"Sales contact does not belong to sales company."
+			);
+		}
+		$email = mb_strtolower(trim(
+			(string)($contact["email"] ?? '')
+		));
+		if ($email === ''
+			|| filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+			throw new DraftGenerationDefinitiveException(
+				"Sales contact does not have a valid email address."
+			);
+		}
+		if ($this->isDatabaseTrue(
+			$contact["do_not_contact"] ?? false
+		)) {
+			throw new DraftGenerationDefinitiveException(
+				"Sales contact is marked as do not contact."
+			);
+		}
+		$source = $knownSource
+			?? $this->repository->findById(
+				$sourceInboundMessageId
+			);
+		if ($source === null
+			|| (int)($source["conversation_id"] ?? 0)
+				!== $conversationId
+			|| (string)($source["direction"] ?? '')
+				!== "INBOUND"
+			|| (string)($source["status"] ?? '')
+				!== "RECEIVED") {
+			throw new DraftGenerationDefinitiveException(
+				"Source message must be an inbound message "
+				. "with RECEIVED status in this conversation."
+			);
+		}
+		// A reply to an older inbound while a newer one
+		// exists would be stale on creation.
+		if ($requireLatest
+			&& $this->repository->hasNewerInbound(
+				$conversationId,
+				$sourceInboundMessageId
+			)) {
+			throw new DraftGenerationDefinitiveException(
+				"STALE_DRAFT: newer inbound message exists."
+			);
+		}
+		// Only an eligible commercial reply may proceed.
+		// The canonical persisted event (earliest
+		// non-duplicate) decides when it carries a
+		// classification; a NULL classification or a
+		// legacy message without any event is classified
+		// deterministically from its actual content
+		// (body_text contract). Non-commercial,
+		// ambiguous and unclassified content never
+		// bypasses classification.
+		$event = $this->repository
+			->inboundClassificationForMessage(
+				$sourceInboundMessageId
+			);
+		if ($event !== null
+			&& (string)($event["review_status"] ?? '')
+				=== 'PENDING_REVIEW') {
+			throw new DraftGenerationDefinitiveException(
+				"Inbound message is pending review."
+			);
+		}
+		$classification = $event !== null
+			? trim((string)($event["classification"] ?? ''))
+			: '';
+		if ($classification === '') {
+			$classification = (new SalesInboundClassifier())
+				->classify([
+					'subject' => (string)(
+						$source["subject"] ?? ''
+					),
+					'body_text' => (string)(
+						$source["message"] ?? ''
+					),
+					'from_email' => $email,
+				])['classification'];
+		}
+		if ($classification
+			!== SalesInboundClassifier::COMMERCIAL_REPLY) {
+			throw new DraftGenerationDefinitiveException(
+				"Non-commercial inbound classification: "
+				. $classification
+			);
+		}
+		// Suppression + active holds, fail closed on lookup
+		// failure (suppressedEmails throws).
+		if (in_array(
+			$email,
+			$this->suppressedEmails(),
+			true
+		)) {
+			throw new DraftGenerationDefinitiveException(
+				"Recipient is suppressed or on communication hold."
+			);
+		}
+		return [
+			'conversation' => $conversation,
+			'lead' => $lead,
+			'company' => $company,
+			'contact' => $contact,
+			'source' => $source,
+			'recipient_email' => $email,
+		];
+	}
+
+	/**
+	 * Fail-closed currentness for an existing reply
+	 * draft (edit/approve/send/regenerate): persisted
+	 * recipient snapshot present and still identical to
+	 * the exact conversation contact/email, source
+	 * classification still commercial, no newer inbound
+	 * (when required), suppression/holds/DNC enforced
+	 * via replyContext(). Legacy drafts without a
+	 * snapshot are blocked, never silently rebound.
+	 */
+	private function assertReplyDraftCurrent(
+		array $message,
+		bool $requireLatest = true,
+		?array $known = null
+	): array {
+		$sourceId = (int)(
+			$message["source_inbound_message_id"] ?? 0
+		);
+		$conversationId = (int)(
+			$message["conversation_id"] ?? 0
+		);
+		$snapshotContactId = (int)(
+			$message["reply_recipient_contact_id"] ?? 0
+		);
+		$snapshotEmail = mb_strtolower(trim((string)(
+			$message["reply_recipient_email"] ?? ''
+		)));
+		if ($sourceId <= 0 || $conversationId <= 0
+			|| $snapshotContactId <= 0
+			|| $snapshotEmail === '') {
+			throw new DraftGenerationDefinitiveException(
+				"Reply draft has no exact recipient "
+				. "snapshot; discard and recreate it."
+			);
+		}
+		$context = $this->replyContext(
+			$conversationId,
+			$sourceId,
+			$requireLatest,
+			null,
+			$known
+		);
+		if ((int)($context['contact']
+				["sales_contact_id"] ?? 0)
+				!== $snapshotContactId
+			|| $context['recipient_email']
+				!== $snapshotEmail) {
+			throw new DraftGenerationDefinitiveException(
+				"Reply recipient changed since draft "
+				. "creation; discard and recreate it."
+			);
+		}
+		return $context;
+	}
+
+	/** Operator edit gate for reply drafts. */
+	public function assertReplyDraftEditable(
+		int $salesMessageId
+	): void {
+		$message = $this->repository->findById(
+			$salesMessageId
+		);
+		if ($message === null
+			|| (int)($message[
+				"source_inbound_message_id"] ?? 0) <= 0) {
+			throw new DraftGenerationDefinitiveException(
+				"Reply draft not found."
+			);
+		}
+		$this->assertReplyDraftCurrent($message);
+	}
+
+	private static function validateReplyContent(
+		string $subject,
+		string $body
+	): array {
+		$subject = trim(preg_replace(
+			'/\s+/u',
+			' ',
+			$subject
+		) ?? '');
+		$body = trim($body);
+		if ($subject === '' || mb_strlen($subject) > 500) {
+			throw new \InvalidArgumentException(
+				"A reply subject of at most 500 characters "
+				. "is required."
+			);
+		}
+		if ($body === '' || mb_strlen($body) > 20000) {
+			throw new \InvalidArgumentException(
+				"A reply body of at most 20000 characters "
+				. "is required."
+			);
+		}
+		SalesReplyTemplateCatalog::assertNoPlaceholders(
+			$subject
+		);
+		SalesReplyTemplateCatalog::assertNoPlaceholders(
+			$body
+		);
+		return [$subject, $body];
+	}
+
+	/**
+	 * Create an operator-authored reply draft without any
+	 * AI provider involvement. Serialized with AI draft
+	 * generation on the same per-conversation lock; the
+	 * partial unique index guarantees one active draft per
+	 * inbound message even under races the lock cannot see.
+	 */
+	public function createManualReplyDraft(
+		int $conversationId,
+		int $sourceInboundMessageId,
+		string $subject,
+		string $body,
+		string $method = 'MANUAL',
+		?string $templateKey = null,
+		?string $language = null,
+		?array $expectedRecipient = null
+	): array {
+		if ($conversationId <= 0
+			|| $sourceInboundMessageId <= 0) {
+			throw new \InvalidArgumentException(
+				"Invalid conversation or source message ID."
+			);
+		}
+		if (!in_array($method, ['MANUAL', 'TEMPLATE'], true)) {
+			throw new \InvalidArgumentException(
+				"Manual reply method must be MANUAL or TEMPLATE."
+			);
+		}
+		if ($method === 'TEMPLATE'
+			&& ($templateKey === null
+				|| !in_array(
+					$templateKey,
+					SalesReplyTemplateCatalog::KEYS,
+					true
+				))) {
+			throw new \InvalidArgumentException(
+				"Unknown reply template."
+			);
+		}
+		if ($language !== null && !in_array(
+			$language,
+			SalesReplyTemplateCatalog::LANGUAGES,
+			true
+		)) {
+			throw new \InvalidArgumentException(
+				"Unsupported reply language."
+			);
+		}
+		[$subject, $body] = self::validateReplyContent(
+			$subject,
+			$body
+		);
+		if (!$this->repository->acquireAiDraftLock(
+			$conversationId
+		)) {
+			throw new DraftGenerationLockConflictException(
+				"Another draft operation is finishing "
+				. "for this conversation; retry in a "
+				. "few seconds."
+			);
+		}
+		try {
+			$context = $this->replyContext(
+				$conversationId,
+				$sourceInboundMessageId
+			);
+			if ($expectedRecipient !== null
+				&& ((int)($expectedRecipient['contact_id']
+						?? 0) !== (int)($context['contact']
+						["sales_contact_id"] ?? 0)
+					|| mb_strtolower(trim((string)(
+						$expectedRecipient['email'] ?? ''
+					))) !== $context['recipient_email'])) {
+				throw new DraftGenerationDefinitiveException(
+					"Reply recipient changed; reload and "
+					. "retry."
+				);
+			}
+			$existing = $this->repository
+				->findBySourceInboundMessageId(
+					$sourceInboundMessageId
+				);
+			if ($existing !== null
+				&& (string)($existing["status"] ?? '')
+					!== 'DISCARDED') {
+				throw new DraftGenerationDefinitiveException(
+					"An active reply draft already exists "
+					. "for this inbound message."
+				);
+			}
+			$now = date("Y-m-d H:i:s");
+			$id = $this->repository->createAiDraft([
+				"conversation_id" => $conversationId,
+				"source_inbound_message_id" =>
+					$sourceInboundMessageId,
+				"direction" => "OUTBOUND",
+				"sender_type" => "USER",
+				"subject" => $subject,
+				"message" => $body,
+				"status" => "PENDING_APPROVAL",
+				"ai_generated" => false,
+				"ai_model" => null,
+				"reply_generation_method" => $method,
+				"reply_template_key" => $method === 'TEMPLATE'
+					? $templateKey : null,
+				"reply_language" => $language,
+				"reply_recipient_contact_id" => (int)(
+					$context['contact']
+						["sales_contact_id"] ?? 0
+				),
+				"reply_recipient_email" =>
+					$context['recipient_email'],
+				"approved" => false,
+				"updated_at" => $now,
+			]);
+			return [
+				"sales_message_id" => $id,
+				"conversation_id" => $conversationId,
+				"sales_lead_id" => (int)(
+					$context['lead']["sales_lead_id"] ?? 0
+				),
+				"source_inbound_message_id" =>
+					$sourceInboundMessageId,
+				"recipient_email" =>
+					$context['recipient_email'],
+				"status" => "PENDING_APPROVAL",
+				"reply_generation_method" => $method,
+				"reply_template_key" => $method === 'TEMPLATE'
+					? $templateKey : null,
+				"reply_language" => $language,
+				"created" => true,
+				"created_at" => $now,
+			];
+		} finally {
+			$this->repository->releaseAiDraftLock(
+				$conversationId
+			);
+		}
+	}
+
+	/**
+	 * Create a reply draft from a deterministic template.
+	 * Variables are derived server-side from the exact
+	 * conversation contact/company; operators may edit the
+	 * resulting draft afterwards.
+	 */
+	public function createTemplateReplyDraft(
+		int $conversationId,
+		int $sourceInboundMessageId,
+		string $templateKey,
+		string $language,
+		?string $capabilityKey = null,
+		?string $subjectOverride = null,
+		?string $bodyOverride = null
+	): array {
+		// Read-only context for template variables;
+		// createManualReplyDraft() revalidates exact
+		// identity under the short creation lock and
+		// rejects if the recipient changed meanwhile.
+		$context = $this->replyContext(
+			$conversationId,
+			$sourceInboundMessageId
+		);
+		$contact = $context['contact'];
+		$contactName = trim(
+			(string)($contact["first_name"] ?? '')
+			. ' '
+			. (string)($contact["last_name"] ?? '')
+		);
+		$rendered = SalesReplyTemplateCatalog::render(
+			$templateKey,
+			$language,
+			[
+				'contact_name' => $contactName,
+				'company_name' => (string)(
+					$context['company']["name"]
+					?? $context['company']["company_name"]
+					?? ''
+				),
+			],
+			$capabilityKey
+				?? 'real_time_movements'
+		);
+		return $this->createManualReplyDraft(
+			$conversationId,
+			$sourceInboundMessageId,
+			$subjectOverride ?? $rendered['subject'],
+			$bodyOverride ?? $rendered['body'],
+			'TEMPLATE',
+			$templateKey,
+			$language,
+			[
+				'contact_id' => (int)($context['contact']
+					["sales_contact_id"] ?? 0),
+				'email' => $context['recipient_email'],
+			]
+		);
+	}
+
 	public function generateAiDraft(
 		int $conversationId,
 		?int $sourceInboundMessageId = null
@@ -1694,15 +2230,12 @@ class SalesMessageService
 			);
 		}
 
-		if (!$this->repository->acquireAiDraftLock($conversationId)) {
-			throw new DraftGenerationLockConflictException(
-				"AI draft generation is already running for this conversation."
-			);
-		}
-
+		// No draft lock is held during the AI provider
+		// call: manual/template creation stays available
+		// while AI is slow or unavailable. Persistence
+		// below is fenced under a short lock instead.
 		$draftCreated = false;
-
-		try {
+		{
 
 			$conversation =
 				$this->conversationRepository
@@ -1775,10 +2308,7 @@ class SalesMessageService
 			$salesContactId =
 				(int)(
 					$conversation["sales_contact_id"]
-						??
-					$lead["primary_contact_id"]
-						??
-					0
+						?? 0
 				);
 
 			if ($salesContactId <= 0) {
@@ -1924,13 +2454,33 @@ class SalesMessageService
 				$sourceIndex + 1
 			);
 
+			// Fail-closed reply eligibility
+			// (classification, suppression, holds, exact
+			// recipient) before returning an existing
+			// draft or invoking AI. An existing active
+			// manual/template draft is never overwritten.
+			$replyContext = $this->replyContext(
+				$conversationId,
+				$sourceInboundMessageId,
+				false,
+				$sourceMessage,
+				[
+					'conversation' => $conversation,
+					'lead' => $lead,
+					'company' => $company,
+					'contact' => $contact,
+				]
+			);
+
 			$existingDraft = $this->repository
 				->findBySourceInboundMessageId(
 					$sourceInboundMessageId
 				);
 
-			if ($existingDraft !== null) {
-				// Idempotent: a draft for this exact source
+			if ($existingDraft !== null
+				&& (string)($existingDraft["status"] ?? '')
+					!== 'DISCARDED') {
+				// Idempotent: an active draft for this source
 				// message already exists (for example, a retry
 				// after generation succeeded but a later
 				// operation failed). Return it instead of
@@ -1971,6 +2521,16 @@ class SalesMessageService
 							?? null
 				];
 			}
+
+			$fenceMaxDraftId = $this->repository
+				->maxDraftIdForSource(
+					$sourceInboundMessageId
+				);
+			$newerInboundBefore = $this->repository
+				->hasNewerInbound(
+					$conversationId,
+					$sourceInboundMessageId
+				);
 
 			$contactName =
 				trim(
@@ -2022,98 +2582,173 @@ class SalesMessageService
 			$this->assertCompleteGeneratedMessage(
 				(string)($generatedReply["message"] ?? '')
 			);
-			$now =
-				date(
-					"Y-m-d H:i:s"
+			// Short fenced finalization: revalidate exact
+			// identity/classification/restrictions, never
+			// overwrite a manual draft that won the race,
+			// and never recreate a draft the operator
+			// created and discarded during the AI call.
+			if (!$this->repository->acquireAiDraftLock(
+				$conversationId
+			)) {
+				throw new DraftGenerationLockConflictException(
+					"Another draft operation is finishing "
+					. "for this conversation; retry in a "
+					. "few seconds."
 				);
-
-
-			$salesMessageId =
-				$this->repository
-					->createAiDraft([
-						"conversation_id" =>
-							$conversationId,
-
+			}
+			try {
+				$raced = $this->repository
+					->findBySourceInboundMessageId(
+						$sourceInboundMessageId
+					);
+				if ($raced !== null
+					&& (string)($raced["status"] ?? '')
+						!== 'DISCARDED') {
+					$draftCreated = true;
+					return [
+						"sales_message_id" => (int)(
+							$raced["sales_message_id"] ?? 0
+						),
+						"conversation_id" => $conversationId,
+						"sales_lead_id" => $salesLeadId,
 						"source_inbound_message_id" =>
 							$sourceInboundMessageId,
-
-						"direction" =>
-							"OUTBOUND",
-
-						"sender_type" =>
-							"AI",
-
-						"subject" =>
-							$generatedReply["subject"]
-								?? null,
-
-						"message" =>
-							$generatedReply["message"],
-
-						"status" =>
-							"PENDING_APPROVAL",
-
-						"ai_generated" =>
-							true,
-
+						"status" => (string)(
+							$raced["status"]
+								?? "PENDING_APPROVAL"
+						),
 						"ai_model" =>
-							$generatedReply["model"]
-								?? null,
-
-						"approved" =>
-							false,
-
-						"updated_at" =>
-							$now
-					]);
-
-
-			$draftCreated = true;
-
-			return [
-				"sales_message_id" =>
-					$salesMessageId,
-
-				"conversation_id" =>
+							$raced["ai_model"] ?? null,
+						"created" => false,
+						"created_at" =>
+							$raced["created_at"] ?? null,
+					];
+				}
+				if ($raced !== null
+					&& (int)($raced["sales_message_id"]
+						?? 0) > $fenceMaxDraftId) {
+					throw new DraftGenerationDefinitiveException(
+						"draft_discarded"
+					);
+				}
+				$finalContext = $this->replyContext(
 					$conversationId,
-
-				"sales_lead_id" =>
-					$salesLeadId,
-
-				"source_inbound_message_id" =>
 					$sourceInboundMessageId,
-
-				"status" =>
-					"PENDING_APPROVAL",
-
-				"ai_model" =>
-					$generatedReply["model"]
-						?? null,
-
-				"created" =>
-					true,
-
-				"created_at" =>
-					$now
-			];
-
-		} finally {
-			try {
-				$this->repository->releaseAiDraftLock(
-					$conversationId
+					false,
+					$sourceMessage
 				);
-			} catch (\Throwable $releaseError) {
-				error_log(
-					'[AI Sales] Could not release AI draft lock'
-					. ' for conversation ' . $conversationId
-					. ': ' . $releaseError->getMessage()
-				);
-
-				// A release failure must not mask the original
-				// exception. It is only surfaced when generation
-				// itself succeeded.
-				if ($draftCreated) {
-					throw $releaseError;
+				if ((int)($finalContext['contact']
+						["sales_contact_id"] ?? 0)
+						!== $salesContactId
+					|| $finalContext['recipient_email']
+						!== $replyContext['recipient_email']) {
+					throw new DraftGenerationDefinitiveException(
+						"Reply recipient changed during "
+						. "generation."
+					);
+				}
+				if (!$newerInboundBefore
+					&& $this->repository->hasNewerInbound(
+						$conversationId,
+						$sourceInboundMessageId
+					)) {
+					throw new DraftGenerationDefinitiveException(
+						"STALE_DRAFT: newer inbound "
+						. "message exists."
+					);
+				}
+				$now = date("Y-m-d H:i:s");
+				try {
+					$salesMessageId = $this->repository
+						->createAiDraft([
+							"conversation_id" =>
+								$conversationId,
+							"source_inbound_message_id" =>
+								$sourceInboundMessageId,
+							"direction" => "OUTBOUND",
+							"sender_type" => "AI",
+							"subject" =>
+								$generatedReply["subject"]
+									?? null,
+							"message" =>
+								$generatedReply["message"],
+							"status" => "PENDING_APPROVAL",
+							"ai_generated" => true,
+							"ai_model" =>
+								$generatedReply["model"]
+									?? null,
+							"reply_generation_method" => "AI",
+							"reply_recipient_contact_id" =>
+								$salesContactId,
+							"reply_recipient_email" =>
+								$replyContext[
+									'recipient_email'],
+							"approved" => false,
+							"updated_at" => $now,
+						]);
+				} catch (\Throwable $insertError) {
+					// Unique active-draft index backstop:
+					// a concurrent creator won; return
+					// its draft instead of erroring.
+					$winner = $this->repository
+						->findBySourceInboundMessageId(
+							$sourceInboundMessageId
+						);
+					if ($winner === null
+						|| (string)($winner["status"]
+							?? '') === 'DISCARDED') {
+						throw $insertError;
+					}
+					$draftCreated = true;
+					return [
+						"sales_message_id" => (int)(
+							$winner["sales_message_id"]
+								?? 0
+						),
+						"conversation_id" =>
+							$conversationId,
+						"sales_lead_id" => $salesLeadId,
+						"source_inbound_message_id" =>
+							$sourceInboundMessageId,
+						"status" => (string)(
+							$winner["status"]
+								?? "PENDING_APPROVAL"
+						),
+						"ai_model" =>
+							$winner["ai_model"] ?? null,
+						"created" => false,
+						"created_at" =>
+							$winner["created_at"] ?? null,
+					];
+				}
+				$draftCreated = true;
+				return [
+					"sales_message_id" => $salesMessageId,
+					"conversation_id" => $conversationId,
+					"sales_lead_id" => $salesLeadId,
+					"source_inbound_message_id" =>
+						$sourceInboundMessageId,
+					"status" => "PENDING_APPROVAL",
+					"ai_model" =>
+						$generatedReply["model"] ?? null,
+					"created" => true,
+					"created_at" => $now,
+				];
+			} finally {
+				try {
+					$this->repository->releaseAiDraftLock(
+						$conversationId
+					);
+				} catch (\Throwable $releaseError) {
+					if ($draftCreated) {
+						error_log(
+							'[AI Sales] Could not release '
+							. 'AI draft lock for conversation '
+							. $conversationId
+						);
+					} else {
+						throw $releaseError;
+					}
 				}
 			}
 		}
@@ -2810,6 +3445,10 @@ class SalesMessageService
 			);
 		}
 
+		if ((int)($message["source_inbound_message_id"]
+				?? 0) > 0) {
+			$this->assertReplyDraftCurrent($message);
+		}
 		$outreach = $this->assertOutreachCurrent(
 			$message,
 			$operatorConfirmation,
@@ -2825,7 +3464,8 @@ class SalesMessageService
 	}
 	public function regenerateDraft(
 		int $salesMessageId,
-		string $expectedUpdatedAt
+		string $expectedUpdatedAt,
+		bool $overwriteOperatorContent = false
 	): bool {
 		$draft = $this->repository->findById(
 			$salesMessageId
@@ -2859,69 +3499,81 @@ class SalesMessageService
 		) {
 			return false;
 		}
-		if (!$this->repository->acquireAiDraftLock(
-			$conversationId
-		)) {
-			throw new DraftGenerationLockConflictException(
-				"AI draft generation is already running."
+		// Operator-authored content is never silently
+		// overwritten: explicit confirmation is required
+		// to replace a manual/template (or manually edited)
+		// draft with AI output.
+		$method = (string)(
+			$draft["reply_generation_method"] ?? ''
+		);
+		if (!$overwriteOperatorContent
+			&& in_array($method, ['MANUAL', 'TEMPLATE'], true)) {
+			throw new DraftGenerationDefinitiveException(
+				"Operator-authored draft requires explicit "
+				. "confirmation before AI regeneration."
 			);
 		}
-		try {
-			$messages = array_values(array_filter(
-				$this->getMessagesByConversation(
-					$conversationId
-				),
-				fn ($m) =>
-					$m["sales_message_id"] <= $sourceId
-			));
-			$this->aiSalesAgentClient ??=
-				new AiSalesAgentClient();
-			$conversation = $this->conversationRepository
-				->findById($conversationId) ?? [];
-			$lead = $this->leadRepository->findById(
-				(int)($conversation["sales_lead_id"] ?? 0)
-			) ?? [];
-			$this->companyRepository ??=
-				new SalesCompanyRepository();
-			$company = $this->companyRepository->findById(
-				(int)($lead["sales_company_id"] ?? 0)
-			) ?? [];
-			$this->contactRepository ??=
-				new SalesContactRepository();
-			$contact = $this->contactRepository->findById(
-				(int)($conversation["sales_contact_id"]
-					?? $lead["primary_contact_id"] ?? 0)
-			) ?? [];
-			$contactName = trim(
-				($contact["first_name"] ?? '') . ' ' .
-				($contact["last_name"] ?? '')
-			);
-			$generated = $this->aiSalesAgentClient
-				->generateReply($this->buildDraftContext(
-					$company,
-					$contactName,
-					$contact,
-					$lead,
-					$conversation,
-					$this->buildDraftMessageContext(
-					$messages,
-					$source
-				)));
-			$this->assertCompleteGeneratedMessage(
-				(string)($generated["message"] ?? '')
-			);
-			return $this->repository->editDraft(
-				$salesMessageId,
-				(string)$generated["message"],
-				$expectedUpdatedAt
-			);
-		} finally {
-			$this->repository->releaseAiDraftLock(
+		// Exact identity/classification/staleness gate
+		// before any AI invocation. No draft lock is
+		// held during the provider call, so manual
+		// creation/edit/discard stay available; the
+		// optimistic-concurrency replace below makes
+		// any concurrent operator action win.
+		$context = $this->assertReplyDraftCurrent($draft, false);
+		$messages = array_values(array_filter(
+			$this->getMessagesByConversation(
 				$conversationId
-			);
+			),
+			fn ($m) =>
+				$m["sales_message_id"] <= $sourceId
+		));
+		$this->aiSalesAgentClient ??=
+			new AiSalesAgentClient();
+		$contact = $context['contact'];
+		$contactName = trim(
+			($contact["first_name"] ?? '') . ' ' .
+			($contact["last_name"] ?? '')
+		);
+		$generated = $this->aiSalesAgentClient
+			->generateReply($this->buildDraftContext(
+				$context['company'],
+				$contactName,
+				$contact,
+				$context['lead'],
+				$context['conversation'],
+				$this->buildDraftMessageContext(
+				$messages,
+				$source
+			)));
+		$this->assertCompleteGeneratedMessage(
+			(string)($generated["message"] ?? '')
+		);
+		// Revalidate after the provider call: recipient,
+		// classification, restrictions and staleness may
+		// have changed while AI was running. AI failure
+		// above preserves the existing draft untouched.
+		$fresh = $this->repository->findById(
+			$salesMessageId
+		);
+		if ($fresh === null
+			|| (string)($fresh["updated_at"] ?? '')
+				!== $expectedUpdatedAt
+			|| !in_array($fresh["status"] ?? '', [
+				"PENDING_APPROVAL", "APPROVED", "DRAFT",
+			], true)) {
+			return false;
 		}
+		$this->assertReplyDraftCurrent($fresh, false);
+		return $this->repository->replaceReplyDraft(
+			$salesMessageId,
+			isset($generated["subject"])
+				? (string)$generated["subject"] : null,
+			(string)$generated["message"],
+			$expectedUpdatedAt,
+			isset($generated["model"])
+				? (string)$generated["model"] : null
+		);
 	}
-
 
 	private function assertCompleteGeneratedMessage(string $message): void
 	{

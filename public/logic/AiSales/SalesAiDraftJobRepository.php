@@ -184,6 +184,11 @@ class SalesAiDraftJobRepository
                          WHERE draft.source_inbound_message_id
                                = job.source_inbound_message_id
                            AND draft.status = 'DISCARDED'
+                     ) AND NOT EXISTS (
+                         SELECT 1 FROM sales_messages active
+                         WHERE active.source_inbound_message_id
+                               = job.source_inbound_message_id
+                           AND active.status <> 'DISCARDED'
                      )
                      THEN attempts
                      WHEN EXISTS (
@@ -213,6 +218,11 @@ class SalesAiDraftJobRepository
                          WHERE draft.source_inbound_message_id
                                = job.source_inbound_message_id
                            AND draft.status = 'DISCARDED'
+                     ) AND NOT EXISTS (
+                         SELECT 1 FROM sales_messages active
+                         WHERE active.source_inbound_message_id
+                               = job.source_inbound_message_id
+                           AND active.status <> 'DISCARDED'
                      )
                      THEN 'FAILED'
                      WHEN EXISTS (
@@ -245,6 +255,11 @@ class SalesAiDraftJobRepository
                          WHERE draft.source_inbound_message_id
                                = job.source_inbound_message_id
                            AND draft.status = 'DISCARDED'
+                     ) AND NOT EXISTS (
+                         SELECT 1 FROM sales_messages active
+                         WHERE active.source_inbound_message_id
+                               = job.source_inbound_message_id
+                           AND active.status <> 'DISCARDED'
                      )
                      THEN 'draft_discarded'
                      ELSE 'Recovered abandoned job.'
@@ -452,7 +467,10 @@ class SalesAiDraftJobRepository
                     j.last_error, j.updated_at,
                     EXISTS (SELECT 1 FROM sales_messages d
                      WHERE d.source_inbound_message_id = j.source_inbound_message_id
-                       AND d.status = 'DISCARDED') AS draft_discarded
+                       AND d.status = 'DISCARDED')
+                    AND NOT EXISTS (SELECT 1 FROM sales_messages a
+                     WHERE a.source_inbound_message_id = j.source_inbound_message_id
+                       AND a.status <> 'DISCARDED') AS draft_discarded
              FROM sales_ai_draft_jobs j
              JOIN sales_messages m
                ON m.sales_message_id =
@@ -679,7 +697,10 @@ class SalesAiDraftJobRepository
                      updated_at = CURRENT_TIMESTAMP
                  WHERE source_inbound_message_id = $1
                    AND status = 'FAILED'
-                   AND NOT EXISTS (SELECT 1 FROM sales_messages d WHERE d.source_inbound_message_id = $1 AND d.status = 'DISCARDED')
+                   AND NOT (
+                       EXISTS (SELECT 1 FROM sales_messages d WHERE d.source_inbound_message_id = $1 AND d.status = 'DISCARDED')
+                       AND NOT EXISTS (SELECT 1 FROM sales_messages a WHERE a.source_inbound_message_id = $1 AND a.status <> 'DISCARDED')
+                   )
                  RETURNING source_inbound_message_id",
                 [$sourceInboundMessageId]
             );
