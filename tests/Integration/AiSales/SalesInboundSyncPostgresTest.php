@@ -1403,6 +1403,10 @@ final class SalesInboundSyncPostgresTest extends TestCase
 		// 009 below so later suites keep their schema.
 		$this->query(
 			'DROP TABLE IF EXISTS'
+			. ' sales_communication_hold_events'
+		);
+		$this->query(
+			'DROP TABLE IF EXISTS'
 			. ' sales_communication_holds'
 		);
 		$this->query(

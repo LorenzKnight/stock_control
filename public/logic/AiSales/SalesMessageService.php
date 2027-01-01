@@ -947,7 +947,8 @@ class SalesMessageService
 		?string $subject = null,
 		?string $providerMessageId = null,
 		?string $inReplyTo = null,
-		?string $references = null
+		?string $references = null,
+		bool $classificationVerified = false
 	): array {
 		if ($conversationId <= 0) {
 			throw new \InvalidArgumentException(
@@ -962,6 +963,35 @@ class SalesMessageService
 			throw new \InvalidArgumentException(
 				"Message cannot be empty."
 			);
+		}
+
+		if (!$classificationVerified) {
+			// Manual registration path: deterministic
+			// classification cannot be bypassed. An
+			// opt-out, bounce or auto-reply must never
+			// enter the commercial lifecycle (REPLIED
+			// stage + AI draft) through this method.
+			// The mailbox processor passes true only
+			// after classifying (or an operator
+			// override) and routing as commercial.
+			$classification =
+				(new SalesInboundClassifier())->classify([
+					"subject" => $subject,
+					"body_text" => $message,
+					"from_email" => null,
+					"headers" => []
+				]);
+			if (
+				$classification["classification"]
+				!== SalesInboundClassifier::COMMERCIAL_REPLY
+			) {
+				throw new \InvalidArgumentException(
+					"Manual inbound message classified as "
+					. $classification["classification"]
+					. "; only commercial replies can be"
+					. " registered manually."
+				);
+			}
 		}
 
 

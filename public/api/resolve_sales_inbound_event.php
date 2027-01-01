@@ -21,11 +21,17 @@ try {
 		$userId,
 		[
 			"classification" => $input["classification"] ?? null,
-			"reason" => $input["reason"] ?? null
+			"reason" => $input["reason"] ?? null,
+			// Optimistic stale-view guard: the version
+			// the operator actually saw in the queue.
+			"expected_updated_at" => $input["expected_updated_at"] ?? null
 		]
 	);
 	$response = ["success" => true, "message" => "Inbound event resolved.", "data" => $event];
-} catch (InvalidArgumentException $e) {
+} catch (InvalidArgumentException | RuntimeException $e) {
+	// Service messages are controlled operator-facing
+	// categories (stale view, not pending review,
+	// blocking event, historical); no internals.
 	$response["message"] = $e->getMessage();
 } catch (Throwable $e) {
 	error_log("[AI Sales] resolve inbound event failed: " . (new ReflectionClass($e))->getShortName());

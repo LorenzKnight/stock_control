@@ -51,10 +51,14 @@ namespace App\AiSales;
  * the reply lifecycle (lead REPLIED + AI draft job).
  * Auto-replies, out-of-office, bounces and opt-outs
  * are routed without drafts or stage changes;
- * opt-outs and untrusted bounces create a reversible
- * communication hold pending operator review, and
- * only a DSN anchored to our sent message with the
- * exact conversation recipient becomes suppression.
+ * opt-outs and bounces create a reversible
+ * communication hold pending operator review. A DSN
+ * is never authenticated - quoting our outbound
+ * Message-ID and naming the exact recipient proves
+ * nothing - so inbound mail alone never suppresses;
+ * only an authorized operator confirming in review
+ * registers permanent suppression, with the reason
+ * of the event (hard bounce stays HARD_BOUNCE).
  * Ambiguous/unclassified events are quarantined for
  * human review. Historical events are classified for
  * visibility but never routed or replayed.
@@ -74,8 +78,6 @@ class SalesMailboxProcessor
     private SalesInboundClassifier $classifier;
 
     private SalesCommunicationHoldRepository $holds;
-
-    private SalesOutreachJobRepository $suppressions;
 
     public function __construct(
         private SalesInboundMailbox $mailbox,
@@ -100,8 +102,10 @@ class SalesMailboxProcessor
             ?? new SalesInboundClassifier();
         $this->holds = $holds
             ?? new SalesCommunicationHoldRepository();
-        $this->suppressions = $suppressions
-            ?? new SalesOutreachJobRepository();
+        // $suppressions is accepted for constructor
+        // compatibility only: inbound routing never
+        // suppresses anymore (see routeHardBounce()).
+        unset($suppressions);
     }
 
     public function process(
@@ -890,7 +894,16 @@ class SalesMailboxProcessor
                 $classification['policy_version'],
             'classification_signals' =>
                 $classification['signals'],
-            'review_status' => 'NOT_REQUIRED'
+            'review_status' => 'NOT_REQUIRED',
+            // Exact DSN affected-recipient snapshot
+            // (valid addresses only). blocking_email is
+            // set atomically at routing time, never for
+            // historical mail.
+            'affected_recipient' => self::validEmail(
+                $classification['affected_recipient']
+                    ?? null
+            ),
+            'blocking_email' => null
         ];
 
         if ($historical && $messageId !== null) {
@@ -924,6 +937,20 @@ class SalesMailboxProcessor
                 $attempts >= self::MAX_EVENT_ATTEMPTS;
 
             try {
+                $current = $this->events->findEvent(
+                    (int)$event["sales_inbound_event_id"]
+                );
+                if (
+                    $current !== null
+                    && ($current['review_status'] ?? '')
+                        === 'RESOLVED'
+                ) {
+                    // An operator decision landed while
+                    // routing was in flight; never
+                    // overwrite it with a retry state.
+                    $stats["skipped"]++;
+                    return true;
+                }
                 $this->events->updateEvent(
                     (int)$event["sales_inbound_event_id"],
                     [
@@ -976,19 +1003,23 @@ class SalesMailboxProcessor
      *   operator review (From is forgeable, so an
      *   inbound opt-out alone never irreversibly
      *   suppresses; the hold still blocks sending).
-     * - HARD_BOUNCE: suppression only when the DSN is
-     *   anchored to our sent message and its affected
-     *   recipient is exactly the conversation contact;
-     *   otherwise a pending-review hold or quarantine.
+     * - HARD_BOUNCE: always a pending-review hold on
+     *   the exact affected recipient (or quarantine
+     *   when none is known). Anchoring to our sent
+     *   message does not authenticate a DSN, so it
+     *   never suppresses by itself.
      * - SOFT_BOUNCE / AUTO_REPLY / OUT_OF_OFFICE:
      *   recorded, no suppression, no hold.
      * - AMBIGUOUS / UNCLASSIFIED: quarantine for human
      *   review (with a hold when an opt-out signal is
      *   part of the ambiguity).
      *
-     * Side effects are idempotent (unique active hold,
-     * suppression upsert, Message-ID dedupe), so a
-     * FAILED retry cannot duplicate them.
+     * Side effects are idempotent and atomic per
+     * event (one active hold per email, one active
+     * association per event, Message-ID dedupe), so a
+     * FAILED retry cannot duplicate them, and an
+     * event an operator already resolved is never
+     * routed again.
      */
     public function processEvent(
         array $event,
@@ -1003,6 +1034,19 @@ class SalesMailboxProcessor
              'HISTORICAL', 'DUPLICATE'],
             true
         )) {
+            $stats["skipped"]++;
+            return;
+        }
+
+        if (
+            ($event['review_status'] ?? '')
+                === 'RESOLVED'
+        ) {
+            // Operator already decided (confirm,
+            // release or dismiss) after an override
+            // requeue: routing again could recreate a
+            // released hold or register a message the
+            // operator closed. Never replay.
             $stats["skipped"]++;
             return;
         }
@@ -1042,7 +1086,11 @@ class SalesMailboxProcessor
                     $event['classification_signals'],
                     true
                 ) ?: []) : [],
-                'affected_recipient' => null
+                // Persisted DSN snapshot wins over any
+                // reconstruction from the contact row.
+                'affected_recipient' => self::validEmail(
+                    $event['affected_recipient'] ?? null
+                )
             ]
             : $this->classifier->classify([
                 'subject' => $event['subject'] ?? null,
@@ -1062,7 +1110,11 @@ class SalesMailboxProcessor
             'classification_policy_version' =>
                 $classification['policy_version'],
             'classification_signals' =>
-                $classification['signals']
+                $classification['signals'],
+            'affected_recipient' => self::validEmail(
+                $classification['affected_recipient']
+                    ?? null
+            )
         ];
 
         $messageId =
@@ -1082,22 +1134,41 @@ class SalesMailboxProcessor
                         $eventId
                     );
                 if ($routed !== null) {
-                    $this->events->updateEvent($eventId, [
-                        ...$classFields,
-                        'processing_status' => 'DUPLICATE',
-                        'match_status' => 'DUPLICATE',
-                        'status_reason' =>
-                            'duplicate_message_id',
-                        'review_status' => 'NOT_REQUIRED',
-                        'conversation_id' =>
-                            $routed['conversation_id'],
-                        'sales_contact_id' =>
-                            $routed['sales_contact_id'],
-                        'sales_message_id' =>
-                            $routed['sales_message_id'],
-                        'processed_at' =>
-                            gmdate('Y-m-d H:i:sP')
-                    ]);
+                    // A duplicate copy never creates its
+                    // own blocking association or review
+                    // entry: the original event carries
+                    // the restriction, and a copy arriving
+                    // after the operator resolved it must
+                    // not recreate the hold.
+                    $this->holds
+                        ->detachBlockingEventAndRoute(
+                            $eventId,
+                            [
+                                ...$classFields,
+                                'processing_status' =>
+                                    'DUPLICATE',
+                                'match_status' =>
+                                    'DUPLICATE',
+                                'status_reason' =>
+                                    'duplicate_message_id',
+                                'review_status' =>
+                                    'NOT_REQUIRED',
+                                'conversation_id' =>
+                                    $routed[
+                                        'conversation_id'
+                                    ],
+                                'sales_contact_id' =>
+                                    $routed[
+                                        'sales_contact_id'
+                                    ],
+                                'sales_message_id' =>
+                                    $routed[
+                                        'sales_message_id'
+                                    ],
+                                'processed_at' =>
+                                    gmdate('Y-m-d H:i:sP')
+                            ]
+                        );
                     $stats["duplicates"]++;
                     return;
                 }
@@ -1106,36 +1177,39 @@ class SalesMailboxProcessor
             // An operator override requeues this same
             // event: its own registered message is not
             // a duplicate copy. Routing below stays
-            // idempotent (hold unique, suppression
-            // upsert, register returns duplicate).
+            // idempotent (one active association per
+            // event, register returns duplicate).
             $ownMessage = $overridden
                 && $existing !== null
                 && (int)($event['sales_message_id'] ?? 0)
                     === (int)$existing['sales_message_id'];
 
             if ($existing !== null && !$ownMessage) {
-                $this->events->updateEvent($eventId, [
-                    ...$classFields,
-                    'processing_status' => 'DUPLICATE',
-                    'match_status' => 'DUPLICATE',
-                    'status_reason' =>
-                        'duplicate_message_id',
-                    // A duplicate copy of a non-commercial
-                    // message still deserves operator eyes
-                    // if the original predates routing.
-                    'review_status' =>
-                        $class ===
-                            SalesInboundClassifier::
-                                COMMERCIAL_REPLY
-                            ? 'NOT_REQUIRED'
-                            : 'PENDING_REVIEW',
-                    'conversation_id' =>
-                        (int)$existing["conversation_id"],
-                    'sales_message_id' =>
-                        (int)$existing["sales_message_id"],
-                    'processed_at' =>
-                        gmdate('Y-m-d H:i:sP')
-                ]);
+                // Duplicate copy: no review entry and no
+                // blocking association of its own, even
+                // for non-commercial mail. The original
+                // event/message carries any restriction.
+                $this->holds->detachBlockingEventAndRoute(
+                    $eventId,
+                    [
+                        ...$classFields,
+                        'processing_status' => 'DUPLICATE',
+                        'match_status' => 'DUPLICATE',
+                        'status_reason' =>
+                            'duplicate_message_id',
+                        'review_status' => 'NOT_REQUIRED',
+                        'conversation_id' =>
+                            (int)$existing[
+                                "conversation_id"
+                            ],
+                        'sales_message_id' =>
+                            (int)$existing[
+                                "sales_message_id"
+                            ],
+                        'processed_at' =>
+                            gmdate('Y-m-d H:i:sP')
+                    ]
+                );
                 $stats["duplicates"]++;
                 return;
             }
@@ -1187,31 +1261,53 @@ class SalesMailboxProcessor
                 return;
             }
 
-            $this->holds->createHold(
-                $target['email'],
-                $class ===
-                    SalesInboundClassifier::OPT_OUT
-                    ? 'OPT_OUT_PENDING_REVIEW'
-                    : 'AMBIGUOUS_PENDING_REVIEW',
-                $eventId,
-                $target['company_id'],
-                $target['contact_id']
-            );
-            $stats["holds"]++;
+            $hold = $this->holds
+                ->attachBlockingEventAndRoute(
+                    $target['email'],
+                    $class ===
+                        SalesInboundClassifier::OPT_OUT
+                        ? 'OPT_OUT_PENDING_REVIEW'
+                        : 'AMBIGUOUS_PENDING_REVIEW',
+                    $eventId,
+                    $target['company_id'],
+                    $target['contact_id'],
+                    [
+                        ...$classFields,
+                        'processing_status' => $class ===
+                            SalesInboundClassifier::
+                                OPT_OUT
+                            ? 'PROCESSED' : 'QUARANTINED',
+                        'match_status' =>
+                            $match['match_status'],
+                        'status_reason' =>
+                            'communication_hold_created',
+                        'review_status' =>
+                            'PENDING_REVIEW',
+                        'conversation_id' =>
+                            $refs['conversation_id'],
+                        'sales_contact_id' =>
+                            $refs['sales_contact_id'],
+                        'processed_at' =>
+                            gmdate('Y-m-d H:i:sP'),
+                        'last_error' => null,
+                        'next_attempt_at' => null
+                    ]
+                );
 
-            $this->finishRouted(
-                $eventId,
+            if ($hold === null) {
+                $stats["skipped"]++;
+                return;
+            }
+
+            $stats["holds"]++;
+            if (
                 $class ===
                     SalesInboundClassifier::OPT_OUT
-                    ? 'PROCESSED'
-                    : 'QUARANTINED',
-                $match['match_status'],
-                'communication_hold_created',
-                'PENDING_REVIEW',
-                $classFields,
-                $refs,
-                $stats
-            );
+            ) {
+                $stats["processed"]++;
+            } else {
+                $stats["quarantined"]++;
+            }
             return;
         }
 
@@ -1450,40 +1546,56 @@ class SalesMailboxProcessor
             $duplicate = $this->messages
                 ->findByProviderMessageId($messageId);
 
-            $this->events->updateEvent($eventId, [
-                ...$classFields,
-                'processing_status' => 'DUPLICATE',
-                'match_status' => 'DUPLICATE',
-                'status_reason' => 'duplicate_message_id',
-                'review_status' => 'NOT_REQUIRED',
-                'conversation_id' => $duplicate !== null
-                    ? (int)$duplicate["conversation_id"]
-                    : $conversationId,
-                'sales_contact_id' => $match['contact_id'],
-                'sales_message_id' => $duplicate !== null
-                    ? (int)$duplicate["sales_message_id"]
-                    : null,
-                'processed_at' =>
-                    gmdate('Y-m-d H:i:sP')
-            ]);
+            $this->holds->detachBlockingEventAndRoute(
+                $eventId,
+                [
+                    ...$classFields,
+                    'processing_status' => 'DUPLICATE',
+                    'match_status' => 'DUPLICATE',
+                    'status_reason' =>
+                        'duplicate_message_id',
+                    'review_status' => 'NOT_REQUIRED',
+                    'conversation_id' =>
+                        $duplicate !== null
+                            ? (int)$duplicate[
+                                "conversation_id"
+                            ]
+                            : $conversationId,
+                    'sales_contact_id' =>
+                        $match['contact_id'],
+                    'sales_message_id' =>
+                        $duplicate !== null
+                            ? (int)$duplicate[
+                                "sales_message_id"
+                            ]
+                            : null,
+                    'processed_at' =>
+                        gmdate('Y-m-d H:i:sP')
+                ]
+            );
             $stats["duplicates"]++;
             return;
         }
 
-        $this->events->updateEvent($eventId, [
-            ...$classFields,
-            'processing_status' => 'PROCESSED',
-            'match_status' => 'MATCHED',
-            'status_reason' => null,
-            'review_status' => 'NOT_REQUIRED',
-            'conversation_id' => $conversationId,
-            'sales_contact_id' => $match['contact_id'],
-            'sales_message_id' =>
-                (int)$received["sales_message_id"],
-            'processed_at' => gmdate('Y-m-d H:i:sP'),
-            'last_error' => null,
-            'next_attempt_at' => null
-        ]);
+        $this->holds->detachBlockingEventAndRoute(
+            $eventId,
+            [
+                ...$classFields,
+                'processing_status' => 'PROCESSED',
+                'match_status' => 'MATCHED',
+                'status_reason' => null,
+                'review_status' => 'NOT_REQUIRED',
+                'conversation_id' => $conversationId,
+                'sales_contact_id' =>
+                    $match['contact_id'],
+                'sales_message_id' =>
+                    (int)$received["sales_message_id"],
+                'processed_at' =>
+                    gmdate('Y-m-d H:i:sP'),
+                'last_error' => null,
+                'next_attempt_at' => null
+            ]
+        );
 
         $stats["processed"]++;
 
@@ -1509,9 +1621,9 @@ class SalesMailboxProcessor
             'conversation_id' => $match['conversation_id'],
             'sales_contact_id' => $match['contact_id']
         ];
-        $affected = $classification[
-            'affected_recipient'
-        ] ?? null;
+        $affected = self::validEmail(
+            $classification['affected_recipient'] ?? null
+        );
 
         if (
             $affected === null
@@ -1519,47 +1631,26 @@ class SalesMailboxProcessor
                 === 'operator_override'
         ) {
             // Operator reclassified this event as a hard
-            // bounce: the affected recipient is the
-            // matched conversation contact.
-            $affected = $match['contact_email'];
-        }
-
-        // Credible only when anchored to a message we
-        // sent and the DSN affected recipient is exactly
-        // that conversation's contact. The DSN sender
-        // itself (mailer-daemon) proves nothing.
-        $credible = $affected !== null
-            && $match['conversation_id'] !== null
-            && $match['contact_email'] !== null
-            && $affected === $match['contact_email'];
-
-        if ($credible) {
-            if (!$this->suppressions->suppressEmail(
-                $affected,
-                'HARD_BOUNCE',
-                $match['company_id'],
-                $match['contact_id'],
-                null
-            )) {
-                throw new \RuntimeException(
-                    'Hard bounce suppression failed.'
-                );
-            }
-            $stats["suppressions"]++;
-
-            $this->finishRouted(
-                $eventId,
-                'PROCESSED',
-                'MATCHED',
-                'hard_bounce_suppressed',
-                'NOT_REQUIRED',
-                $classFields,
-                $refs,
-                $stats
+            // bounce without a DSN snapshot: the pending
+            // hold targets the matched conversation
+            // contact. Still only a hold - suppression
+            // requires the operator to confirm it in
+            // review, where the exact identity is shown.
+            $affected = self::validEmail(
+                $match['contact_email']
             );
-            return;
         }
 
+        // A DSN is unauthenticated inbound mail. Quoting
+        // our outbound Message-ID (anchoring) and naming
+        // the exact conversation recipient does not
+        // prove the bounce is real: anyone who saw or
+        // guessed the Message-ID can forge both. So a
+        // hard bounce NEVER suppresses by itself; it
+        // creates a reversible hold on the exact
+        // affected recipient pending authorized human
+        // confirmation (recorded as HARD_BOUNCE, never
+        // converted to OPT_OUT).
         $target = $this->holdTarget(
             $event,
             $match,
@@ -1578,25 +1669,37 @@ class SalesMailboxProcessor
             return;
         }
 
-        $this->holds->createHold(
+        $hold = $this->holds->attachBlockingEventAndRoute(
             $target['email'],
             'BOUNCE_PENDING_REVIEW',
             $eventId,
             $target['company_id'],
-            $target['contact_id']
+            $target['contact_id'],
+            [
+                ...$classFields,
+                'affected_recipient' => $affected,
+                'processing_status' => 'PROCESSED',
+                'match_status' => $match['match_status'],
+                'status_reason' =>
+                    'communication_hold_created',
+                'review_status' => 'PENDING_REVIEW',
+                'conversation_id' =>
+                    $refs['conversation_id'],
+                'sales_contact_id' =>
+                    $refs['sales_contact_id'],
+                'processed_at' => gmdate('Y-m-d H:i:sP'),
+                'last_error' => null,
+                'next_attempt_at' => null
+            ]
         );
-        $stats["holds"]++;
 
-        $this->finishRouted(
-            $eventId,
-            'PROCESSED',
-            $match['match_status'],
-            'communication_hold_created',
-            'PENDING_REVIEW',
-            $classFields,
-            $refs,
-            $stats
-        );
+        if ($hold === null) {
+            $stats["skipped"]++;
+            return;
+        }
+
+        $stats["holds"]++;
+        $stats["processed"]++;
     }
 
     /**
@@ -1617,7 +1720,8 @@ class SalesMailboxProcessor
         array $match,
         ?string $affected
     ): ?array {
-        if ($affected !== null && $affected !== '') {
+        $affected = self::validEmail($affected);
+        if ($affected !== null) {
             if (
                 $match['contact_email'] === $affected
                 && $match['contact_id'] !== null
@@ -1673,6 +1777,23 @@ class SalesMailboxProcessor
         ];
     }
 
+    /**
+     * Lower-cased valid email or null. DSN affected
+     * recipients are untrusted text; an invalid value
+     * is never persisted as identity nor held.
+     */
+    private static function validEmail(
+        mixed $value
+    ): ?string {
+        if (!is_string($value)) {
+            return null;
+        }
+        $email = mb_strtolower(trim($value));
+
+        return filter_var($email, FILTER_VALIDATE_EMAIL)
+            ? $email : null;
+    }
+
     private static function hasOptOutSignal(
         array $classification
     ): bool {
@@ -1698,18 +1819,29 @@ class SalesMailboxProcessor
         array $refs,
         array &$stats
     ): void {
-        $this->events->updateEvent($eventId, [
-            ...$classFields,
-            'processing_status' => $processingStatus,
-            'match_status' => $matchStatus,
-            'status_reason' => $reason,
-            'review_status' => $reviewStatus,
-            'conversation_id' => $refs['conversation_id'],
-            'sales_contact_id' => $refs['sales_contact_id'],
-            'processed_at' => gmdate('Y-m-d H:i:sP'),
-            'last_error' => null,
-            'next_attempt_at' => null
-        ]);
+        // Non-blocking outcome: resolve any blocking
+        // association this event carried from before an
+        // operator reclassification, atomically with the
+        // routed fields. Other events' associations -
+        // and therefore their restrictions - survive.
+        $this->holds->detachBlockingEventAndRoute(
+            $eventId,
+            [
+                ...$classFields,
+                'processing_status' => $processingStatus,
+                'match_status' => $matchStatus,
+                'status_reason' => $reason,
+                'review_status' => $reviewStatus,
+                'conversation_id' =>
+                    $refs['conversation_id'],
+                'sales_contact_id' =>
+                    $refs['sales_contact_id'],
+                'processed_at' =>
+                    gmdate('Y-m-d H:i:sP'),
+                'last_error' => null,
+                'next_attempt_at' => null
+            ]
+        );
 
         if ($processingStatus === 'QUARANTINED') {
             $stats["quarantined"]++;
@@ -1726,19 +1858,23 @@ class SalesMailboxProcessor
         array $classFields = [],
         array $refs = []
     ): void {
-        $this->events->updateEvent($eventId, [
-            ...$classFields,
-            'processing_status' => 'QUARANTINED',
-            'match_status' => $matchStatus,
-            'status_reason' => $reason,
-            'review_status' => 'PENDING_REVIEW',
-            'conversation_id' =>
-                $refs['conversation_id'] ?? null,
-            'sales_contact_id' =>
-                $refs['sales_contact_id'] ?? null,
-            'processed_at' => gmdate('Y-m-d H:i:sP'),
-            'next_attempt_at' => null
-        ]);
+        $this->holds->detachBlockingEventAndRoute(
+            $eventId,
+            [
+                ...$classFields,
+                'processing_status' => 'QUARANTINED',
+                'match_status' => $matchStatus,
+                'status_reason' => $reason,
+                'review_status' => 'PENDING_REVIEW',
+                'conversation_id' =>
+                    $refs['conversation_id'] ?? null,
+                'sales_contact_id' =>
+                    $refs['sales_contact_id'] ?? null,
+                'processed_at' =>
+                    gmdate('Y-m-d H:i:sP'),
+                'next_attempt_at' => null
+            ]
+        );
         $stats["quarantined"]++;
     }
 
@@ -1847,7 +1983,11 @@ class SalesMailboxProcessor
                 $subject,
                 "<{$messageId}>",
                 $inReplyTo,
-                $references
+                $references,
+                // Already classified (or operator-
+                // overridden) and routed as commercial
+                // by processEvent() above.
+                true
             );
 
             $this->draftJobs->enqueue(

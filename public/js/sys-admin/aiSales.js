@@ -3451,8 +3451,11 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 
 	// Phase 5A-2: minimal inbound review queue.
 	// Classified/quarantined events pending operator
-	// review, with audited resolve actions. No body
-	// text is rendered; reasons are controlled codes.
+	// review, with audited resolve actions. The list
+	// shows exact affected/blocking identity and hold
+	// state; body evidence is a bounded escaped excerpt
+	// fetched on demand from the authorized detail
+	// view. No raw headers are rendered.
 	let inboundReviewInFlight = false;
 
 	async function loadInboundReview() {
@@ -3503,19 +3506,34 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 					.toLowerCase(),
 			String(value || 'UNCLASSIFIED')
 		);
+		// Exact identity and hold state come from the
+		// persisted snapshot/association the API returns;
+		// every value is escaped text, never HTML.
 		container.innerHTML = `
 			<div class="ai-sales-operational-panel ai-sales-operational-panel--warning">
 				<div class="ai-sales-operational-panel__title">${escapeHtml(title)} (${events.length})</div>
-				${events.map((event) => `
-				<div data-inbound-event="${Number(event.sales_inbound_event_id)}" style="border-top:1px solid var(--gray-300,#d1d5db);padding:8px 0">
+				${events.map((event) => {
+					const blocking = Boolean(
+						event.blocking_email
+						&& event.hold_status === 'ACTIVE'
+					);
+					const confirmLabel = event.classification === 'HARD_BOUNCE'
+						? researchTr('inbound_action_confirm_hard_bounce', 'Confirm hard bounce (suppress)')
+						: researchTr('inbound_action_confirm_suppression', 'Confirm suppression');
+					return `
+				<div data-inbound-event="${Number(event.sales_inbound_event_id)}" data-inbound-updated-at="${escapeHtml(event.updated_at || '')}" style="border-top:1px solid var(--gray-300,#d1d5db);padding:8px 0">
 					<strong>${escapeHtml(classLabel(event.classification))}</strong>
 					<span>${escapeHtml(event.classification_reason || '')}</span>
-					<div>${escapeHtml(event.from_email || '')}</div>
+					<div>${escapeHtml(researchTr('inbound_from', 'From'))}: ${escapeHtml(event.from_email || '')}</div>
+					${event.affected_recipient ? `<div>${escapeHtml(researchTr('inbound_affected_recipient', 'Affected recipient'))}: ${escapeHtml(event.affected_recipient)}</div>` : ''}
+					${event.blocking_email ? `<div>${escapeHtml(researchTr('inbound_blocking_email', 'Blocked email'))}: <strong>${escapeHtml(event.blocking_email)}</strong></div>` : ''}
+					${event.hold_status ? `<div>${escapeHtml(researchTr('inbound_hold_status', 'Hold'))}: ${escapeHtml(event.hold_status)}${event.hold_reason ? ` (${escapeHtml(event.hold_reason)})` : ''} · ${escapeHtml(researchTr('inbound_blocking_events', 'Blocking events'))}: ${Number(event.blocking_events_count || 0)}</div>` : ''}
 					<div>${escapeHtml(event.subject || '')}</div>
+					<div data-inbound-evidence hidden></div>
 					<div class="ai-sales-operational-panel__actions">
-						<button type="button" data-inbound-action="confirm_opt_out">${escapeHtml(researchTr('inbound_action_confirm_opt_out', 'Confirm opt-out (suppress)'))}</button>
-						<button type="button" data-inbound-action="release_hold">${escapeHtml(researchTr('inbound_action_release_hold', 'Release hold'))}</button>
-						<button type="button" data-inbound-action="dismiss">${escapeHtml(researchTr('inbound_action_dismiss', 'Dismiss'))}</button>
+						<button type="button" data-inbound-evidence-btn>${escapeHtml(researchTr('inbound_evidence', 'Evidence'))}</button>
+						${blocking ? `<button type="button" data-inbound-action="confirm_suppression">${escapeHtml(confirmLabel)}</button>
+						<button type="button" data-inbound-action="release_hold">${escapeHtml(researchTr('inbound_action_release_hold', 'Release hold'))}</button>` : `<button type="button" data-inbound-action="dismiss">${escapeHtml(researchTr('inbound_action_dismiss', 'Dismiss'))}</button>`}
 					</div>
 					<div class="ai-sales-operational-panel__actions">
 						<select data-inbound-override-class aria-label="${escapeHtml(researchTr('inbound_action_override', 'Override classification'))}">
@@ -3523,8 +3541,65 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 						</select>
 						<button type="button" data-inbound-action="override_classification">${escapeHtml(researchTr('inbound_action_override', 'Override classification'))}</button>
 					</div>
-				</div>`).join('')}
+				</div>`;
+				}).join('')}
 			</div>`;
+		container.querySelectorAll(
+			'[data-inbound-evidence-btn]'
+		).forEach((button) => {
+			button.addEventListener('click', async () => {
+				const wrap = button.closest(
+					'[data-inbound-event]'
+				);
+				const eventId = Number(
+					wrap?.dataset.inboundEvent
+				);
+				const box = wrap?.querySelector(
+					'[data-inbound-evidence]'
+				);
+				if (!eventId || !box) return;
+				if (!box.hidden) {
+					box.hidden = true;
+					return;
+				}
+				button.disabled = true;
+				try {
+					const response = await fetch(
+						'api/get_sales_inbound_events.php'
+						+ '?sales_inbound_event_id='
+						+ encodeURIComponent(eventId),
+						{ method: 'GET', headers: {
+							'Accept': 'application/json'
+						} }
+					);
+					const data = await response.json();
+					if (!wrap.isConnected) return;
+					if (!data.success || !data.data) {
+						throw new Error(
+							data.message
+							|| researchTr(
+								'inbound_action_failed',
+								'Action failed.'
+							)
+						);
+					}
+					// Bounded plain-text excerpt from the
+					// authorized detail view, escaped.
+					box.innerHTML = `<p style="white-space:pre-wrap">${escapeHtml(data.data.evidence_excerpt || '')}</p>`;
+					box.hidden = false;
+				} catch (error) {
+					window.alert(
+						error.message
+						|| researchTr(
+							'inbound_action_failed',
+							'Action failed.'
+						)
+					);
+				} finally {
+					button.disabled = false;
+				}
+			});
+		});
 		container.querySelectorAll(
 			'[data-inbound-action]'
 		).forEach((button) => {
@@ -3539,7 +3614,9 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 				if (!eventId || !action) return;
 				const payload = {
 					sales_inbound_event_id: eventId,
-					action
+					action,
+					expected_updated_at:
+						wrap.dataset.inboundUpdatedAt || ''
 				};
 				if (action === 'override_classification') {
 					payload.classification = wrap
@@ -3594,6 +3671,10 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 							'Action failed.'
 						)
 					);
+					// A stale/conflict rejection means the
+					// queue changed under the operator:
+					// reload so actions match real state.
+					await loadInboundReview();
 				}
 			});
 		});
