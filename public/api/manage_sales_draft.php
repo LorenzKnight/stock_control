@@ -8,6 +8,7 @@ use App\AiSales\SalesCompanyRepository;
 use App\AiSales\SalesContactRepository;
 use App\AiSales\SalesOutreachJobRepository;
 use App\AiSales\SalesOutreachPolicy;
+use App\AiSales\SalesReplyTemplateCatalog;
 
 require_once('../inc/cors.php');
 require_once('../logic/stock_be.php');
@@ -73,6 +74,45 @@ try {
 					throw new InvalidArgumentException(
 						"Invalid outreach content: "
 						. implode(",", $errors)
+					);
+				}
+			}
+			if (!$isInitialLike
+				&& !empty($existing["source_inbound_message_id"])) {
+				// Reply drafts: same placeholder/subject
+				// validation as manual creation, plus
+				// fail-closed suppression/hold check.
+				$subject = isset($_POST["subject"])
+					? trim((string)$_POST["subject"])
+					: trim((string)($existing["subject"] ?? ""));
+				if ($subject === ""
+					|| mb_strlen($subject) > 500
+					|| mb_strlen($message) > 20000) {
+					throw new InvalidArgumentException(
+						"Invalid reply draft content."
+					);
+				}
+				SalesReplyTemplateCatalog::assertNoPlaceholders($subject);
+				SalesReplyTemplateCatalog::assertNoPlaceholders($message);
+				$recipient = $repository
+					->recipientEmailForMessage($salesMessageId);
+				if ($recipient === null) {
+					throw new InvalidArgumentException(
+						"Reply recipient cannot be verified."
+					);
+				}
+				try {
+					$suppressed = (new SalesOutreachJobRepository())
+						->suppressedEmails();
+				} catch (Throwable $e) {
+					throw new InvalidArgumentException(
+						"Suppression status cannot be verified."
+					);
+				}
+				if (in_array($recipient, $suppressed, true)) {
+					throw new InvalidArgumentException(
+						"Recipient is suppressed or on "
+						. "communication hold."
 					);
 				}
 			}
@@ -165,7 +205,9 @@ try {
 					? $_POST["expected_updated_at"]
 					: throw new InvalidArgumentException(
 						"expected_updated_at is required."
-					)
+					),
+				($_POST["overwrite_operator_content"] ?? "")
+					=== "1"
 			);
 			break;
 

@@ -56,7 +56,9 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 	{
 		$result = pg_query(
 			self::$connection,
-			'TRUNCATE sales_inbound_events, ' .
+			'TRUNCATE sales_communication_hold_events, ' .
+			'sales_communication_holds, ' .
+			'sales_inbound_events, ' .
 			'sales_mailbox_sync_state, activity_history, ' .
 			'sales_outreach_jobs, sales_contact_suppressions, ' .
 			'sales_qualification_history, ' .
@@ -275,16 +277,26 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			'RETURNING sales_company_id'
 		);
 
+		$unique = bin2hex(random_bytes(6));
+		$contactId = $this->insertReturningId(
+			'INSERT INTO sales_contacts ' .
+			'(sales_company_id, email, is_primary) ' .
+			"VALUES ({$companyId}, " .
+			"'buyer-{$unique}@example.com', TRUE) " .
+			'RETURNING sales_contact_id'
+		);
+
 		$leadId = $this->insertReturningId(
-			'INSERT INTO sales_leads (sales_company_id) ' .
-			"VALUES ({$companyId}) " .
+			'INSERT INTO sales_leads ' .
+			'(sales_company_id, primary_contact_id) ' .
+			"VALUES ({$companyId}, {$contactId}) " .
 			'RETURNING sales_lead_id'
 		);
 
 		return $this->insertReturningId(
 			'INSERT INTO sales_conversations ' .
-			'(sales_lead_id) ' .
-			"VALUES ({$leadId}) " .
+			'(sales_lead_id, sales_contact_id, channel) ' .
+			"VALUES ({$leadId}, {$contactId}, 'EMAIL') " .
 			'RETURNING conversation_id'
 		);
 	}
@@ -439,7 +451,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 			self::$connection,
 			"SELECT indexname FROM pg_indexes WHERE " .
 			"indexname = " .
-			"'idx_sales_messages_source_inbound_unique'"
+			"'idx_sales_messages_source_inbound_active_unique'"
 		);
 
 		$this->assertSame(
@@ -1835,6 +1847,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 					'007_ai_sales_personalized_outreach.sql',
 					'008_ai_sales_reliable_inbound_sync.sql',
 					'009_ai_sales_inbound_classification.sql',
+				'010_ai_sales_manual_replies.sql',
 				],
 				array_column($rows, 'version')
 			);
@@ -1880,7 +1893,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				'SELECT count(*) FROM schema_migrations'
 			);
 			$this->assertSame(
-				'9',
+				'10',
 				pg_fetch_result($count, 0, 0)
 			);
 			[$exit, $output] = $run($runner, true);

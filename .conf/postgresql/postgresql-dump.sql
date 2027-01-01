@@ -844,6 +844,18 @@ CREATE TABLE IF NOT EXISTS sales_messages (
 		CHECK (outreach_assertions IS NULL
 			OR jsonb_typeof(outreach_assertions) = 'array'),
 	outreach_approved_hash VARCHAR(64) NULL,
+	-- Phase 5B reply generation metadata (migration 010)
+	reply_generation_method VARCHAR(20) NULL
+		CHECK (
+			reply_generation_method IS NULL
+			OR reply_generation_method IN ('AI', 'MANUAL', 'TEMPLATE')
+		),
+	reply_template_key VARCHAR(60) NULL,
+	reply_language VARCHAR(10) NULL
+		CHECK (
+			reply_language IS NULL
+			OR reply_language IN ('es', 'en', 'sv')
+		),
 	status VARCHAR(30) DEFAULT 'DRAFT', -- DRAFT | PENDING_APPROVAL | APPROVED | SENDING | SEND_UNCERTAIN | SENT | DELIVERED | RECEIVED | FAILED
 	ai_generated BOOLEAN DEFAULT FALSE,
 	ai_model VARCHAR(100) NULL,
@@ -940,11 +952,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS
 ON sales_messages (provider_message_id)
 WHERE provider_message_id IS NOT NULL;
 
--- Prevent multiple AI drafts for the same inbound message.
+-- One active (non-discarded) reply draft per inbound
+-- message; discarded drafts stay as history and a new
+-- manual/template/AI draft may then be created (010).
 CREATE UNIQUE INDEX IF NOT EXISTS
-    idx_sales_messages_source_inbound_unique
+    idx_sales_messages_source_inbound_active_unique
 ON sales_messages (source_inbound_message_id)
-WHERE source_inbound_message_id IS NOT NULL;
+WHERE source_inbound_message_id IS NOT NULL
+  AND status <> 'DISCARDED';
 
 
 

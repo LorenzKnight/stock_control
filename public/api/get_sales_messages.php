@@ -8,6 +8,7 @@ use App\AiSales\SalesCompanyRepository;
 use App\AiSales\SalesContactRepository;
 use App\AiSales\SalesOutreachJobRepository;
 use App\AiSales\SalesOutreachPolicy;
+use App\AiSales\SalesReplyTemplateCatalog;
 
 require_once('../logic/stock_be.php');
 require_once('../logic/mini_language_switcher.php');
@@ -236,8 +237,24 @@ try {
 		"data" => $messages,
 		"failed_jobs" => (new SalesAiDraftJobRepository())->listFailedByConversation($conversationId),
 		"operational_jobs" => (new SalesAiDraftJobRepository())->listOperationalByConversation($conversationId),
+		"reply_templates" => [
+			"es" => SalesReplyTemplateCatalog::list("es"),
+			"en" => SalesReplyTemplateCatalog::list("en"),
+			"sv" => SalesReplyTemplateCatalog::list("sv"),
+		],
 		"translations" => [
-			"approve" => tr("ai_sales_approve", "Approve"), "edit" => tr("ai_sales_edit", "Edit"),
+			"write_manual_reply" => tr("ai_sales_write_manual_reply", "Write manual reply"),
+		"use_template" => tr("ai_sales_use_template", "Use reply template"),
+		"generate_ai" => tr("ai_sales_generate_ai", "Generate with AI"),
+		"reply_subject" => tr("ai_sales_reply_subject", "Subject"),
+		"reply_body" => tr("ai_sales_reply_body", "Message"),
+		"reply_method" => tr("ai_sales_reply_method", "Generation method"),
+		"method_manual" => tr("ai_sales_method_manual", "Manual"),
+		"method_template" => tr("ai_sales_method_template", "Template"),
+		"method_ai" => tr("ai_sales_method_ai", "AI"),
+		"reply_language" => tr("ai_sales_reply_language", "Reply language"),
+		"create_draft" => tr("ai_sales_create_draft", "Create draft"),
+		"approve" => tr("ai_sales_approve", "Approve"), "edit" => tr("ai_sales_edit", "Edit"),
 			"regenerate" => tr("ai_sales_regenerate", "Regenerate"), "discard" => tr("ai_sales_discard", "Discard"),
 			"save" => tr("ai_sales_save", "Save"), "send" => tr("ai_sales_send", "Send"),
 			"stale_warning" => tr("ai_sales_stale_warning", "Stale draft"),
