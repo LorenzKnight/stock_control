@@ -338,11 +338,16 @@ class SalesInboundEventRepository
                      email_date_at, body_text, headers,
                      processing_status, match_status,
                      status_reason, conversation_id,
-                     sales_contact_id, sales_message_id)
+                     sales_contact_id, sales_message_id,
+                     classification, classification_reason,
+                     classification_policy_version,
+                     classification_signals, review_status,
+                     affected_recipient, blocking_email)
                  VALUES
                     ($1, $2, $3, $4, $5, $6, $7, $8,
                      $9, $10, $11::jsonb, $12, $13, $14,
-                     $15, $16, $17)
+                     $15, $16, $17, $18, $19, $20,
+                     $21::jsonb, $22, $23, $24)
                  ON CONFLICT
                     (mailbox_key, folder, uidvalidity, uid)
                  DO NOTHING
@@ -369,7 +374,21 @@ class SalesInboundEventRepository
                     $event['status_reason'] ?? null,
                     $event['conversation_id'] ?? null,
                     $event['sales_contact_id'] ?? null,
-                    $event['sales_message_id'] ?? null
+                    $event['sales_message_id'] ?? null,
+                    $event['classification'] ?? null,
+                    $event['classification_reason'] ?? null,
+                    $event['classification_policy_version']
+                        ?? null,
+                    json_encode(
+                        array_values(
+                            $event['classification_signals']
+                            ?? []
+                        ),
+                        JSON_UNESCAPED_SLASHES
+                    ),
+                    $event['review_status'] ?? 'NOT_REQUIRED',
+                    $event['affected_recipient'] ?? null,
+                    $event['blocking_email'] ?? null
                 ]
             );
 
@@ -477,6 +496,40 @@ class SalesInboundEventRepository
     }
 
     /**
+     * Another already-routed event with the same
+     * provider Message-ID, if any. Non-commercial
+     * messages never register a sales_message, so
+     * Message-ID dedupe must also consult the event
+     * log or a duplicate copy would route twice.
+     */
+    public function findRoutedEventByMessageId(
+        string $messageId,
+        int $excludeEventId
+    ): ?array {
+        $result = pg_query_params(
+            $this->connection(),
+            "SELECT * FROM sales_inbound_events
+             WHERE provider_message_id_normalized = $1
+               AND sales_inbound_event_id <> $2
+               AND processing_status IN
+                   ('PROCESSED', 'QUARANTINED')
+             ORDER BY sales_inbound_event_id ASC
+             LIMIT 1",
+            [$messageId, $excludeEventId]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not check duplicate inbound event."
+            );
+        }
+
+        $row = pg_fetch_assoc($result);
+
+        return $row === false ? null : $row;
+    }
+
+    /**
      * Events awaiting (re)processing from the durable
      * log, oldest first. Recovery path after a crash
      * between persistence and processing.
@@ -535,6 +588,25 @@ class SalesInboundEventRepository
         int $eventId,
         array $fields
     ): void {
+        $this->updateEventInTransaction(
+            $this->connection(),
+            $eventId,
+            $fields
+        );
+    }
+
+    /**
+     * Same allowlisted update on a caller-owned
+     * transaction connection, so hold association,
+     * review resolution and the event row commit or
+     * roll back together. The caller owns BEGIN,
+     * COMMIT and ROLLBACK; this method never commits.
+     */
+    public function updateEventInTransaction(
+        $connection,
+        int $eventId,
+        array $fields
+    ): void {
         $allowed = [
             'processing_status',
             'match_status',
@@ -545,7 +617,20 @@ class SalesInboundEventRepository
             'attempts',
             'next_attempt_at',
             'last_error',
-            'processed_at'
+            'processed_at',
+            'classification',
+            'classification_reason',
+            'classification_policy_version',
+            'classification_signals',
+            'review_status',
+            'reviewed_by',
+            'reviewed_at',
+            'review_action',
+            'classification_override_by',
+            'classification_override_at',
+            'classification_override_reason',
+            'affected_recipient',
+            'blocking_email'
         ];
 
         $sets = [];
@@ -558,8 +643,19 @@ class SalesInboundEventRepository
                 );
             }
 
+            if ($column === 'classification_signals'
+                && is_array($value)
+            ) {
+                $value = json_encode(
+                    array_values($value),
+                    JSON_UNESCAPED_SLASHES
+                );
+            }
+
             $params[] = $value;
-            $sets[] = $column . ' = $' . count($params);
+            $sets[] = $column . ' = $' . count($params)
+                . ($column === 'classification_signals'
+                    ? '::jsonb' : '');
         }
 
         if ($sets === []) {
@@ -567,7 +663,7 @@ class SalesInboundEventRepository
         }
 
         $result = pg_query_params(
-            $this->connection(),
+            $connection,
             "UPDATE sales_inbound_events SET "
             . implode(', ', $sets)
             . ", updated_at = CURRENT_TIMESTAMP
@@ -674,6 +770,151 @@ class SalesInboundEventRepository
                 "Could not record mailbox sync outcome."
             );
         }
+    }
+
+    /**
+     * Operator review queue: classified and quarantined
+     * events, pending review first, newest first.
+     * Bounded; body text and raw headers are never
+     * returned here. The exact blocking identity comes
+     * from the persisted snapshot and the ACTIVE hold
+     * association, never from the mutable contact row.
+     *
+     * @return array<int,array>
+     */
+    public function listForReview(
+        int $limit = 50,
+        ?string $reviewStatus = null,
+        ?string $classification = null
+    ): array {
+        $limit = max(1, min(200, $limit));
+        $where = [];
+        $params = [];
+
+        if ($reviewStatus !== null) {
+            $params[] = $reviewStatus;
+            $where[] = 'e.review_status = $'
+                . count($params);
+        }
+        if ($classification !== null) {
+            $params[] = $classification;
+            $where[] = 'e.classification = $'
+                . count($params);
+        }
+
+        $params[] = $limit;
+        $result = pg_query_params(
+            $this->connection(),
+            self::reviewSelect(false)
+            . ($where !== []
+                ? ' WHERE ' . implode(' AND ', $where)
+                : '')
+            . " ORDER BY
+                    (e.review_status = 'PENDING_REVIEW')
+                        DESC,
+                    e.sales_inbound_event_id DESC
+                LIMIT $" . count($params),
+            $params
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not list inbound events."
+            );
+        }
+
+        $rows = [];
+        while ($row = pg_fetch_assoc($result)) {
+            $rows[] = $row;
+        }
+
+        return $rows;
+    }
+
+    /**
+     * One event for the authorized operator detail
+     * view, including the bounded evidence excerpt
+     * source (body_text). Callers must sanitize and
+     * bound the excerpt before rendering; the list
+     * view never carries it.
+     */
+    public function findForReview(
+        int $eventId
+    ): ?array {
+        $result = pg_query_params(
+            $this->connection(),
+            self::reviewSelect(true)
+            . ' WHERE e.sales_inbound_event_id = $1',
+            [$eventId]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not retrieve inbound event."
+            );
+        }
+
+        $row = pg_fetch_assoc($result);
+
+        return $row === false ? null : $row;
+    }
+
+    private static function reviewSelect(
+        bool $withBody
+    ): string {
+        return "SELECT e.sales_inbound_event_id,
+                    e.mailbox_key, e.folder, e.uid,
+                    e.provider_message_id_normalized,
+                    e.from_email, e.to_email, e.subject,
+                    e.email_date_at,
+                    e.processing_status, e.match_status,
+                    e.status_reason, e.classification,
+                    e.classification_reason,
+                    e.classification_policy_version,
+                    e.classification_signals,
+                    e.review_status, e.reviewed_by,
+                    e.reviewed_at, e.review_action,
+                    e.conversation_id,
+                    e.sales_contact_id,
+                    e.sales_message_id, e.attempts,
+                    e.last_error, e.affected_recipient,
+                    e.blocking_email, e.created_at,
+                    e.updated_at"
+            . ($withBody ? ', e.body_text' : '')
+            . ", ha.sales_communication_hold_event_id
+                    AS hold_event_id,
+                    ha.email AS hold_event_email,
+                    ha.reason AS hold_event_reason,
+                    h.sales_communication_hold_id
+                    AS hold_id,
+                    h.email AS hold_email,
+                    h.reason AS hold_reason,
+                    h.status AS hold_status,
+                    h.sales_company_id AS hold_company_id,
+                    h.sales_contact_id AS hold_contact_id,
+                    (SELECT COUNT(*)
+                     FROM sales_communication_hold_events
+                         active_events
+                     WHERE active_events
+                             .sales_communication_hold_id
+                         = h.sales_communication_hold_id
+                       AND active_events.status
+                         = 'ACTIVE')
+                    AS blocking_events_count
+             FROM sales_inbound_events e
+             LEFT JOIN LATERAL (
+                    SELECT *
+                    FROM sales_communication_hold_events
+                    WHERE sales_inbound_event_id
+                        = e.sales_inbound_event_id
+                    ORDER BY (status = 'ACTIVE') DESC,
+                             sales_communication_hold_event_id
+                                 DESC
+                    LIMIT 1
+                  ) ha ON TRUE
+             LEFT JOIN sales_communication_holds h
+                    ON h.sales_communication_hold_id
+                        = ha.sales_communication_hold_id";
     }
 
     /**

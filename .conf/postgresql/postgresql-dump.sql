@@ -1529,12 +1529,135 @@ CREATE TABLE IF NOT EXISTS sales_inbound_events (
     next_attempt_at TIMESTAMPTZ NULL,
     last_error VARCHAR(100) NULL,
     processed_at TIMESTAMPTZ NULL,
+    -- Phase 5A-2 (migration 009; keep convergent).
+    classification VARCHAR(30) NULL
+        CHECK (classification IS NULL OR classification IN (
+            'COMMERCIAL_REPLY', 'OPT_OUT',
+            'OUT_OF_OFFICE', 'AUTO_REPLY',
+            'HARD_BOUNCE', 'SOFT_BOUNCE',
+            'AMBIGUOUS', 'UNCLASSIFIED'
+        )),
+    classification_reason VARCHAR(100) NULL,
+    classification_policy_version VARCHAR(50) NULL,
+    classification_signals JSONB NOT NULL
+        DEFAULT '[]'::jsonb
+        CHECK (jsonb_typeof(classification_signals)
+            = 'array'),
+    review_status VARCHAR(20) NOT NULL
+        DEFAULT 'NOT_REQUIRED'
+        CHECK (review_status IN (
+            'NOT_REQUIRED', 'PENDING_REVIEW', 'RESOLVED'
+        )),
+    reviewed_by INTEGER NULL
+        REFERENCES users(user_id) ON DELETE SET NULL,
+    reviewed_at TIMESTAMPTZ NULL,
+    review_action VARCHAR(50) NULL,
+    classification_override_by INTEGER NULL
+        REFERENCES users(user_id) ON DELETE SET NULL,
+    classification_override_at TIMESTAMPTZ NULL,
+    classification_override_reason VARCHAR(255) NULL,
+    affected_recipient VARCHAR(255) NULL
+        CHECK (affected_recipient IS NULL
+            OR affected_recipient
+                = lower(affected_recipient)),
+    blocking_email VARCHAR(255) NULL
+        CHECK (blocking_email IS NULL
+            OR blocking_email = lower(blocking_email)),
     created_at TIMESTAMPTZ NOT NULL
         DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL
         DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (mailbox_key, folder, uidvalidity, uid)
 );
+
+CREATE TABLE IF NOT EXISTS sales_communication_holds (
+    sales_communication_hold_id SERIAL PRIMARY KEY,
+    email VARCHAR(255) NOT NULL,
+    reason VARCHAR(100) NOT NULL
+        CHECK (reason IN (
+            'OPT_OUT_PENDING_REVIEW',
+            'BOUNCE_PENDING_REVIEW',
+            'AMBIGUOUS_PENDING_REVIEW'
+        )),
+    status VARCHAR(30) NOT NULL DEFAULT 'ACTIVE'
+        CHECK (status IN (
+            'ACTIVE', 'RELEASED', 'CONVERTED_SUPPRESSION'
+        )),
+    source_inbound_event_id INTEGER NULL
+        REFERENCES sales_inbound_events(
+            sales_inbound_event_id)
+        ON DELETE SET NULL,
+    sales_company_id INTEGER NULL
+        REFERENCES sales_companies(sales_company_id)
+        ON DELETE SET NULL,
+    sales_contact_id INTEGER NULL
+        REFERENCES sales_contacts(sales_contact_id)
+        ON DELETE SET NULL,
+    created_by INTEGER NULL
+        REFERENCES users(user_id) ON DELETE SET NULL,
+    released_by INTEGER NULL
+        REFERENCES users(user_id) ON DELETE SET NULL,
+    released_at TIMESTAMPTZ NULL,
+    release_reason VARCHAR(255) NULL,
+    created_at TIMESTAMPTZ NOT NULL
+        DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL
+        DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS
+    idx_sales_communication_holds_active_email
+ON sales_communication_holds (lower(email))
+WHERE status = 'ACTIVE';
+
+CREATE TABLE IF NOT EXISTS
+    sales_communication_hold_events (
+    sales_communication_hold_event_id SERIAL PRIMARY KEY,
+    sales_communication_hold_id INTEGER NOT NULL
+        REFERENCES sales_communication_holds(
+            sales_communication_hold_id)
+        ON DELETE CASCADE,
+    sales_inbound_event_id INTEGER NOT NULL
+        REFERENCES sales_inbound_events(
+            sales_inbound_event_id)
+        ON DELETE CASCADE,
+    email VARCHAR(255) NOT NULL
+        CHECK (email = lower(email)),
+    reason VARCHAR(100) NOT NULL
+        CHECK (reason IN (
+            'OPT_OUT_PENDING_REVIEW',
+            'BOUNCE_PENDING_REVIEW',
+            'AMBIGUOUS_PENDING_REVIEW'
+        )),
+    status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'
+        CHECK (status IN ('ACTIVE', 'RESOLVED')),
+    resolved_by INTEGER NULL
+        REFERENCES users(user_id) ON DELETE SET NULL,
+    resolved_at TIMESTAMPTZ NULL,
+    resolution_action VARCHAR(50) NULL,
+    created_at TIMESTAMPTZ NOT NULL
+        DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL
+        DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (sales_communication_hold_id,
+            sales_inbound_event_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS
+    idx_sales_hold_events_active_event
+ON sales_communication_hold_events
+    (sales_inbound_event_id)
+WHERE status = 'ACTIVE';
+
+CREATE INDEX IF NOT EXISTS
+    idx_sales_hold_events_hold_status
+ON sales_communication_hold_events
+    (sales_communication_hold_id, status);
+
+CREATE INDEX IF NOT EXISTS
+    idx_sales_hold_events_email_status
+ON sales_communication_hold_events
+    (lower(email), status);
 
 CREATE INDEX IF NOT EXISTS
     idx_sales_inbound_events_provider_message
@@ -1554,3 +1677,13 @@ CREATE INDEX IF NOT EXISTS
     idx_sales_inbound_events_conversation
 ON sales_inbound_events (conversation_id)
 WHERE conversation_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS
+    idx_sales_inbound_events_review
+ON sales_inbound_events (review_status, created_at)
+WHERE review_status = 'PENDING_REVIEW';
+
+CREATE INDEX IF NOT EXISTS
+    idx_sales_inbound_events_classification
+ON sales_inbound_events (classification)
+WHERE classification IS NOT NULL;

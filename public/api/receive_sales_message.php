@@ -3,6 +3,7 @@ use App\AiSales\SalesMessageRepository;
 use App\AiSales\SalesConversationRepository;
 use App\AiSales\SalesLeadRepository;
 use App\AiSales\SalesMessageService;
+use App\AiSales\SalesInboundClassifier;
 
 require_once('../inc/cors.php');
 require_once('../logic/stock_be.php');
@@ -75,6 +76,27 @@ try {
 		);
 	}
 
+
+	// Manual inbound registration must not bypass
+	// deterministic classification: an opt-out, bounce
+	// or auto-reply pasted here would otherwise enter
+	// the commercial lifecycle (REPLIED + AI draft).
+	// Only a commercial reply may be registered this
+	// way; anything else belongs in the inbound review
+	// queue / suppression flow, with no side effects.
+	$classification = (new SalesInboundClassifier())->classify([
+		"subject" => $subject,
+		"body_text" => $message,
+		"from_email" => null,
+		"headers" => []
+	]);
+	if ($classification["classification"] !== SalesInboundClassifier::COMMERCIAL_REPLY) {
+		throw new InvalidArgumentException(
+			"Manual inbound message classified as "
+			. $classification["classification"]
+			. "; only commercial replies can be registered manually."
+		);
+	}
 
 	$messageRepository = new SalesMessageRepository();
 

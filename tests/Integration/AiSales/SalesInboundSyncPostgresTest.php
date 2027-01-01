@@ -86,7 +86,8 @@ final class SalesInboundSyncPostgresTest extends TestCase
 	{
 		$result = pg_query(
 			self::$connection,
-			'TRUNCATE sales_inbound_events, '
+			'TRUNCATE sales_communication_holds, '
+			. 'sales_inbound_events, '
 			. 'sales_mailbox_sync_state, '
 			. 'sales_ai_draft_jobs, sales_messages, '
 			. 'sales_activities, sales_conversations, '
@@ -1397,6 +1398,17 @@ final class SalesInboundSyncPostgresTest extends TestCase
 
 	public function testMigration008OnExistingDatabase(): void
 	{
+		// Phase 5A-2 holds reference inbound events;
+		// drop them first and restore via migration
+		// 009 below so later suites keep their schema.
+		$this->query(
+			'DROP TABLE IF EXISTS'
+			. ' sales_communication_hold_events'
+		);
+		$this->query(
+			'DROP TABLE IF EXISTS'
+			. ' sales_communication_holds'
+		);
 		$this->query(
 			'DROP TABLE sales_inbound_events, '
 			. 'sales_mailbox_sync_state'
@@ -1425,6 +1437,18 @@ final class SalesInboundSyncPostgresTest extends TestCase
 				"SELECT to_regclass(
 					'public.sales_inbound_events')"
 			)
+		);
+
+		// Restore the Phase 5A-2 schema dropped above.
+		$migration009 = file_get_contents(
+			dirname(__DIR__, 3)
+			. '/.conf/postgresql/migrations/'
+			. '009_ai_sales_inbound_classification.sql'
+		);
+		$this->assertNotFalse($migration009);
+		$this->assertNotFalse(
+			pg_query(self::$connection, $migration009),
+			pg_last_error(self::$connection)
 		);
 	}
 }

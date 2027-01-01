@@ -36,6 +36,7 @@
 	<div class="ai-sales-company-list">
         <table width="94%" class="user-table" id="ai-sales-company-list" cellspacing="0" cellpadding="0"></table>
 	</div>
+	<div id="ai-sales-inbound-review"></div>
 </div>
 
 <div class="ai-sales-details" id="ai-sales-details">

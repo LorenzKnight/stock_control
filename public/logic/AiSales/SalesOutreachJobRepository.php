@@ -443,13 +443,24 @@ class SalesOutreachJobRepository
 			&& pg_affected_rows($result) === 1;
 	}
 
-	/** @return string[] lower-cased suppressed emails */
+	/**
+	 * Lower-cased emails that must not be contacted:
+	 * permanent suppressions plus active communication
+	 * holds (pending-review opt-out/bounce). Callers
+	 * treat both as blocked; fail-closed on error.
+	 *
+	 * @return string[]
+	 */
 	public function suppressedEmails(): array
 	{
 		$result = pg_query(
 			$this->connection(),
 			"SELECT lower(email) AS email
-			 FROM sales_contact_suppressions"
+			 FROM sales_contact_suppressions
+			 UNION
+			 SELECT lower(email) AS email
+			 FROM sales_communication_holds
+			 WHERE status = 'ACTIVE'"
 		);
 		if ($result === false) {
 			// Fail closed: an unverifiable suppression list
@@ -474,7 +485,7 @@ class SalesOutreachJobRepository
 	): bool {
 		$email = mb_strtolower(trim($email));
 		if (!filter_var($email, FILTER_VALIDATE_EMAIL)
-			|| !in_array($reason, ['OPT_OUT','DO_NOT_CONTACT'], true)) return false;
+			|| !in_array($reason, ['OPT_OUT','DO_NOT_CONTACT','HARD_BOUNCE'], true)) return false;
 		$conn = $this->connection();
 		if (pg_transaction_status($conn) !== PGSQL_TRANSACTION_IDLE || !pg_query($conn,'BEGIN')) return false;
 		try {
@@ -486,14 +497,51 @@ class SalesOutreachJobRepository
 			// fall through to the insert unserialized.
 			$recipientLock = pg_query_params($conn,"SELECT pg_advisory_xact_lock(6958, hashtext($1))",[$email]);
 			if ($recipientLock === false) throw new \RuntimeException('suppress lock failed');
-			$result = pg_query_params($conn,"INSERT INTO sales_contact_suppressions (email, reason, sales_company_id, sales_contact_id, created_by) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (lower(email)) DO UPDATE SET reason=EXCLUDED.reason, sales_company_id=COALESCE(EXCLUDED.sales_company_id,sales_contact_suppressions.sales_company_id), sales_contact_id=COALESCE(EXCLUDED.sales_contact_id,sales_contact_suppressions.sales_contact_id), created_by=COALESCE(EXCLUDED.created_by,sales_contact_suppressions.created_by)",[$email,$reason,$companyId,$contactId,$userId]);
-			if ($result === false) throw new \RuntimeException('suppress failed');
-			if ($contactId !== null && $contactId > 0) {
-				$u=pg_query_params($conn,"UPDATE sales_contacts SET do_not_contact=TRUE, updated_at=CURRENT_TIMESTAMP WHERE sales_contact_id=$1 AND lower(email)=$2",[$contactId,$email]);
-				if ($u===false || pg_affected_rows($u)!==1) throw new \RuntimeException('contact mismatch');
-			}
+			$this->suppressEmailInTransaction($conn, $email, $reason, $companyId, $contactId, $userId, true);
 			return pg_query($conn,'COMMIT') !== false;
 		} catch (\Throwable $e) { pg_query($conn,'ROLLBACK'); return false; }
+	}
+
+	/**
+	 * Suppression insert on a caller-owned transaction
+	 * (inbound review resolves event, association, hold
+	 * and suppression atomically). The caller must hold
+	 * the recipient lock (6958) for the exact email and
+	 * owns BEGIN/COMMIT/ROLLBACK.
+	 *
+	 * Reason precedence: an existing OPT_OUT /
+	 * DO_NOT_CONTACT is never overwritten by a later
+	 * HARD_BOUNCE confirmation, and a HARD_BOUNCE is
+	 * upgraded when the operator later confirms an
+	 * opt-out for the same exact address.
+	 *
+	 * $contactMustMatch keeps the standalone contract
+	 * (mismatched contact rolls everything back). Review
+	 * passes false: the suppressed identity is the exact
+	 * snapshot email, and a contact whose email changed
+	 * since the hold must neither be marked nor abort
+	 * the suppression of the snapshot address.
+	 */
+	public function suppressEmailInTransaction(
+		$conn,
+		string $email,
+		string $reason,
+		?int $companyId,
+		?int $contactId,
+		?int $userId,
+		bool $contactMustMatch
+	): void {
+		$email = mb_strtolower(trim($email));
+		if (!filter_var($email, FILTER_VALIDATE_EMAIL)
+			|| !in_array($reason, ['OPT_OUT','DO_NOT_CONTACT','HARD_BOUNCE'], true)) {
+			throw new \InvalidArgumentException('Invalid suppression request.');
+		}
+		$result = pg_query_params($conn,"INSERT INTO sales_contact_suppressions (email, reason, sales_company_id, sales_contact_id, created_by) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (lower(email)) DO UPDATE SET reason=CASE WHEN sales_contact_suppressions.reason IN ('OPT_OUT','DO_NOT_CONTACT') THEN sales_contact_suppressions.reason ELSE EXCLUDED.reason END, sales_company_id=COALESCE(EXCLUDED.sales_company_id,sales_contact_suppressions.sales_company_id), sales_contact_id=COALESCE(EXCLUDED.sales_contact_id,sales_contact_suppressions.sales_contact_id), created_by=COALESCE(EXCLUDED.created_by,sales_contact_suppressions.created_by)",[$email,$reason,$companyId,$contactId,$userId]);
+		if ($result === false) throw new \RuntimeException('suppress failed');
+		if ($contactId !== null && $contactId > 0) {
+			$u=pg_query_params($conn,"UPDATE sales_contacts SET do_not_contact=TRUE, updated_at=CURRENT_TIMESTAMP WHERE sales_contact_id=$1 AND lower(email)=$2",[$contactId,$email]);
+			if ($u===false || ($contactMustMatch && pg_affected_rows($u)!==1)) throw new \RuntimeException('contact mismatch');
+		}
 	}
 
 	public static function publicView(?array $job): array

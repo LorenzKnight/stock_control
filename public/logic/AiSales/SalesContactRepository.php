@@ -127,6 +127,39 @@ class SalesContactRepository
 	}
 
 
+	/**
+	 * All contacts with this exact email (case
+	 * insensitive). Used to resolve the affected
+	 * recipient of an inbound opt-out/bounce; more
+	 * than one row means the identity is ambiguous
+	 * across companies and must not be guessed.
+	 *
+	 * @return array<int,array>
+	 */
+	public function findByEmail(string $email): array
+	{
+		global $sql;
+		if (!$sql) {
+			$sql = \get_pg_connection();
+		}
+		$result = pg_query_params(
+			$sql,
+			'SELECT sales_contact_id, sales_company_id, '
+			. 'email, is_primary, do_not_contact '
+			. 'FROM sales_contacts '
+			. 'WHERE lower(email) = $1 '
+			. 'ORDER BY sales_contact_id',
+			[mb_strtolower(trim($email))]
+		);
+		if ($result === false) {
+			throw new \RuntimeException(
+				'Could not load sales contacts by email.'
+			);
+		}
+		return pg_fetch_all($result) ?: [];
+	}
+
+
 	public function findById(
 		int $salesContactId
 	): ?array {
