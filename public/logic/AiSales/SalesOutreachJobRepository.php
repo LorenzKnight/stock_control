@@ -443,13 +443,24 @@ class SalesOutreachJobRepository
 			&& pg_affected_rows($result) === 1;
 	}
 
-	/** @return string[] lower-cased suppressed emails */
+	/**
+	 * Lower-cased emails that must not be contacted:
+	 * permanent suppressions plus active communication
+	 * holds (pending-review opt-out/bounce). Callers
+	 * treat both as blocked; fail-closed on error.
+	 *
+	 * @return string[]
+	 */
 	public function suppressedEmails(): array
 	{
 		$result = pg_query(
 			$this->connection(),
 			"SELECT lower(email) AS email
-			 FROM sales_contact_suppressions"
+			 FROM sales_contact_suppressions
+			 UNION
+			 SELECT lower(email) AS email
+			 FROM sales_communication_holds
+			 WHERE status = 'ACTIVE'"
 		);
 		if ($result === false) {
 			// Fail closed: an unverifiable suppression list
@@ -474,7 +485,7 @@ class SalesOutreachJobRepository
 	): bool {
 		$email = mb_strtolower(trim($email));
 		if (!filter_var($email, FILTER_VALIDATE_EMAIL)
-			|| !in_array($reason, ['OPT_OUT','DO_NOT_CONTACT'], true)) return false;
+			|| !in_array($reason, ['OPT_OUT','DO_NOT_CONTACT','HARD_BOUNCE'], true)) return false;
 		$conn = $this->connection();
 		if (pg_transaction_status($conn) !== PGSQL_TRANSACTION_IDLE || !pg_query($conn,'BEGIN')) return false;
 		try {

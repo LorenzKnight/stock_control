@@ -3448,6 +3448,157 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 		}
 	}
 
+
+	// Phase 5A-2: minimal inbound review queue.
+	// Classified/quarantined events pending operator
+	// review, with audited resolve actions. No body
+	// text is rendered; reasons are controlled codes.
+	let inboundReviewInFlight = false;
+
+	async function loadInboundReview() {
+		const container = document.getElementById(
+			'ai-sales-inbound-review'
+		);
+		if (!container || inboundReviewInFlight) return;
+		inboundReviewInFlight = true;
+		try {
+			const response = await fetch(
+				'api/get_sales_inbound_events.php'
+				+ '?review_status=PENDING_REVIEW&limit=20',
+				{ method: 'GET', headers: {
+					'Accept': 'application/json'
+				} }
+			);
+			const data = await response.json();
+			if (!container.isConnected) return;
+			if (!data.success || !Array.isArray(data.data)) {
+				container.innerHTML = '';
+				return;
+			}
+			renderInboundReview(container, data.data);
+		} catch (error) {
+			if (container.isConnected) {
+				container.innerHTML = '';
+			}
+		} finally {
+			inboundReviewInFlight = false;
+		}
+	}
+
+	function renderInboundReview(container, events) {
+		const title = researchTr(
+			'inbound_review_title', 'Inbound review'
+		);
+		if (!events.length) {
+			container.innerHTML = `
+				<div class="ai-sales-operational-panel">
+					<div class="ai-sales-operational-panel__title">${escapeHtml(title)}</div>
+					<p>${escapeHtml(researchTr('inbound_review_empty', 'No inbound events pending review.'))}</p>
+				</div>`;
+			return;
+		}
+		const classLabel = (value) => researchTr(
+			'inbound_class_'
+				+ String(value || 'unclassified')
+					.toLowerCase(),
+			String(value || 'UNCLASSIFIED')
+		);
+		container.innerHTML = `
+			<div class="ai-sales-operational-panel ai-sales-operational-panel--warning">
+				<div class="ai-sales-operational-panel__title">${escapeHtml(title)} (${events.length})</div>
+				${events.map((event) => `
+				<div data-inbound-event="${Number(event.sales_inbound_event_id)}" style="border-top:1px solid var(--gray-300,#d1d5db);padding:8px 0">
+					<strong>${escapeHtml(classLabel(event.classification))}</strong>
+					<span>${escapeHtml(event.classification_reason || '')}</span>
+					<div>${escapeHtml(event.from_email || '')}</div>
+					<div>${escapeHtml(event.subject || '')}</div>
+					<div class="ai-sales-operational-panel__actions">
+						<button type="button" data-inbound-action="confirm_opt_out">${escapeHtml(researchTr('inbound_action_confirm_opt_out', 'Confirm opt-out (suppress)'))}</button>
+						<button type="button" data-inbound-action="release_hold">${escapeHtml(researchTr('inbound_action_release_hold', 'Release hold'))}</button>
+						<button type="button" data-inbound-action="dismiss">${escapeHtml(researchTr('inbound_action_dismiss', 'Dismiss'))}</button>
+					</div>
+					<div class="ai-sales-operational-panel__actions">
+						<select data-inbound-override-class aria-label="${escapeHtml(researchTr('inbound_action_override', 'Override classification'))}">
+							${['COMMERCIAL_REPLY','OPT_OUT','OUT_OF_OFFICE','AUTO_REPLY','HARD_BOUNCE','SOFT_BOUNCE','AMBIGUOUS','UNCLASSIFIED'].map((value) => `<option value="${value}">${escapeHtml(classLabel(value))}</option>`).join('')}
+						</select>
+						<button type="button" data-inbound-action="override_classification">${escapeHtml(researchTr('inbound_action_override', 'Override classification'))}</button>
+					</div>
+				</div>`).join('')}
+			</div>`;
+		container.querySelectorAll(
+			'[data-inbound-action]'
+		).forEach((button) => {
+			button.addEventListener('click', async () => {
+				const wrap = button.closest(
+					'[data-inbound-event]'
+				);
+				const eventId = Number(
+					wrap?.dataset.inboundEvent
+				);
+				const action = button.dataset.inboundAction;
+				if (!eventId || !action) return;
+				const payload = {
+					sales_inbound_event_id: eventId,
+					action
+				};
+				if (action === 'override_classification') {
+					payload.classification = wrap
+						.querySelector(
+							'[data-inbound-override-class]'
+						)?.value;
+					payload.reason = window.prompt(
+						researchTr(
+							'inbound_override_reason_prompt',
+							'Reason for classification override (required)'
+						)
+					) || '';
+					if (!payload.reason.trim()) return;
+				}
+				const buttons = wrap.querySelectorAll(
+					'button'
+				);
+				buttons.forEach((b) => { b.disabled = true; });
+				try {
+					const response = await fetch(
+						'api/resolve_sales_inbound_event.php',
+						{
+							method: 'POST',
+							headers: {
+								'Content-Type':
+									'application/json',
+								'Accept':
+									'application/json'
+							},
+							body: JSON.stringify(payload)
+						}
+					);
+					const data = await response.json();
+					if (!data.success) {
+						throw new Error(
+							data.message
+							|| researchTr(
+								'inbound_action_failed',
+								'Action failed.'
+							)
+						);
+					}
+					await loadInboundReview();
+				} catch (error) {
+					buttons.forEach((b) => {
+						b.disabled = false;
+					});
+					window.alert(
+						error.message
+						|| researchTr(
+							'inbound_action_failed',
+							'Action failed.'
+						)
+					);
+				}
+			});
+		});
+	}
+
 	function rememberResearchTranslations(data) {
 		if (
 			data &&
@@ -8546,6 +8697,7 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 				data
 			);
 			applyAiSalesStaticLabels();
+			loadInboundReview();
 
 			companyContainer.innerHTML = '';
 

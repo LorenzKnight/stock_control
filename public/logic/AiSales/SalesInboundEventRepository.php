@@ -338,11 +338,15 @@ class SalesInboundEventRepository
                      email_date_at, body_text, headers,
                      processing_status, match_status,
                      status_reason, conversation_id,
-                     sales_contact_id, sales_message_id)
+                     sales_contact_id, sales_message_id,
+                     classification, classification_reason,
+                     classification_policy_version,
+                     classification_signals, review_status)
                  VALUES
                     ($1, $2, $3, $4, $5, $6, $7, $8,
                      $9, $10, $11::jsonb, $12, $13, $14,
-                     $15, $16, $17)
+                     $15, $16, $17, $18, $19, $20,
+                     $21::jsonb, $22)
                  ON CONFLICT
                     (mailbox_key, folder, uidvalidity, uid)
                  DO NOTHING
@@ -369,7 +373,19 @@ class SalesInboundEventRepository
                     $event['status_reason'] ?? null,
                     $event['conversation_id'] ?? null,
                     $event['sales_contact_id'] ?? null,
-                    $event['sales_message_id'] ?? null
+                    $event['sales_message_id'] ?? null,
+                    $event['classification'] ?? null,
+                    $event['classification_reason'] ?? null,
+                    $event['classification_policy_version']
+                        ?? null,
+                    json_encode(
+                        array_values(
+                            $event['classification_signals']
+                            ?? []
+                        ),
+                        JSON_UNESCAPED_SLASHES
+                    ),
+                    $event['review_status'] ?? 'NOT_REQUIRED'
                 ]
             );
 
@@ -477,6 +493,40 @@ class SalesInboundEventRepository
     }
 
     /**
+     * Another already-routed event with the same
+     * provider Message-ID, if any. Non-commercial
+     * messages never register a sales_message, so
+     * Message-ID dedupe must also consult the event
+     * log or a duplicate copy would route twice.
+     */
+    public function findRoutedEventByMessageId(
+        string $messageId,
+        int $excludeEventId
+    ): ?array {
+        $result = pg_query_params(
+            $this->connection(),
+            "SELECT * FROM sales_inbound_events
+             WHERE provider_message_id_normalized = $1
+               AND sales_inbound_event_id <> $2
+               AND processing_status IN
+                   ('PROCESSED', 'QUARANTINED')
+             ORDER BY sales_inbound_event_id ASC
+             LIMIT 1",
+            [$messageId, $excludeEventId]
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not check duplicate inbound event."
+            );
+        }
+
+        $row = pg_fetch_assoc($result);
+
+        return $row === false ? null : $row;
+    }
+
+    /**
      * Events awaiting (re)processing from the durable
      * log, oldest first. Recovery path after a crash
      * between persistence and processing.
@@ -545,7 +595,18 @@ class SalesInboundEventRepository
             'attempts',
             'next_attempt_at',
             'last_error',
-            'processed_at'
+            'processed_at',
+            'classification',
+            'classification_reason',
+            'classification_policy_version',
+            'classification_signals',
+            'review_status',
+            'reviewed_by',
+            'reviewed_at',
+            'review_action',
+            'classification_override_by',
+            'classification_override_at',
+            'classification_override_reason'
         ];
 
         $sets = [];
@@ -558,8 +619,19 @@ class SalesInboundEventRepository
                 );
             }
 
+            if ($column === 'classification_signals'
+                && is_array($value)
+            ) {
+                $value = json_encode(
+                    array_values($value),
+                    JSON_UNESCAPED_SLASHES
+                );
+            }
+
             $params[] = $value;
-            $sets[] = $column . ' = $' . count($params);
+            $sets[] = $column . ' = $' . count($params)
+                . ($column === 'classification_signals'
+                    ? '::jsonb' : '');
         }
 
         if ($sets === []) {
@@ -674,6 +746,73 @@ class SalesInboundEventRepository
                 "Could not record mailbox sync outcome."
             );
         }
+    }
+
+    /**
+     * Operator review queue: classified and quarantined
+     * events, pending review first, newest first.
+     * Bounded; body text is never returned here.
+     *
+     * @return array<int,array>
+     */
+    public function listForReview(
+        int $limit = 50,
+        ?string $reviewStatus = null,
+        ?string $classification = null
+    ): array {
+        $limit = max(1, min(200, $limit));
+        $where = [];
+        $params = [];
+
+        if ($reviewStatus !== null) {
+            $params[] = $reviewStatus;
+            $where[] = 'review_status = $'
+                . count($params);
+        }
+        if ($classification !== null) {
+            $params[] = $classification;
+            $where[] = 'classification = $'
+                . count($params);
+        }
+
+        $params[] = $limit;
+        $result = pg_query_params(
+            $this->connection(),
+            "SELECT sales_inbound_event_id, mailbox_key,
+                    folder, uid, provider_message_id_normalized,
+                    from_email, to_email, subject,
+                    email_date_at, processing_status,
+                    match_status, status_reason,
+                    classification, classification_reason,
+                    classification_policy_version,
+                    classification_signals, review_status,
+                    reviewed_by, reviewed_at, review_action,
+                    conversation_id, sales_contact_id,
+                    sales_message_id, attempts, last_error,
+                    created_at, updated_at
+             FROM sales_inbound_events"
+            . ($where !== []
+                ? ' WHERE ' . implode(' AND ', $where)
+                : '')
+            . " ORDER BY
+                    (review_status = 'PENDING_REVIEW') DESC,
+                    sales_inbound_event_id DESC
+                LIMIT $" . count($params),
+            $params
+        );
+
+        if ($result === false) {
+            throw new \RuntimeException(
+                "Could not list inbound events."
+            );
+        }
+
+        $rows = [];
+        while ($row = pg_fetch_assoc($result)) {
+            $rows[] = $row;
+        }
+
+        return $rows;
     }
 
     /**

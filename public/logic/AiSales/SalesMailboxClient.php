@@ -366,6 +366,11 @@ class SalesMailboxClient implements SalesInboundMailbox
 			"auto_submitted",
 			"precedence",
 			"list_unsubscribe",
+			"list_id",
+			"return_path",
+			"reply_to",
+			"x_auto_response_suppress",
+			"x_failed_recipients",
 			"content_type"
 		] as $name) {
 			$value = $header($name);

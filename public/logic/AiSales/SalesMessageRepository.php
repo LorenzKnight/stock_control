@@ -298,7 +298,11 @@ class SalesMessageRepository
 				// the recipient lock, so a concurrent
 				// suppressEmail() cannot interleave between
 				// this check and the approval transition.
-				$suppressed = pg_query_params($conn, "SELECT 1 FROM sales_contact_suppressions WHERE lower(email)=$1", [$recipientEmail]);
+				// Suppression and active communication
+				// holds (pending-review opt-out/bounce)
+				// both block approval, checked only
+				// while holding the recipient lock.
+				$suppressed = pg_query_params($conn, "SELECT 1 FROM sales_contact_suppressions WHERE lower(email)=$1 UNION ALL SELECT 1 FROM sales_communication_holds WHERE lower(email)=$1 AND status='ACTIVE'", [$recipientEmail]);
 				if ($suppressed === false) throw new \RuntimeException('OUTREACH_STALE: suppression_unverifiable');
 				if (pg_num_rows($suppressed) > 0) throw new \RuntimeException('OUTREACH_STALE: suppressed_opt_out');
 			}
@@ -960,7 +964,13 @@ class SalesMessageRepository
 			}
 
 			if ($recipientEmail !== null && $recipientEmail !== '') {
-				$supp = pg_query_params($conn, "SELECT 1 FROM sales_contact_suppressions WHERE lower(email)=$1", [$recipientEmail]);
+				// Final send gate: suppression or an
+				// active communication hold blocks the
+				// claim. The recipient session lock
+				// (6958) is already held, so a hold
+				// created concurrently cannot slip
+				// between this check and SMTP.
+				$supp = pg_query_params($conn, "SELECT 1 FROM sales_contact_suppressions WHERE lower(email)=$1 UNION ALL SELECT 1 FROM sales_communication_holds WHERE lower(email)=$1 AND status='ACTIVE'", [$recipientEmail]);
 				if ($supp === false || pg_num_rows($supp) > 0) { pg_query($conn,'ROLLBACK'); $transactionStarted=false; return false; }
 			}
 			$result = pg_query_params(
