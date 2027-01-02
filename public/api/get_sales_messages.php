@@ -91,6 +91,8 @@ try {
 						: null,
 				"recipient_email" =>
 					$m["follow_up_recipient_email"] ?? null,
+				"terminal_reason" =>
+					$m["follow_up_terminal_reason"] ?? null,
 			];
 		}
 		$m["can_send"] = empty($m["possibly_stale"]);
@@ -449,6 +451,13 @@ try {
 			"follow_up_reason_operator_cancelled" => tr("ai_sales_follow_up_reason_operator_cancelled", "follow_up_reason_operator_cancelled"),
 			"follow_up_reason_recipient_ineligible" => tr("ai_sales_follow_up_reason_recipient_ineligible", "follow_up_reason_recipient_ineligible"),
 			"follow_up_reason_eligibility_unverifiable" => tr("ai_sales_follow_up_reason_eligibility_unverifiable", "follow_up_reason_eligibility_unverifiable"),
+			"follow_up_reason_draft_discarded" => tr("ai_sales_follow_up_reason_draft_discarded", "follow_up_reason_draft_discarded"),
+			"follow_up_reason_follow_up_job_missing" => tr("ai_sales_follow_up_reason_follow_up_job_missing", "follow_up_reason_follow_up_job_missing"),
+			"follow_up_reason_follow_up_job_inconsistent" => tr("ai_sales_follow_up_reason_follow_up_job_inconsistent", "follow_up_reason_follow_up_job_inconsistent"),
+			"follow_up_reason_recipient_mismatch" => tr("ai_sales_follow_up_reason_recipient_mismatch", "follow_up_reason_recipient_mismatch"),
+			"follow_up_reason_draft_not_prepared" => tr("ai_sales_follow_up_reason_draft_not_prepared", "follow_up_reason_draft_not_prepared"),
+			"follow_up_reason_follow_up_reference_mismatch" => tr("ai_sales_follow_up_reason_follow_up_reference_mismatch", "follow_up_reason_follow_up_reference_mismatch"),
+			"follow_up_reason_already_sent" => tr("ai_sales_follow_up_reason_already_sent", "follow_up_reason_already_sent"),
 		]
 	];
 

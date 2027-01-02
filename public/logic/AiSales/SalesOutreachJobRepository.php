@@ -331,7 +331,7 @@ class SalesOutreachJobRepository
 		// worker that keeps dying after claiming must
 		// not cycle forever. Stale claims at the attempt
 		// cap fail terminally instead of requeueing.
-		pg_query_params(
+		$staleFailed = pg_query_params(
 			$conn,
 			"UPDATE sales_outreach_jobs
 			 SET status = 'FAILED', claim_token = NULL,
@@ -344,7 +344,12 @@ class SalesOutreachJobRepository
 			       - ($1::int * INTERVAL '1 second')",
 			[self::STALE_AFTER_SECONDS, self::MAX_ATTEMPTS]
 		);
-		pg_query_params(
+		if ($staleFailed === false) {
+			throw new \RuntimeException(
+				'OUTREACH_JOB_CLAIM_UNVERIFIABLE'
+			);
+		}
+		$staleRequeued = pg_query_params(
 			$conn,
 			"UPDATE sales_outreach_jobs
 			 SET status = 'PENDING', claim_token = NULL,
@@ -357,6 +362,11 @@ class SalesOutreachJobRepository
 			       - ($1::int * INTERVAL '1 second')",
 			[self::STALE_AFTER_SECONDS, self::MAX_ATTEMPTS]
 		);
+		if ($staleRequeued === false) {
+			throw new \RuntimeException(
+				'OUTREACH_JOB_CLAIM_UNVERIFIABLE'
+			);
+		}
 		$token = bin2hex(random_bytes(16));
 		$result = pg_query_params(
 			$conn,
@@ -380,7 +390,13 @@ class SalesOutreachJobRepository
 			 RETURNING *",
 			[$token]
 		);
-		if ($result === false || pg_num_rows($result) !== 1) {
+		if ($result === false) {
+			// A DB failure is not "no job available".
+			throw new \RuntimeException(
+				'OUTREACH_JOB_CLAIM_UNVERIFIABLE'
+			);
+		}
+		if (pg_num_rows($result) !== 1) {
 			return null;
 		}
 		return $this->normalize(pg_fetch_assoc($result) ?: []);

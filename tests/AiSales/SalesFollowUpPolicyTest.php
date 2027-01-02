@@ -150,8 +150,8 @@ final class SalesFollowUpPolicyTest extends TestCase
 					$context, $anchor, $step
 				);
 				$validation =
-					SalesOutreachPolicy::validateDraft(
-						$draft, $context
+					SalesFollowUpPolicy::validateDraft(
+						$draft, $context, $anchor, $step
 					);
 				$this->assertTrue(
 					$validation['valid'],
@@ -215,6 +215,354 @@ final class SalesFollowUpPolicyTest extends TestCase
 		$this->assertStringContainsString(
 			'Este es mi último correo de seguimiento',
 			$second['message']
+		);
+	}
+
+	private function productionCompany(
+		string $name,
+		string $activity
+	): array {
+		return [
+			'sales_company_id' => 7,
+			'company_name' => $name,
+			'industry' => 'Automotive parts',
+			'country' => 'Dominican Republic',
+			'city' => 'Santo Domingo',
+			'language' => 'es',
+			'business_activity' => $activity,
+			'verified_name' => $name,
+			'research_status' => 'COMPLETED',
+			'identity_source' => 'VERIFIED',
+			'manually_verified_fields' => '[]',
+			'research_evidence' => json_encode([
+				'identity_fields' => [[
+					'field' => 'business_activity',
+					'value' => $activity,
+					'state' => 'verified',
+					'strength' => 'official',
+					'source_urls' => ['https://example.com/'],
+				]],
+				'claims' => [[
+					'field' => 'operations',
+					'text' => $activity,
+					'status' => 'verified',
+					'strength' => 'official',
+					'source_urls' => ['https://example.com/'],
+				]],
+				'unknowns' => [],
+				'evidence' => [[
+					'url' => 'https://example.com/',
+				]],
+			]),
+			'qualification_status' => 'COMPLETED',
+			'qualification_level' => 'MEDIUM',
+			'qualification_score' => 62,
+			'qualification_reason' => 'Inventory relevance.',
+			'contact_search_status' => 'COMPLETED',
+			'qualification_model_version' => 'evidence-v1',
+			'qualification_breakdown' => json_encode([
+				'preliminary' => false,
+			]),
+		];
+	}
+
+	private function productionContact(): array {
+		return [
+			'sales_contact_id' => 11,
+			'sales_company_id' => 7,
+			'first_name' => null,
+			'last_name' => null,
+			'department' => null,
+			'email' => 'ventas@example.com',
+			'language' => 'es',
+			'do_not_contact' => false,
+			'is_primary' => false,
+			'verification_status' => 'OFFICIAL_PUBLISHED',
+			'channel_provenance' => json_encode([
+				'email' => [
+					'status' => 'OFFICIAL_PUBLISHED',
+					'source_url' =>
+						'https://example.com/contacto',
+				],
+			]),
+		];
+	}
+
+	public function testRodasiAndProAmericanFollowUpTemplates(): void
+	{
+		$cases = [
+			'Rodasi' =>
+				'Distributes automotive parts from a warehouse',
+			'Pro American' =>
+				'Wholesale distribution of automotive parts '
+				. 'with branches and warehouse locations',
+		];
+		foreach ($cases as $name => $activity) {
+			$context = SalesOutreachPolicy::context(
+				$this->productionCompany($name, $activity),
+				$this->productionContact(),
+				'es'
+			);
+			$anchor = [
+				'subject' => 'Control de inventario para '
+					. $name,
+				'sent_at' => '2027-01-02 10:00:00',
+			];
+			foreach ([1, 2] as $step) {
+				$draft = SalesFollowUpPolicy::templateDraft(
+					$context, $anchor, $step
+				);
+				$validation =
+					SalesFollowUpPolicy::validateDraft(
+						$draft, $context, $anchor, $step
+					);
+				$this->assertTrue(
+					$validation['valid'],
+					$name . ' step ' . $step . ': '
+					. implode(',', $validation['errors'])
+					. ' ' . $draft['message']
+				);
+				// Independent generator: no repeated
+				// exploratory introduction, exact
+				// reference, grounded company fact.
+				$this->assertStringNotContainsString(
+					'exploratoria', $draft['message']
+				);
+				$this->assertStringContainsString(
+					'Vimos que ' . $name, $draft['message']
+				);
+				$this->assertStringContainsString(
+					'«Control de inventario para '
+					. $name . '»',
+					$draft['message']
+				);
+				$this->assertSame(
+					'personalized',
+					$draft['personalization']
+				);
+				$this->assertSame(
+					$step === 2,
+					str_contains(
+						$draft['message'],
+						'último correo de seguimiento'
+					)
+				);
+			}
+		}
+	}
+
+	public function testUnrenderableEvidenceDoesNotFailFollowUp(): void
+	{
+		// Production Pro American shape: meaningful
+		// confirmed evidence that cannot be rendered as
+		// a safe affirmative sentence (negation). The
+		// INITIAL template contract fails this with
+		// missing_meaningful_personalization; the
+		// independent follow-up generator must not
+		// inherit that failure nor fabricate a fact.
+		$context = SalesOutreachPolicy::context(
+			$this->productionCompany(
+				'Pro American',
+				'Distribuye repuestos automotrices al por '
+				. 'mayor, sin almacén propio'
+			),
+			$this->productionContact(),
+			'es'
+		);
+		$this->assertTrue(
+			$context['commercial_angle']['meaningful']
+		);
+		$this->assertSame(
+			'personalization_evidence_not_renderable',
+			$context['commercial_angle']
+				['personalization_limitation']
+		);
+		$anchor = [
+			'subject' =>
+				'Control de inventario para Pro American',
+			'sent_at' => '2027-01-02 10:00:00',
+		];
+		$draft = SalesFollowUpPolicy::templateDraft(
+			$context, $anchor, 1
+		);
+		$validation = SalesFollowUpPolicy::validateDraft(
+			$draft, $context, $anchor, 1
+		);
+		$this->assertTrue(
+			$validation['valid'],
+			implode(',', $validation['errors'])
+			. ' ' . $draft['message']
+		);
+		$this->assertSame(
+			'follow_up_reference',
+			$draft['personalization']
+		);
+		$this->assertSame(
+			'personalization_evidence_not_renderable',
+			$draft['personalization_limitation']
+		);
+		$this->assertStringNotContainsString(
+			'exploratoria', $draft['message']
+		);
+		$this->assertStringNotContainsString(
+			'Vimos que', $draft['message']
+		);
+		foreach ($draft['assertions'] as $assertion) {
+			$this->assertSame(
+				'product_capability', $assertion['kind']
+			);
+		}
+		// Phase 4 INITIAL contract is not weakened:
+		// the same context still fails INITIAL
+		// validation without meaningful personalization.
+		$initial = SalesOutreachPolicy::templateDraft(
+			$context
+		);
+		$initialValidation =
+			SalesOutreachPolicy::validateDraft(
+				$initial, $context
+			);
+		$this->assertFalse($initialValidation['valid']);
+		$this->assertContains(
+			'missing_meaningful_personalization',
+			$initialValidation['errors']
+		);
+	}
+
+	public function testGroundingRejectsFabricatedReference(): void
+	{
+		$context = SalesOutreachPolicy::context(
+			$this->productionCompany(
+				'Rodasi',
+				'Distributes automotive parts from a warehouse'
+			),
+			$this->productionContact(),
+			'es'
+		);
+		$anchor = [
+			'subject' => 'Control de inventario para Rodasi',
+			'sent_at' => '2027-01-02 10:00:00',
+		];
+		$draft = SalesFollowUpPolicy::templateDraft(
+			$context, $anchor, 1
+		);
+		// Fabricated date.
+		$bad = $draft;
+		$bad['message'] = str_replace(
+			'2027-01-02', '2026-12-01', $bad['message']
+		);
+		$result = SalesFollowUpPolicy::validateDraft(
+			$bad, $context, $anchor, 1
+		);
+		$this->assertFalse($result['valid']);
+		$this->assertContains(
+			'follow_up_reference_mismatch',
+			$result['errors']
+		);
+		// Fabricated subject.
+		$bad = $draft;
+		$bad['message'] = str_replace(
+			'«Control de inventario para Rodasi»',
+			'«Oferta especial para Rodasi»',
+			$bad['message']
+		);
+		$result = SalesFollowUpPolicy::validateDraft(
+			$bad, $context, $anchor, 1
+		);
+		$this->assertFalse($result['valid']);
+		$this->assertContains(
+			'follow_up_reference_mismatch',
+			$result['errors']
+		);
+		// Final-step closing on a non-final step.
+		$bad = $draft;
+		$bad['message'] .= "\n\n"
+			. SalesFollowUpPolicy::finalSentence('es');
+		$result = SalesFollowUpPolicy::validateDraft(
+			$bad, $context, $anchor, 1
+		);
+		$this->assertFalse($result['valid']);
+		// Missing final-step closing on the final step.
+		$final = SalesFollowUpPolicy::templateDraft(
+			$context, $anchor, 2
+		);
+		$final['message'] = str_replace(
+			SalesFollowUpPolicy::finalSentence('es'),
+			'Gracias por su tiempo.',
+			$final['message']
+		);
+		$result = SalesFollowUpPolicy::validateDraft(
+			$final, $context, $anchor, 2
+		);
+		$this->assertFalse($result['valid']);
+		$this->assertContains(
+			'follow_up_reference_mismatch',
+			$result['errors']
+		);
+		// No generic INITIAL bypass: the same follow-up
+		// content is rejected by the INITIAL validator.
+		$initialResult =
+			SalesOutreachPolicy::validateDraft(
+				$draft, $context
+			);
+		$this->assertFalse($initialResult['valid']);
+		$this->assertContains(
+			'follow_up_reference_in_initial',
+			$initialResult['errors']
+		);
+	}
+
+	public function testInitialApprovalHashUnchanged(): void
+	{
+		$message = [
+			'outreach_recipient_contact_id' => 11,
+			'subject' => 'Control de inventario para Rodasi',
+			'message' => 'Hola, mensaje.',
+		];
+		$snapshot = [
+			'company_id' => 7,
+			'contact_id' => 11,
+			'recipient_email' => 'ventas@example.com',
+			'channel' => 'EMAIL',
+			'hash' => 'abc',
+			'operator_confirmation' => ['x' => 1],
+		];
+		$expected = hash(
+			'sha256',
+			json_encode(SalesOutreachPolicy::canonicalize([
+				'company_id' => 7,
+				'contact_id' => 11,
+				'recipient_email' => 'ventas@example.com',
+				'channel' => 'EMAIL',
+				'subject' =>
+					'Control de inventario para Rodasi',
+				'body' => 'Hola, mensaje.',
+				'snapshot_hash' => 'abc',
+				'operator_confirmation' => ['x' => 1],
+			])) ?: ''
+		);
+		$this->assertSame(
+			$expected,
+			SalesOutreachPolicy::approvalHash(
+				$message, $snapshot
+			)
+		);
+		// Follow-up binding changes the hash.
+		$followUp = $snapshot;
+		$followUp['follow_up'] = [
+			'step' => 1,
+			'anchor_message_id' => 42,
+			'policy_version' => 'follow-up-v1',
+			'job_id' => 9,
+			'anchor_subject' =>
+				'Control de inventario para Rodasi',
+			'anchor_sent_at' => '2027-01-02 10:00:00',
+		];
+		$this->assertNotSame(
+			$expected,
+			SalesOutreachPolicy::approvalHash(
+				$message, $followUp
+			)
 		);
 	}
 }

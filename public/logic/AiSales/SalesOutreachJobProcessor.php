@@ -28,6 +28,7 @@ class SalesOutreachJobProcessor
 			'failed' => 0,
 			'follow_up_promoted' => 0,
 			'follow_up_cancelled' => 0,
+			'follow_up_rescheduled' => 0,
 			'errors' => [],
 		];
 		// Phase 5C-1 sweep in the same worker cycle:
@@ -40,6 +41,13 @@ class SalesOutreachJobProcessor
 				$sweep['promoted'];
 			$stats['follow_up_cancelled'] =
 				$sweep['cancelled'];
+			$stats['follow_up_rescheduled'] =
+				$sweep['rescheduled'];
+			foreach ($sweep['errors'] as $error) {
+				$stats['errors'][] =
+					SalesAiDraftJobRepository
+						::sanitizeError((string)$error);
+			}
 		} catch (\Throwable $e) {
 			$stats['errors'][] =
 				SalesAiDraftJobRepository::sanitizeError(
@@ -47,7 +55,14 @@ class SalesOutreachJobProcessor
 				);
 		}
 		for ($i = 0; $i < max(1, $limit); $i++) {
-			$job = $this->jobs->claimNext();
+			try {
+				$job = $this->jobs->claimNext();
+			} catch (\Throwable $e) {
+				$stats['errors'][] =
+					SalesAiDraftJobRepository
+						::sanitizeError($e->getMessage());
+				break;
+			}
 			if ($job === null) {
 				break;
 			}
@@ -144,6 +159,15 @@ class SalesOutreachJobProcessor
 				}
 				$stats['completed']++;
 			} catch (DraftGenerationDefinitiveException $e) {
+				if (str_starts_with(
+					$e->getMessage(), 'FOLLOW_UP_RESCHEDULED'
+				)) {
+					// Interval lengthened after
+					// scheduling; job is SCHEDULED at
+					// the current due date, not failed.
+					$stats['follow_up_rescheduled']++;
+					continue;
+				}
 				if (str_starts_with(
 					$e->getMessage(), 'FOLLOW_UP_CANCELLED'
 				)) {

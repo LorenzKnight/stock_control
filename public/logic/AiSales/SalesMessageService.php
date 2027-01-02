@@ -3302,14 +3302,45 @@ class SalesMessageService
 			$d = json_decode($assertions, true);
 			$assertions = is_array($d) ? $d : [];
 		}
-		$grounding = SalesOutreachPolicy::validateDraft(
-			[
-				'subject' => $message['subject'] ?? '',
-				'message' => $message['message'] ?? '',
-				'assertions' => $assertions,
-			],
-			$context
-		);
+		if ($this->isFollowUp($message)) {
+			// Follow-up grounding is bound to the exact
+			// persisted anchor, never the generic INITIAL
+			// shape: fabricated previous-email date/
+			// subject or a wrong final-step closing
+			// fails here and again at the repository
+			// approval/claim gates.
+			$anchorId = (int)(
+				$message['follow_up_anchor_message_id']
+				?? 0
+			);
+			$anchor = $anchorId > 0
+				? $this->repository->findById($anchorId)
+				: null;
+			if ($anchor === null) {
+				throw new \RuntimeException(
+					'FOLLOW_UP_INELIGIBLE: anchor_not_sent'
+				);
+			}
+			$grounding = SalesFollowUpPolicy::validateDraft(
+				[
+					'subject' => $message['subject'] ?? '',
+					'message' => $message['message'] ?? '',
+					'assertions' => $assertions,
+				],
+				$context,
+				$anchor,
+				(int)($message['follow_up_step'] ?? 0)
+			);
+		} else {
+			$grounding = SalesOutreachPolicy::validateDraft(
+				[
+					'subject' => $message['subject'] ?? '',
+					'message' => $message['message'] ?? '',
+					'assertions' => $assertions,
+				],
+				$context
+			);
+		}
 		if (!$grounding['valid']) {
 			throw new \RuntimeException(
 				'OUTREACH_STALE: grounding_invalid:'
@@ -3370,6 +3401,20 @@ class SalesMessageService
 				throw new \RuntimeException(
 					'OUTREACH_STALE: material_context_changed'
 				);
+			}
+			if ($this->isFollowUp($message)) {
+				// Preserve the exact sequence binding in
+				// the approved snapshot: a fresh material
+				// snapshot must never drop step/anchor/
+				// job identity (approval hash covers it).
+				if (!is_array($snapshot['follow_up'] ?? null)) {
+					throw new \RuntimeException(
+						'FOLLOW_UP_INELIGIBLE: '
+						. 'follow_up_job_inconsistent'
+					);
+				}
+				$boundSnapshot['follow_up'] =
+					$snapshot['follow_up'];
 			}
 			return [
 				'snapshot' => $boundSnapshot,

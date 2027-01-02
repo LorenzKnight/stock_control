@@ -41,10 +41,36 @@ ALTER TABLE sales_messages
         REFERENCES sales_messages(sales_message_id)
         ON DELETE SET NULL,
     ADD COLUMN IF NOT EXISTS follow_up_recipient_email
-        VARCHAR(320) NULL;
+        VARCHAR(320) NULL,
+    -- Terminal cancellation/discard audit on the draft
+    -- itself: a cancelled prepared follow-up becomes
+    -- DISCARDED (the existing terminal draft state, so
+    -- the partial unique indexes above free the step for
+    -- an explicit re-schedule) and keeps its reason here
+    -- as well as on the cancelled job. Sent/uncertain
+    -- drafts are never moved to this state.
+    ADD COLUMN IF NOT EXISTS follow_up_terminal_reason
+        VARCHAR(100) NULL,
+    ADD COLUMN IF NOT EXISTS follow_up_terminal_at
+        TIMESTAMPTZ NULL;
+
+ALTER TABLE sales_messages
+    DROP CONSTRAINT IF EXISTS
+        sales_messages_follow_up_terminal_shape;
+
+ALTER TABLE sales_messages
+    ADD CONSTRAINT
+        sales_messages_follow_up_terminal_shape
+        CHECK (
+            follow_up_terminal_reason IS NULL
+            OR status = 'DISCARDED'
+        );
 
 -- One non-discarded follow-up draft per sequence step
--- and conversation, and per exact anchor message.
+-- and conversation, and per exact anchor message. A
+-- sent follow-up is non-discarded forever, so its step
+-- can never be prepared or sent a second time; only an
+-- unsent cancelled/discarded draft frees the step.
 CREATE UNIQUE INDEX IF NOT EXISTS
     idx_sales_messages_follow_up_step_unique
 ON sales_messages (conversation_id, follow_up_step)

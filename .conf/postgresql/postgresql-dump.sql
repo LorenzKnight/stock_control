@@ -830,6 +830,13 @@ CREATE TABLE IF NOT EXISTS sales_messages (
 		REFERENCES sales_messages(sales_message_id)
 		ON DELETE SET NULL,
 	follow_up_recipient_email VARCHAR(320) NULL,
+	follow_up_terminal_reason VARCHAR(100) NULL,
+	follow_up_terminal_at TIMESTAMPTZ NULL,
+	CONSTRAINT sales_messages_follow_up_terminal_shape
+		CHECK (
+			follow_up_terminal_reason IS NULL
+			OR status = 'DISCARDED'
+		),
 	outreach_snapshot JSONB NULL
 		CHECK (outreach_snapshot IS NULL
 			OR jsonb_typeof(outreach_snapshot) = 'object'),

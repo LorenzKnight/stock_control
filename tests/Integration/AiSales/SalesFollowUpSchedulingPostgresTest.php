@@ -213,6 +213,9 @@ final class SalesFollowUpSchedulingPostgresTest
 		$snapshot = SalesOutreachPolicy::snapshot(
 			$company, $contact, $language, 'test-model'
 		);
+		$providerId = $email === 'buyer@example.com'
+			? '<initial-1@example.com>'
+			: '<initial-' . md5($email) . '@example.com>';
 		$sentAt = gmdate(
 			'Y-m-d H:i:s',
 			time() - (int)($sentDaysAgo * 86400)
@@ -230,7 +233,7 @@ final class SalesFollowUpSchedulingPostgresTest
 			 VALUES ($1, 'OUTBOUND', 'AI',
 				 'Control de inventario para Rodasi',
 				 'Hola, mensaje inicial.',
-				 '<initial-1@example.com>',
+				 $8,
 				 'SENT', TRUE, $2::timestamp,
 				 $2::timestamp, 'INITIAL',
 				 $3::jsonb, $4, $5, $6, 'EMAIL', $7,
@@ -240,6 +243,7 @@ final class SalesFollowUpSchedulingPostgresTest
 				$conversationId, $sentAt,
 				json_encode($snapshot), $language,
 				$contactId, $companyId, $snapshot['hash'],
+				$providerId,
 			]
 		);
 		return [
@@ -520,12 +524,21 @@ final class SalesFollowUpSchedulingPostgresTest
 			$job['cancellation_reason']
 		);
 		$row = $this->row(
-			'SELECT status, approved FROM sales_messages
+			'SELECT status, approved,
+			        follow_up_terminal_reason
+			 FROM sales_messages
 			 WHERE sales_message_id = $1',
 			[$draftId]
 		);
-		$this->assertSame('PENDING_APPROVAL', $row['status']);
+		// Terminal representation: DISCARDED with the
+		// cancellation reason preserved, never reopened
+		// as an approvable PENDING_APPROVAL draft.
+		$this->assertSame('DISCARDED', $row['status']);
 		$this->assertSame('f', $row['approved']);
+		$this->assertSame(
+			'commercial_reply_received',
+			$row['follow_up_terminal_reason']
+		);
 		// Re-approval and send are blocked; SMTP never.
 		$sender = $this->createMock(SalesEmailSender::class);
 		$sender->expects($this->never())->method('send');
@@ -538,7 +551,8 @@ final class SalesFollowUpSchedulingPostgresTest
 			$this->fail('cancelled draft approved');
 		} catch (Throwable $e) {
 			$this->assertStringContainsString(
-				'FOLLOW_UP_INELIGIBLE', $e->getMessage()
+				'Only messages pending approval',
+				$e->getMessage()
 			);
 		}
 	}
@@ -997,5 +1011,849 @@ final class SalesFollowUpSchedulingPostgresTest
 			 WHERE indexname =
 			     'idx_sales_outreach_jobs_follow_up_due'"
 		));
+		$this->assertSame(1, (int)$this->scalar(
+			"SELECT COUNT(*) FROM information_schema.columns
+			 WHERE table_name = 'sales_messages'
+			   AND column_name =
+			       'follow_up_terminal_reason'"
+		));
+		$this->assertSame(1, (int)$this->scalar(
+			"SELECT COUNT(*) FROM pg_constraint
+			 WHERE conname =
+			     'sales_messages_follow_up_terminal_shape'"
+		));
 	}
+
+	private function jobRow(int $step = 1): array
+	{
+		return $this->row(
+			"SELECT * FROM sales_outreach_jobs
+			 WHERE kind = 'FOLLOW_UP'
+			   AND sequence_step = $1
+			 ORDER BY sales_outreach_job_id DESC LIMIT 1",
+			[$step]
+		);
+	}
+
+	private function approveDraft(array $seed, int $draftId): array
+	{
+		$repo = new SalesMessageRepository();
+		$draft = $repo->findById($draftId);
+		$this->service()->approveMessage(
+			$draftId, 1, (string)$draft['updated_at'],
+			$this->confirmation($seed)
+		);
+		return $repo->findById($draftId);
+	}
+
+	private function insertInboundEvent(
+		array $seed,
+		string $processing,
+		?string $classification,
+		bool $withConversation = true
+	): void {
+		static $uid = 1000;
+		$uid++;
+		$this->query(
+			"INSERT INTO sales_inbound_events
+				(mailbox_key, uidvalidity, uid,
+				 from_email, classification,
+				 processing_status, review_status,
+				 conversation_id)
+			 VALUES ('INBOX', 1, $1, $2, $3, $4,
+			         'NOT_REQUIRED', $5)",
+			[
+				$uid, $seed['email'], $classification,
+				$processing,
+				$withConversation
+					? (int)$seed['conversation'] : null,
+			]
+		);
+	}
+
+	public function testCancelRefusedDuringAndAfterSmtpAcceptance(): void
+	{
+		$seed = $this->seed(6);
+		$draftId = $this->preparedDraft($seed);
+		$approved = $this->approveDraft($seed, $draftId);
+		$jobId = (int)$this->jobRow(1)['sales_outreach_job_id'];
+		$cancelDuring = null;
+		$sender = $this->createMock(SalesEmailSender::class);
+		$sender->expects($this->once())->method('send')
+			->willReturnCallback(
+				function ($to, $subject, $body, $inReplyTo,
+					$references, $messageId)
+					use ($jobId, &$cancelDuring): array {
+					// Before SMTP acceptance the draft is
+					// SENDING: cancellation is refused.
+					$cancelDuring = (new SalesFollowUpService())
+						->cancelJob(
+							$jobId, 'operator_cancelled', 1
+						);
+					return [
+						'provider_message_id' => $messageId,
+					];
+				}
+			);
+		$this->service($sender)->sendMessage(
+			$draftId, (string)$approved['updated_at']
+		);
+		$this->assertFalse($cancelDuring);
+		$this->assertSame('SENT', $this->scalar(
+			'SELECT status FROM sales_messages
+			 WHERE sales_message_id = $1', [$draftId]
+		));
+		// After acceptance: sent history is immutable.
+		$this->assertFalse(
+			(new SalesFollowUpService())->cancelJob(
+				$jobId, 'operator_cancelled', 1
+			)
+		);
+		$this->assertSame(
+			'COMPLETED', $this->jobRow(1)['status']
+		);
+		$repo = new SalesMessageRepository();
+		$sent = $repo->findById($draftId);
+		$this->assertFalse($repo->discardDraft(
+			$draftId, (string)$sent['updated_at']
+		));
+		$this->assertFalse($repo->editDraft(
+			$draftId, (string)$sent['message'],
+			(string)$sent['updated_at'],
+			(string)$sent['subject']
+		));
+		// The sent step can never be scheduled again:
+		// idempotent return of the completed job, no
+		// second job/draft for step 1.
+		$again = (new SalesFollowUpService())
+			->scheduleForAnchor((int)$seed['anchor'], 1);
+		$this->assertFalse($again['created']);
+		$this->assertSame(
+			$jobId, (int)$again['sales_outreach_job_id']
+		);
+		$this->assertSame(1, (int)$this->scalar(
+			"SELECT COUNT(*) FROM sales_outreach_jobs
+			 WHERE kind = 'FOLLOW_UP'
+			   AND sequence_step = 1"
+		));
+		$this->assertSame(1, (int)$this->scalar(
+			"SELECT COUNT(*) FROM sales_messages
+			 WHERE outreach_kind = 'FOLLOW_UP'
+			   AND follow_up_step = 1"
+		));
+		// A reply cancels the scheduled step 2 but never
+		// the sent step 1 job/draft.
+		$this->service()->receiveMessage(
+			(int)$seed['conversation'],
+			'Gracias, me interesa.',
+			'Re: Control de inventario para Rodasi',
+			'<reply-after-send@example.com>'
+		);
+		$this->assertSame(
+			'COMPLETED', $this->jobRow(1)['status']
+		);
+		$this->assertSame(
+			'CANCELLED', $this->jobRow(2)['status']
+		);
+		$this->assertSame('SENT', $this->scalar(
+			'SELECT status FROM sales_messages
+			 WHERE sales_message_id = $1', [$draftId]
+		));
+	}
+
+	public function testSendUncertainProtectedUntilReconciled(): void
+	{
+		$seed = $this->seed(6);
+		$draftId = $this->preparedDraft($seed);
+		$approved = $this->approveDraft($seed, $draftId);
+		$jobId = (int)$this->jobRow(1)['sales_outreach_job_id'];
+		$repo = new SalesMessageRepository();
+		$this->assertTrue($repo->claimForSend(
+			$draftId, 'claim-uncertain',
+			(string)$approved['updated_at'],
+			'<fu-uncertain@example.com>',
+			'<initial-1@example.com>', null,
+			(string)$approved['outreach_approved_hash'],
+			(string)$seed['email']
+		));
+		// SENDING: cancellation refused.
+		$this->assertFalse(
+			(new SalesFollowUpService())->cancelJob(
+				$jobId, 'operator_cancelled', 1
+			)
+		);
+		$this->assertTrue($repo->failSend(
+			$draftId, 'claim-uncertain',
+			'outcome unknown', true
+		));
+		$this->assertSame('SEND_UNCERTAIN', $this->scalar(
+			'SELECT status FROM sales_messages
+			 WHERE sales_message_id = $1', [$draftId]
+		));
+		// Uncertain: protected, no cancel/reschedule.
+		$this->assertFalse(
+			(new SalesFollowUpService())->cancelJob(
+				$jobId, 'operator_cancelled', 1
+			)
+		);
+		$this->assertSame(
+			['send_uncertain_unresolved'],
+			(new SalesFollowUpService())
+				->draftIneligibilityReasons($draftId)
+		);
+		// Explicit reconciliation (confirmed not sent)
+		// returns it to APPROVED; only then can the
+		// operator cancel and explicitly re-schedule.
+		$this->assertTrue($repo->resolveUncertainSend(
+			$draftId, false, null, 1, 'mailbox checked'
+		));
+		$this->assertTrue(
+			(new SalesFollowUpService())->cancelJob(
+				$jobId, 'operator_cancelled', 1
+			)
+		);
+		$this->assertSame('DISCARDED', $this->scalar(
+			'SELECT status FROM sales_messages
+			 WHERE sales_message_id = $1', [$draftId]
+		));
+		$newDraftId = $this->preparedDraft($seed);
+		$this->assertNotSame($draftId, $newDraftId);
+		$this->assertSame('DISCARDED', $this->scalar(
+			'SELECT status FROM sales_messages
+			 WHERE sales_message_id = $1', [$draftId]
+		));
+	}
+
+	public function testCancelAndDiscardAllowExplicitReschedule(): void
+	{
+		$seed = $this->seed(6);
+		$draftId = $this->preparedDraft($seed);
+		$jobId = (int)$this->jobRow(1)['sales_outreach_job_id'];
+		$this->assertTrue(
+			(new SalesFollowUpService())->cancelJob(
+				$jobId, 'operator_cancelled', 1
+			)
+		);
+		$row = $this->row(
+			'SELECT status, follow_up_terminal_reason
+			 FROM sales_messages WHERE sales_message_id = $1',
+			[$draftId]
+		);
+		$this->assertSame('DISCARDED', $row['status']);
+		$this->assertSame(
+			'operator_cancelled',
+			$row['follow_up_terminal_reason']
+		);
+		// Cancelled draft: not editable/approvable/
+		// claimable, and does not block other workflows
+		// as an active draft.
+		$repo = new SalesMessageRepository();
+		$discarded = $repo->findById($draftId);
+		$this->assertFalse($repo->editDraft(
+			$draftId, (string)$discarded['message'],
+			(string)$discarded['updated_at'],
+			(string)$discarded['subject']
+		));
+		$this->assertFalse($repo->claimForSend(
+			$draftId, 'claim-cancelled',
+			(string)$discarded['updated_at'],
+			'<x@example.com>', null, null, null,
+			(string)$seed['email']
+		));
+		$state = (new SalesFollowUpService())
+			->stateForConversation(
+				(int)$seed['conversation']
+			);
+		$this->assertTrue($state['can_schedule']);
+		// Explicit re-schedule prepares a new draft; the
+		// discarded one is never resurrected.
+		$secondId = $this->preparedDraft($seed);
+		$this->assertNotSame($draftId, $secondId);
+		$this->assertSame('DISCARDED', $this->scalar(
+			'SELECT status FROM sales_messages
+			 WHERE sales_message_id = $1', [$draftId]
+		));
+		// Operator discard of the prepared draft cancels
+		// its job atomically and frees the step again.
+		$second = $repo->findById($secondId);
+		$this->assertTrue($repo->discardDraft(
+			$secondId, (string)$second['updated_at']
+		));
+		$this->assertSame(
+			'CANCELLED', $this->jobRow(1)['status']
+		);
+		$this->assertSame(
+			'draft_discarded',
+			$this->jobRow(1)['cancellation_reason']
+		);
+		$thirdId = $this->preparedDraft($seed);
+		$this->assertNotSame($secondId, $thirdId);
+		$this->assertSame(3, (int)$this->scalar(
+			"SELECT COUNT(*) FROM sales_messages
+			 WHERE outreach_kind = 'FOLLOW_UP'"
+		));
+		$this->assertSame(1, (int)$this->scalar(
+			"SELECT COUNT(*) FROM sales_messages
+			 WHERE outreach_kind = 'FOLLOW_UP'
+			   AND status = 'PENDING_APPROVAL'"
+		));
+	}
+
+	public function testUnresolvedInboundBlocksSweepAndClaim(): void
+	{
+		$variants = [
+			['PENDING', null, false],
+			['FAILED', null, true],
+			['PENDING', 'COMMERCIAL_REPLY', false],
+			['FAILED', 'COMMERCIAL_REPLY', true],
+			['QUARANTINED', null, true],
+		];
+		foreach ($variants as [$processing, $class, $withConv]) {
+			$this->setUp();
+			$seed = $this->seed(6);
+			$draftId = $this->preparedDraft($seed);
+			$approved = $this->approveDraft($seed, $draftId);
+			// Persisted before classification/routing
+			// completes: relevant by exact sender even
+			// without a conversation match yet.
+			$this->insertInboundEvent(
+				$seed, $processing, $class, $withConv
+			);
+			$repo = new SalesMessageRepository();
+			$this->assertFalse(
+				$repo->claimForSend(
+					$draftId, 'claim-inbound',
+					(string)$approved['updated_at'],
+					'<fu-inbound@example.com>',
+					'<initial-1@example.com>', null,
+					(string)$approved[
+						'outreach_approved_hash'
+					],
+					(string)$seed['email']
+				),
+				$processing . '/' . ($class ?? 'NULL')
+			);
+			$this->assertSame('APPROVED', $this->scalar(
+				'SELECT status FROM sales_messages
+				 WHERE sales_message_id = $1', [$draftId]
+			));
+			$sweep = (new SalesFollowUpService())->sweep();
+			$this->assertSame(1, $sweep['cancelled']);
+			$this->assertSame(
+				'CANCELLED', $this->jobRow(1)['status']
+			);
+			$this->assertSame('DISCARDED', $this->scalar(
+				'SELECT status FROM sales_messages
+				 WHERE sales_message_id = $1', [$draftId]
+			));
+		}
+		// Classified auto-reply, processed, no review:
+		// does not block.
+		$this->setUp();
+		$seed = $this->seed(6);
+		$draftId = $this->preparedDraft($seed);
+		$this->insertInboundEvent(
+			$seed, 'PROCESSED', 'AUTO_REPLY', true
+		);
+		$this->assertSame(
+			[],
+			(new SalesFollowUpService())
+				->draftIneligibilityReasons($draftId)
+		);
+	}
+
+	public function testExactRecipientAndJobGate(): void
+	{
+		$seed = $this->seed(6);
+		$draftId = $this->preparedDraft($seed);
+		$service = new SalesFollowUpService();
+		$this->assertSame(
+			['recipient_mismatch'],
+			$service->draftIneligibilityReasons(
+				$draftId, 'other@example.com'
+			)
+		);
+		// Approval with a caller snapshot naming another
+		// recipient is rejected at the repository.
+		$repo = new SalesMessageRepository();
+		$draft = $repo->findById($draftId);
+		$snapshot = $draft['outreach_snapshot'];
+		if (is_string($snapshot)) {
+			$snapshot = json_decode($snapshot, true);
+		}
+		$snapshot['recipient_email'] = 'other@example.com';
+		try {
+			$repo->approve(
+				$draftId, 1, (string)$draft['updated_at'],
+				null, $snapshot
+			);
+			$this->fail('mismatched recipient approved');
+		} catch (RuntimeException $e) {
+			$this->assertStringContainsString(
+				'recipient_mismatch', $e->getMessage()
+			);
+		}
+		// Missing job association fails closed.
+		$jobId = (int)$this->jobRow(1)['sales_outreach_job_id'];
+		$this->query(
+			'UPDATE sales_outreach_jobs
+			 SET sales_message_id = NULL
+			 WHERE sales_outreach_job_id = $1',
+			[$jobId]
+		);
+		$this->assertSame(
+			['follow_up_job_missing'],
+			$service->draftIneligibilityReasons($draftId)
+		);
+		$this->query(
+			'UPDATE sales_outreach_jobs
+			 SET sales_message_id = $2
+			 WHERE sales_outreach_job_id = $1',
+			[$jobId, $draftId]
+		);
+		// Inconsistent job recipient fails closed.
+		$this->query(
+			"UPDATE sales_outreach_jobs
+			 SET recipient_email = 'other@example.com'
+			 WHERE sales_outreach_job_id = $1",
+			[$jobId]
+		);
+		$this->assertSame(
+			['follow_up_job_inconsistent'],
+			$service->draftIneligibilityReasons($draftId)
+		);
+		$this->query(
+			'UPDATE sales_outreach_jobs
+			 SET recipient_email = $2
+			 WHERE sales_outreach_job_id = $1',
+			[$jobId, $seed['email']]
+		);
+		$this->assertSame(
+			[], $service->draftIneligibilityReasons($draftId)
+		);
+		// Claim with caller recipient mismatch is refused
+		// even after a valid approval.
+		$approved = $this->approveDraft($seed, $draftId);
+		$this->assertFalse($repo->claimForSend(
+			$draftId, 'claim-mismatch',
+			(string)$approved['updated_at'],
+			'<fu-mismatch@example.com>',
+			'<initial-1@example.com>', null,
+			(string)$approved['outreach_approved_hash'],
+			'other@example.com'
+		));
+		$this->assertSame('APPROVED', $this->scalar(
+			'SELECT status FROM sales_messages
+			 WHERE sales_message_id = $1', [$draftId]
+		));
+	}
+
+	public function testGroundingFabricatedReferenceBlocksApproval(): void
+	{
+		$seed = $this->seed(6);
+		$draftId = $this->preparedDraft($seed);
+		$repo = new SalesMessageRepository();
+		$draft = $repo->findById($draftId);
+		$fabricated = str_replace(
+			substr((string)$seed['sent_at'], 0, 10),
+			'2020-01-01',
+			(string)$draft['message']
+		);
+		$this->assertTrue($repo->editDraft(
+			$draftId, $fabricated,
+			(string)$draft['updated_at'],
+			(string)$draft['subject']
+		));
+		$fresh = $repo->findById($draftId);
+		try {
+			$this->service()->approveMessage(
+				$draftId, 1, (string)$fresh['updated_at'],
+				$this->confirmation($seed)
+			);
+			$this->fail('fabricated reference approved');
+		} catch (Throwable $e) {
+			$this->assertStringContainsString(
+				'follow_up_reference_mismatch',
+				$e->getMessage()
+			);
+		}
+		$this->assertSame(
+			'PENDING_APPROVAL', $this->scalar(
+				'SELECT status FROM sales_messages
+				 WHERE sales_message_id = $1', [$draftId]
+			)
+		);
+	}
+
+	public function testSweepPromotionPriorityAndPolicyChanges(): void
+	{
+		// Prepared ineligible draft (older due date) must
+		// not starve promotion of a due job.
+		$seedA = $this->seed(6, 'es', 'a@example.com');
+		$draftA = $this->preparedDraft($seedA);
+		$this->query(
+			"UPDATE sales_contacts
+			 SET email = 'changed@example.com'
+			 WHERE sales_contact_id = $1",
+			[$seedA['contact']]
+		);
+		$seedB = $this->seed(6, 'es', 'b@example.com');
+		(new SalesFollowUpService())->scheduleForAnchor(
+			(int)$seedB['anchor'], 1
+		);
+		$sweep = (new SalesFollowUpService())->sweep(1);
+		$this->assertSame(1, $sweep['promoted']);
+		$this->assertSame([], $sweep['errors']);
+		$sweep = (new SalesFollowUpService())->sweep();
+		$this->assertSame(1, $sweep['cancelled']);
+		$this->assertSame('DISCARDED', $this->scalar(
+			'SELECT status FROM sales_messages
+			 WHERE sales_message_id = $1', [$draftA]
+		));
+
+		// Interval lengthened after scheduling:
+		// reschedule, never cancel or generate early.
+		$this->setUp();
+		$seed = $this->seed(6);
+		(new SalesFollowUpService())->scheduleForAnchor(
+			(int)$seed['anchor'], 1
+		);
+		$_ENV['AI_SALES_FOLLOW_UP_FIRST_DAYS'] = '10';
+		try {
+			$sweep = (new SalesFollowUpService())->sweep();
+			$this->assertSame(0, $sweep['promoted']);
+			$this->assertSame(1, $sweep['rescheduled']);
+			$this->assertSame(
+				'SCHEDULED', $this->jobRow(1)['status']
+			);
+			$expected = SalesFollowUpPolicy::dueAt(
+				1, (string)$seed['sent_at']
+			)->format('Y-m-d H:i:s');
+			$this->assertStringStartsWith(
+				$expected,
+				gmdate(
+					'Y-m-d H:i:s',
+					strtotime(
+						(string)$this->jobRow(1)['due_at']
+					)
+				)
+			);
+		} finally {
+			unset($_ENV['AI_SALES_FOLLOW_UP_FIRST_DAYS']);
+		}
+		$sweep = (new SalesFollowUpService())->sweep();
+		$this->assertSame(1, $sweep['promoted']);
+
+		// Generation under a lengthened interval
+		// reschedules the claimed job instead of
+		// cancelling or failing it.
+		$claimed = (new SalesOutreachJobRepository())
+			->claimNext();
+		$this->assertNotNull($claimed);
+		$_ENV['AI_SALES_FOLLOW_UP_FIRST_DAYS'] = '10';
+		try {
+			(new SalesFollowUpService())->generateDraftForJob(
+				$claimed, (string)$claimed['claim_token']
+			);
+			$this->fail('generated before interval elapsed');
+		} catch (
+			\App\AiSales\DraftGenerationDefinitiveException $e
+		) {
+			$this->assertStringContainsString(
+				'FOLLOW_UP_RESCHEDULED', $e->getMessage()
+			);
+		} finally {
+			unset($_ENV['AI_SALES_FOLLOW_UP_FIRST_DAYS']);
+		}
+		$this->assertSame(
+			'SCHEDULED', $this->jobRow(1)['status']
+		);
+		$this->assertSame(0, (int)$this->scalar(
+			"SELECT COUNT(*) FROM sales_messages
+			 WHERE outreach_kind = 'FOLLOW_UP'"
+		));
+
+		// Max steps reduced after scheduling step 2:
+		// sweep cancels with max_steps_reached.
+		$this->setUp();
+		$seed = $this->seed(20);
+		$draftId = $this->preparedDraft($seed);
+		$approved = $this->approveDraft($seed, $draftId);
+		$sender = $this->createMock(SalesEmailSender::class);
+		$sender->method('send')->willReturnCallback(
+			static fn ($to, $s, $b, $i, $r, $mid): array => [
+				'provider_message_id' => $mid,
+			]
+		);
+		$this->service($sender)->sendMessage(
+			$draftId, (string)$approved['updated_at']
+		);
+		$this->assertSame(
+			'SCHEDULED', $this->jobRow(2)['status']
+		);
+		$_ENV['AI_SALES_FOLLOW_UP_MAX_STEPS'] = '1';
+		try {
+			$sweep = (new SalesFollowUpService())->sweep();
+			$this->assertSame(1, $sweep['cancelled']);
+			$this->assertSame(
+				'max_steps_reached',
+				$this->jobRow(2)['cancellation_reason']
+			);
+			// Sent step 1 remains immutable history.
+			$this->assertSame(
+				'COMPLETED', $this->jobRow(1)['status']
+			);
+		} finally {
+			unset($_ENV['AI_SALES_FOLLOW_UP_MAX_STEPS']);
+		}
+	}
+
+	public function testUnrenderableEvidenceGeneratesFollowUp(): void
+	{
+		$seed = $this->seed(6);
+		$activity = 'Distribuye repuestos automotrices '
+			. 'al por mayor, sin almacén propio';
+		$this->query(
+			"UPDATE sales_companies
+			 SET company_name = 'Pro American',
+			     business_activity = $2,
+			     verified_name = 'Pro American',
+			     research_status = 'COMPLETED',
+			     identity_source = 'VERIFIED',
+			     research_evidence = $3::jsonb
+			 WHERE sales_company_id = $1",
+			[
+				$seed['company'], $activity,
+				json_encode([
+					'identity_fields' => [[
+						'field' => 'business_activity',
+						'value' => $activity,
+						'state' => 'verified',
+						'strength' => 'official',
+						'source_urls' => [
+							'https://example.com/',
+						],
+					]],
+					'claims' => [[
+						'field' => 'operations',
+						'text' => $activity,
+						'status' => 'verified',
+						'strength' => 'official',
+						'source_urls' => [
+							'https://example.com/',
+						],
+					]],
+					'unknowns' => [],
+					'evidence' => [[
+						'url' => 'https://example.com/',
+					]],
+				]),
+			]
+		);
+		$draftId = $this->preparedDraft($seed);
+		$draft = $this->row(
+			'SELECT * FROM sales_messages
+			 WHERE sales_message_id = $1', [$draftId]
+		);
+		$this->assertSame(
+			'PENDING_APPROVAL', $draft['status']
+		);
+		$this->assertStringNotContainsString(
+			'exploratoria', (string)$draft['message']
+		);
+		$snapshot = json_decode(
+			(string)$draft['outreach_snapshot'], true
+		);
+		$this->assertSame(
+			'follow_up_reference',
+			$snapshot['generation']['personalization']
+		);
+		$this->assertSame(
+			'personalization_evidence_not_renderable',
+			$snapshot['generation']
+				['personalization_limitation']
+		);
+		$this->assertSame(
+			[],
+			(new SalesFollowUpService())
+				->draftIneligibilityReasons($draftId)
+		);
+	}
+
+	private function subprocessScript(string $body): string
+	{
+		$root = dirname(__DIR__, 3);
+		$script = tempnam(
+			sys_get_temp_dir(), 'followup-worker-'
+		) . '.php';
+		file_put_contents($script, '<?php
+			require ' . var_export(
+				$root . '/vendor/autoload.php', true
+			) . ';
+			require ' . var_export(
+				$root . '/tests/bootstrap.php', true
+			) . ';
+			$GLOBALS["sql"] = pg_connect(
+				"host=" . getenv("AI_SALES_PG_HOST")
+				. " port=" . getenv("AI_SALES_PG_PORT")
+				. " dbname=" . getenv("AI_SALES_PG_DB")
+				. " user=" . getenv("AI_SALES_PG_USER")
+				. " password=" . getenv(
+					"AI_SALES_PG_PASSWORD"
+				)
+			);
+			' . $body);
+		return $script;
+	}
+
+	private function startWorker(
+		string $script,
+		array $args
+	): array {
+		$process = proc_open(
+			array_merge([PHP_BINARY, $script], $args),
+			[1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+			$pipes
+		);
+		$this->assertNotFalse($process);
+		return [$process, $pipes];
+	}
+
+	private function finishWorker(array $worker): string
+	{
+		[$process, $pipes] = $worker;
+		$output = trim(stream_get_contents($pipes[1]));
+		$errors = stream_get_contents($pipes[2]);
+		fclose($pipes[1]);
+		fclose($pipes[2]);
+		$this->assertSame(0, proc_close($process), $errors);
+		return $output;
+	}
+
+	private function holdRecipientLock(string $email)
+	{
+		$conn = pg_connect(
+			'host=' . getenv('AI_SALES_PG_HOST')
+			. ' port=' . getenv('AI_SALES_PG_PORT')
+			. ' dbname=' . getenv('AI_SALES_PG_DB')
+			. ' user=' . getenv('AI_SALES_PG_USER')
+			. ' password=' . getenv('AI_SALES_PG_PASSWORD'),
+			PGSQL_CONNECT_FORCE_NEW
+		);
+		$this->assertNotFalse($conn);
+		$result = pg_query_params(
+			$conn,
+			'SELECT pg_advisory_lock(6958, hashtext($1))',
+			[$email]
+		);
+		$this->assertNotFalse($result);
+		return $conn;
+	}
+
+	public function testConcurrentClaimVersusInboundEvent(): void
+	{
+		$seed = $this->seed(6);
+		$draftId = $this->preparedDraft($seed);
+		$approved = $this->approveDraft($seed, $draftId);
+		$script = $this->subprocessScript(
+			'$repo = new App\\AiSales\\SalesMessageRepository();
+			 $ok = $repo->claimForSend(
+			     (int)$argv[1], "claim-concurrent",
+			     $argv[2], "<fu-concurrent@example.com>",
+			     "<initial-1@example.com>", null,
+			     $argv[3], $argv[4]
+			 );
+			 echo $ok ? "claimed" : "refused";'
+		);
+		$lock = $this->holdRecipientLock(
+			(string)$seed['email']
+		);
+		try {
+			$worker = $this->startWorker($script, [
+				(string)$draftId,
+				(string)$approved['updated_at'],
+				(string)$approved['outreach_approved_hash'],
+				(string)$seed['email'],
+			]);
+			// Claim is blocked on the recipient lock
+			// (6958) after taking the send lock (6954);
+			// the inbound event persists meanwhile and
+			// the final gate must see it.
+			usleep(700000);
+			$this->insertInboundEvent(
+				$seed, 'PENDING', null, false
+			);
+			pg_query_params(
+				$lock,
+				'SELECT pg_advisory_unlock(6958, hashtext($1))',
+				[$seed['email']]
+			);
+			$output = $this->finishWorker($worker);
+		} finally {
+			@pg_close($lock);
+			@unlink($script);
+		}
+		$this->assertSame('refused', $output);
+		$this->assertSame('APPROVED', $this->scalar(
+			'SELECT status FROM sales_messages
+			 WHERE sales_message_id = $1', [$draftId]
+		));
+	}
+
+	public function testConcurrentCancelVersusPromotion(): void
+	{
+		$seed = $this->seed(6);
+		$job = (new SalesFollowUpService())
+			->scheduleForAnchor((int)$seed['anchor'], 1);
+		$cancelScript = $this->subprocessScript(
+			'$ok = (new App\\AiSales\\SalesFollowUpService())
+			     ->cancelJob(
+			         (int)$argv[1],
+			         "operator_cancelled", 1
+			     );
+			 echo $ok ? "cancelled" : "refused";'
+		);
+		$sweepScript = $this->subprocessScript(
+			'$sweep = (new App\\AiSales\\SalesFollowUpService())
+			     ->sweep();
+			 echo json_encode($sweep);'
+		);
+		$lock = $this->holdRecipientLock(
+			(string)$seed['email']
+		);
+		try {
+			$cancelWorker = $this->startWorker(
+				$cancelScript,
+				[(string)$job['sales_outreach_job_id']]
+			);
+			$sweepWorker = $this->startWorker(
+				$sweepScript, []
+			);
+			usleep(700000);
+			pg_query_params(
+				$lock,
+				'SELECT pg_advisory_unlock(6958, hashtext($1))',
+				[$seed['email']]
+			);
+			$cancelOutput = $this->finishWorker($cancelWorker);
+			$this->finishWorker($sweepWorker);
+		} finally {
+			@pg_close($lock);
+			@unlink($cancelScript);
+			@unlink($sweepScript);
+		}
+		$this->assertSame('cancelled', $cancelOutput);
+		// Whichever order promotion/cancellation ran,
+		// the job ends cancelled and nothing generates.
+		$this->assertSame(
+			'CANCELLED', $this->jobRow(1)['status']
+		);
+		$stats = $this->processor()->process(5);
+		$this->assertSame(0, $stats['completed']);
+		$this->assertSame(0, (int)$this->scalar(
+			"SELECT COUNT(*) FROM sales_messages
+			 WHERE outreach_kind = 'FOLLOW_UP'"
+		));
+	}
+
 }

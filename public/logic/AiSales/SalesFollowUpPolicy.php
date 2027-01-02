@@ -66,6 +66,13 @@ final class SalesFollowUpPolicy
 		'operator_cancelled',
 		'recipient_ineligible',
 		'eligibility_unverifiable',
+		'draft_discarded',
+		'follow_up_job_missing',
+		'follow_up_job_inconsistent',
+		'recipient_mismatch',
+		'draft_not_prepared',
+		'follow_up_reference_mismatch',
+		'already_sent',
 	];
 
 	/**
@@ -214,83 +221,427 @@ final class SalesFollowUpPolicy
 	}
 
 	/**
-	 * Deterministic low-pressure follow-up draft.
+	 * Deterministic low-pressure follow-up draft,
+	 * generated independently of the INITIAL template
+	 * (SalesOutreachPolicy::templateDraft() is never
+	 * reused here: its meaningful-personalization
+	 * contract is an initial-outreach rule and made
+	 * follow-up generation inherit the Phase 4
+	 * missing_meaningful_personalization failure for
+	 * companies whose confirmed evidence cannot be
+	 * rendered as a safe factual sentence).
 	 *
-	 * The body references the exact previous message
-	 * (its subject and UTC send date), reuses only
-	 * verified product knowledge and, when usable
-	 * confirmed evidence exists, the same grounded
-	 * company-fact sentence contract as the initial
-	 * template fallback. Without meaningful evidence it
-	 * stays explicitly exploratory. No invented facts,
-	 * problems, discounts, prices, commitments or
-	 * urgency; interest-based CTA and opt-out always.
+	 * Composition, always brief and in one language:
+	 * greeting, exact reference to the previous email
+	 * (UTC date + verbatim subject from the persisted
+	 * anchor), one verified product capability connected
+	 * to the commercial angle, a company-fact sentence
+	 * only when confirmed evidence is safely renderable,
+	 * low-pressure interest CTA, final-step closing only
+	 * on the final step, signature and opt-out. There is
+	 * no repeated exploratory introduction and no
+	 * fabricated fact, problem, price, discount,
+	 * commitment, urgency or placeholder. When meaningful
+	 * evidence exists but none of it is safely
+	 * renderable, no company fact is invented: the exact
+	 * previous-email reference carries the continuity
+	 * and the limitation is reported explicitly instead
+	 * of failing generation or silently downgrading.
 	 *
 	 * @param array $context SalesOutreachPolicy::context()
 	 * @param array $anchor  exact previous outbound row
 	 * @return array{subject:string,message:string,
-	 *   model:string,assertions:array,claim_refs:string[]}
+	 *   model:string,assertions:array,claim_refs:string[],
+	 *   personalization:string,
+	 *   personalization_limitation:?string}
 	 */
 	public static function templateDraft(
 		array $context,
 		array $anchor,
 		int $step
 	): array {
-		$language = (string)($context['language'] ?? 'en');
-		$lang = in_array($language, ['es', 'en', 'sv'], true)
-			? $language : 'en';
-		// Start from the grounded initial template so
-		// evidence, capability, CTA, signature and
-		// opt-out keep one canonical wording, then swap
-		// the opening for an exact follow-up reference.
-		$base = SalesOutreachPolicy::templateDraft($context);
-		$lines = explode("\n\n", (string)$base['message']);
-		$reference = self::referenceSentence(
+		$lang = self::language($context);
+		$companyName = trim((string)(
+			$context['company']['name'] ?? ''
+		));
+		$contract = SalesOutreachPolicy
+			::personalizationContract(
+				$context['evidence'] ?? [],
+				$companyName,
+				$lang
+			);
+		$assertions = [];
+		$lines = [self::greeting($context, $lang)];
+		$lines[] = self::referenceSentence(
 			$lang, $anchor, $step
 		);
-		// lines[0] greeting, lines[1] evidence or
-		// exploratory opening. Insert the reference
-		// right after the greeting.
-		array_splice($lines, 1, 0, [$reference]);
+		// Company fact only from safely renderable
+		// confirmed evidence, highest-ranked usable first.
+		$companyFact = null;
+		foreach ($contract['ranked'] as $item) {
+			if (!empty($item['meaningful'])
+				&& !empty($item['usable'])
+				&& ($item['renderable_sentence'] ?? null)
+					!== null) {
+				$companyFact = $item;
+				break;
+			}
+		}
+		if ($companyFact !== null) {
+			$sentence = (string)
+				$companyFact['renderable_sentence'];
+			$lines[] = $sentence;
+			$assertions[] = [
+				'text' => $sentence,
+				'kind' => 'company_fact',
+				'refs' => [$companyFact['ref']],
+			];
+		}
+		$productKey = self::productKey($context);
+		if ($productKey !== null) {
+			$text = SalesProductKnowledge::capabilityText(
+				$productKey, $lang
+			);
+			$lines[] = $text;
+			$assertions[] = [
+				'text' => $text,
+				'kind' => 'product_capability',
+				'refs' => ['product:' . $productKey],
+			];
+		}
+		$lines[] = [
+			'es' => '¿Le interesaría recibir más '
+				. 'información sobre cómo funciona?',
+			'en' => 'Would you be interested in '
+				. 'receiving more information about '
+				. 'how it works?',
+			'sv' => 'Skulle det vara intressant att få '
+				. 'mer information om hur det fungerar?',
+		][$lang];
 		if ($step >= self::maxSteps()) {
 			// Final step: say so plainly, with no
 			// pressure. The sequence cap makes this
 			// statement true inside this system.
-			$closing = [
-				'es' => 'Este es mi último correo de '
-					. 'seguimiento sobre este tema.',
-				'en' => 'This is my last follow-up '
-					. 'email on this topic.',
-				'sv' => 'Detta är mitt sista '
-					. 'uppföljningsmejl i detta ämne.',
-			][$lang];
-			// Before the signature/opt-out block.
-			array_splice($lines, -2, 0, [$closing]);
+			$lines[] = self::finalSentence($lang);
+		}
+		$lines[] = [
+			'es' => "Saludos,\nEquipo de AllStockControl",
+			'en' => "Regards,\nThe AllStockControl team",
+			'sv' => "Vänliga hälsningar,\n"
+				. 'Teamet på AllStockControl',
+		][$lang];
+		$lines[] = [
+			'es' => 'Si no desea recibir estos correos, '
+				. 'responda y dejaremos de escribir.',
+			'en' => 'If you prefer to opt out, reply '
+				. 'and we will unsubscribe you.',
+			'sv' => 'Om ni inte vill ta emot dessa '
+				. 'mejl, svara så avregistrerar vi er.',
+		][$lang];
+		$refs = [];
+		foreach ($assertions as $assertion) {
+			$refs = array_merge($refs, $assertion['refs']);
 		}
 		return [
-			'subject' => (string)$base['subject'],
+			'subject' => [
+				'es' => 'Control de inventario para '
+					. $companyName,
+				'en' => 'Inventory control for '
+					. $companyName,
+				'sv' => 'Lagerkontroll för ' . $companyName,
+			][$lang],
 			'message' => implode("\n\n", $lines),
 			'model' => self::TEMPLATE_MODEL,
-			'assertions' => $base['assertions'],
-			'claim_refs' => $base['claim_refs'],
-			'personalization' =>
-				$base['personalization'] ?? null,
+			'assertions' => $assertions,
+			'claim_refs' => array_values(
+				array_unique($refs)
+			),
+			'personalization' => $companyFact !== null
+				? 'personalized'
+				: 'follow_up_reference',
 			'personalization_limitation' =>
-				$base['personalization_limitation'] ?? null,
+				$contract['limitation'],
+			'usable_evidence_refs' =>
+				$contract['usable_refs'],
 		];
 	}
 
 	/**
-	 * Exact reference to the previous message: subject
-	 * verbatim and UTC send date. Both come from the
-	 * persisted anchor row, never from the operator or
-	 * the model.
+	 * Follow-up grounding validation, bound to the exact
+	 * persisted anchor. This is deliberately separate
+	 * from the INITIAL validator: the previous-email
+	 * reference must match this anchor's UTC date and
+	 * verbatim subject (a fabricated date/subject, or a
+	 * reference in another language/shape, fails), the
+	 * final-step closing must be present exactly on the
+	 * final step and absent otherwise, product wording
+	 * must be canonical verified knowledge, and a
+	 * company fact may only be a safely renderable
+	 * confirmed-evidence sentence. Meaningful but
+	 * unrenderable evidence does not fail follow-up
+	 * validation (that INITIAL rule stays untouched for
+	 * INITIAL drafts); when usable evidence exists, a
+	 * grounded company fact is required. INITIAL drafts
+	 * get no exemption from this shape: the INITIAL
+	 * validator rejects follow-up reference sentences.
+	 *
+	 * @return array{valid:bool,errors:string[],
+	 *   claim_refs:string[],assertions:array}
 	 */
-	private static function referenceSentence(
+	public static function validateDraft(
+		array $draft,
+		array $context,
+		array $anchor,
+		int $step
+	): array {
+		$lang = self::language($context);
+		$subject = trim((string)($draft['subject'] ?? ''));
+		$message = trim((string)($draft['message'] ?? ''));
+		$errors = SalesOutreachPolicy::validateContent(
+			$subject, $message
+		);
+		// Exact anchor reference, exactly once.
+		$reference = self::referenceSentence(
+			$lang, $anchor, $step
+		);
+		if (substr_count($message, $reference) !== 1) {
+			$errors[] = 'follow_up_reference_mismatch';
+		}
+		// Any other reference-shaped sentence (another
+		// date, subject or language) is fabricated. The
+		// exact reference is removed first so a subject
+		// containing a period cannot fragment it.
+		$withoutExact = str_replace(
+			$reference, '', $message
+		);
+		foreach (self::sentences($withoutExact) as $sentence) {
+			if (self::isReferenceShape($sentence)) {
+				$errors[] =
+					'follow_up_reference_mismatch';
+			}
+		}
+		// Final-step closing exactly on the final step.
+		$final = self::finalSentence($lang);
+		$isFinal = $step >= self::maxSteps();
+		if ($isFinal
+			&& substr_count($message, $final) !== 1) {
+			$errors[] = 'follow_up_reference_mismatch';
+		}
+		if (!$isFinal && str_contains($message, $final)) {
+			$errors[] = 'follow_up_reference_mismatch';
+		}
+		foreach (self::sentences(
+			str_replace($final, '', $message)
+		) as $sentence) {
+			if (self::isFinalShape($sentence)) {
+				$errors[] =
+					'follow_up_reference_mismatch';
+			}
+		}
+		// No repeated exploratory introduction.
+		if (preg_match(
+			'/(de forma exploratoria|exploratory basis|'
+			. 'utforskande syfte)/iu',
+			$message
+		)) {
+			$errors[] = 'follow_up_exploratory_intro';
+		}
+		// Assertions: canonical product capability always;
+		// company fact only when safely renderable, and
+		// required when usable evidence exists.
+		$companyName = trim((string)(
+			$context['company']['name'] ?? ''
+		));
+		$contract = SalesOutreachPolicy
+			::personalizationContract(
+				$context['evidence'] ?? [],
+				$companyName,
+				$lang
+			);
+		$renderable = [];
+		foreach ($contract['ranked'] as $item) {
+			if (!empty($item['meaningful'])
+				&& !empty($item['usable'])
+				&& ($item['renderable_sentence'] ?? null)
+					!== null) {
+				$renderable[(string)$item['ref']] =
+					(string)$item['renderable_sentence'];
+			}
+		}
+		$assertions = $draft['assertions'] ?? null;
+		if (!is_array($assertions) || $assertions === []) {
+			$errors[] = 'missing_assertions';
+			$assertions = [];
+		}
+		$clean = [];
+		$cleanRefs = [];
+		$hasProduct = false;
+		$hasCompanyFact = false;
+		$capabilities = $context['product']
+			['capabilities'] ?? [];
+		foreach ($assertions as $assertion) {
+			if (!is_array($assertion)) {
+				$errors[] = 'invalid_assertion';
+				continue;
+			}
+			$text = trim((string)($assertion['text'] ?? ''));
+			$kind = trim((string)($assertion['kind'] ?? ''));
+			$refs = $assertion['refs'] ?? [];
+			if ($text === '' || !is_array($refs)
+				|| $refs === []) {
+				$errors[] = 'invalid_assertion';
+				continue;
+			}
+			if (!str_contains($message, $text)) {
+				$errors[] = 'assertion_not_in_message';
+			}
+			if ($kind === 'product_capability') {
+				$ok = false;
+				foreach ($refs as $ref) {
+					$ref = trim((string)$ref);
+					if (str_starts_with($ref, 'product:')
+						&& isset($capabilities[
+							substr($ref, 8)
+						])
+						&& $text === SalesProductKnowledge
+							::capabilityText(
+								substr($ref, 8), $lang
+							)) {
+						$ok = true;
+						$cleanRefs[] = $ref;
+					}
+				}
+				if (!$ok) {
+					$errors[] = 'unsupported_assertion';
+				} else {
+					$hasProduct = true;
+				}
+			} elseif ($kind === 'company_fact') {
+				$ok = false;
+				foreach ($refs as $ref) {
+					$ref = trim((string)$ref);
+					if (($renderable[$ref] ?? null)
+						=== $text) {
+						$ok = true;
+						$cleanRefs[] = $ref;
+					}
+				}
+				if (!$ok) {
+					$errors[] = 'unsupported_assertion';
+				} else {
+					$hasCompanyFact = true;
+				}
+			} else {
+				$errors[] = 'invalid_assertion';
+				continue;
+			}
+			$clean[] = [
+				'text' => $text,
+				'kind' => $kind,
+				'refs' => array_values(array_unique(
+					array_map(
+						static fn ($r) => trim((string)$r),
+						$refs
+					)
+				)),
+			];
+		}
+		if (!$hasProduct) {
+			$errors[] = 'missing_product_capability';
+		}
+		if ($renderable !== [] && !$hasCompanyFact) {
+			$errors[] = 'missing_meaningful_personalization';
+		}
+		// Unmapped factual sentences fail: every sentence
+		// must be the exact reference/final closing, an
+		// assertion, greeting, CTA, signature or opt-out.
+		$remainder = str_replace(
+			array_merge(
+				[$reference, $final],
+				array_map(
+					static fn ($a) => $a['text'], $clean
+				)
+			),
+			'',
+			$message
+		);
+		foreach (self::sentences($remainder) as $sentence) {
+			$withoutBrand = str_ireplace(
+				'AllStockControl', '', $sentence
+			);
+			if (preg_match(
+				'/(hola|hello|hej|gracias|thanks|tack|'
+				. 'saludos|regards|halsningar|'
+				. 'allstockcontrol|opt.out|unsubscribe|'
+				. 'dejaremos de escribir|avregistrera|'
+				. 'vill inte ta emot|interesaria|'
+				. 'would you be interested|'
+				. 'skulle det vara intressant)/iu',
+				$sentence
+			) && !preg_match(
+				'/(inventario|inventory|lager|stock|'
+				. 'almacen|warehouse|sucursal|branch|'
+				. 'distribu|producto|product|repuesto|'
+				. 'catalog)/iu',
+				$withoutBrand
+			)) {
+				continue;
+			}
+			if (preg_match(
+				'/(inventario|inventory|lager|stock|'
+				. 'almacen|warehouse|sucursal|branch|'
+				. 'distribu|producto|product|repuesto|'
+				. 'catalog|empresa|company|foretag|'
+				. 'negocio|business)/iu',
+				$withoutBrand
+			)) {
+				$errors[] = 'unmapped_factual_sentence';
+			}
+		}
+		// Subject may only carry the company name and
+		// generic inventory wording (same bar as INITIAL).
+		$allowed = array_flip(array_merge(
+			self::tokens($companyName),
+			['allstockcontrol', 'para', 'for',
+			 'inventario', 'inventory', 'lager', 'stock',
+			 'control', 'gestion', 'hantering',
+			 'management', 'lagerkontroll']
+		));
+		foreach (self::tokens($subject) as $token) {
+			if (!isset($allowed[$token])) {
+				$errors[] = 'unsupported_subject_claim';
+			}
+		}
+		$foreign = [
+			'es' => '/(track inventory|would you|opt out|'
+				. 'hello|registrerar lager)/iu',
+			'en' => '/(hola|saludos|dejaremos de escribir|'
+				. 'hej|vanliga halsningar|avregistrera)/iu',
+			'sv' => '/(hello|would you|opt out|hola|'
+				. 'saludos|dejaremos)/iu',
+		];
+		if (preg_match($foreign[$lang], $message)) {
+			$errors[] = 'mixed_language';
+		}
+		return [
+			'valid' => $errors === [],
+			'errors' => array_values(array_unique($errors)),
+			'claim_refs' => array_values(
+				array_unique($cleanRefs)
+			),
+			'assertions' => $clean,
+		];
+	}
+
+	/** Exact reference sentence for an anchor (public
+	 *  so gates/tests bind to the same wording). */
+	public static function referenceSentence(
 		string $lang,
 		array $anchor,
 		int $step
 	): string {
+		$lang = in_array($lang, ['es', 'en', 'sv'], true)
+			? $lang : 'en';
 		$subject = trim((string)($anchor['subject'] ?? ''));
 		$sentAt = self::parseUtc($anchor['sent_at'] ?? null);
 		$date = $sentAt !== null
@@ -320,5 +671,148 @@ final class SalesFollowUpPolicy
 				? ' ("' . $subject . '")'
 				: '')
 			. ' about AllStockControl.';
+	}
+
+	public static function finalSentence(string $lang): string
+	{
+		$lang = in_array($lang, ['es', 'en', 'sv'], true)
+			? $lang : 'en';
+		return [
+			'es' => 'Este es mi último correo de '
+				. 'seguimiento sobre este tema.',
+			'en' => 'This is my last follow-up '
+				. 'email on this topic.',
+			'sv' => 'Detta är mitt sista '
+				. 'uppföljningsmejl i detta ämne.',
+		][$lang];
+	}
+
+	/** Reference-shaped sentence in any language. */
+	public static function isReferenceShape(
+		string $sentence
+	): bool {
+		return (bool)preg_match(
+			'/^(le escribo de nuevo en relaci[oó]n con '
+			. 'mi correo anterior|i am writing again in '
+			. 'relation to my previous email|'
+			. 'jag skriver igen med anledning av '
+			. 'mitt tidigare mejl)\b/iu',
+			trim($sentence)
+		);
+	}
+
+	public static function isFinalShape(
+		string $sentence
+	): bool {
+		return (bool)preg_match(
+			'/^(este es mi [uú]ltimo correo de '
+			. 'seguimiento|this is my last follow-up '
+			. 'email|detta är mitt sista '
+			. 'uppföljningsmejl)\b/iu',
+			trim($sentence)
+		);
+	}
+
+	private static function language(array $context): string
+	{
+		$language = (string)($context['language'] ?? 'en');
+		return in_array($language, ['es', 'en', 'sv'], true)
+			? $language : 'en';
+	}
+
+	private static function productKey(array $context): ?string
+	{
+		$capabilities = $context['product']
+			['capabilities'] ?? [];
+		$angle = $context['commercial_angle']
+			['product_ref'] ?? null;
+		$key = is_string($angle)
+			&& str_starts_with($angle, 'product:')
+			? substr($angle, 8) : null;
+		if ($key === null || !isset($capabilities[$key])) {
+			$key = array_key_first($capabilities);
+		}
+		return is_string($key) ? $key : null;
+	}
+
+	/** Named/departmental greeting from verified
+	 *  contact identity only; never invented. */
+	private static function greeting(
+		array $context,
+		string $lang
+	): string {
+		$hello = ['es' => 'Hola', 'en' => 'Hello',
+			'sv' => 'Hej'][$lang];
+		$name = $context['contact']['name'] ?? null;
+		if ($name !== null && trim((string)$name) !== '') {
+			return $hello . ' ' . trim((string)$name) . ',';
+		}
+		$departments = [
+			'sales' => ['es' => 'equipo de ventas',
+				'en' => 'sales team',
+				'sv' => 'försäljningsteamet'],
+			'ventas' => ['es' => 'equipo de ventas',
+				'en' => 'sales team',
+				'sv' => 'försäljningsteamet'],
+			'operations' => ['es' => 'equipo de operaciones',
+				'en' => 'operations team',
+				'sv' => 'driftteamet'],
+			'operaciones' => [
+				'es' => 'equipo de operaciones',
+				'en' => 'operations team',
+				'sv' => 'driftteamet'],
+			'purchasing' => ['es' => 'equipo de compras',
+				'en' => 'purchasing team',
+				'sv' => 'inköpsteamet'],
+			'compras' => ['es' => 'equipo de compras',
+				'en' => 'purchasing team',
+				'sv' => 'inköpsteamet'],
+		];
+		$key = mb_strtolower(trim((string)(
+			$context['contact']['department'] ?? ''
+		)));
+		if (isset($departments[$key])) {
+			return $hello . ' '
+				. $departments[$key][$lang] . ',';
+		}
+		return $hello . ',';
+	}
+
+	/** @return string[] */
+	private static function sentences(string $message): array
+	{
+		$parts = preg_split(
+			'/(?<=[.!?])\s+|\n+/u', $message
+		) ?: [];
+		$out = [];
+		foreach ($parts as $part) {
+			$part = trim($part);
+			if ($part !== '') {
+				$out[] = $part;
+			}
+		}
+		return $out;
+	}
+
+	/** @return string[] folded significant tokens */
+	private static function tokens(string $text): array
+	{
+		$folded = mb_strtolower(trim($text));
+		$folded = strtr($folded, [
+			'á' => 'a', 'é' => 'e', 'í' => 'i',
+			'ó' => 'o', 'ú' => 'u', 'ü' => 'u',
+			'ñ' => 'n', 'å' => 'a', 'ä' => 'a',
+			'ö' => 'o',
+		]);
+		$folded = trim((string)preg_replace(
+			'/[^a-z0-9]+/u', ' ', $folded
+		));
+		$out = [];
+		foreach (explode(' ', $folded) as $token) {
+			if ($token !== '' && mb_strlen($token) >= 3) {
+				$out[$token] = true;
+			}
+		}
+		return array_keys($out);
 	}
 }

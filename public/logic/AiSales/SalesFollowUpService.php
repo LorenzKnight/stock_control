@@ -324,41 +324,216 @@ class SalesFollowUpService
 	 * @return string[]
 	 */
 	public function draftIneligibilityReasons(
-		int $draftMessageId
+		int $draftMessageId,
+		?string $callerRecipientEmail = null,
+		?array $expectedStatuses = null
 	): array {
 		$conn = $this->connection();
 		$draft = $this->fetchMessage($conn, $draftMessageId);
 		if ($draft === null
 			|| ($draft['outreach_kind'] ?? null)
-				!== 'FOLLOW_UP') {
+				!== 'FOLLOW_UP'
+			|| ($draft['direction'] ?? '') !== 'OUTBOUND') {
 			return ['eligibility_unverifiable'];
 		}
-		$job = $this->jobForDraft($conn, $draftMessageId);
-		if ($job !== null
-			&& ($job['status'] ?? '') === 'CANCELLED') {
-			return [
-				(string)($job['cancellation_reason']
-					?? 'operator_cancelled')
-			];
+		$status = (string)($draft['status'] ?? '');
+		if ($status === 'DISCARDED') {
+			$reason = (string)(
+				$draft['follow_up_terminal_reason'] ?? ''
+			);
+			return [in_array(
+				$reason, SalesFollowUpPolicy::REASONS, true
+			) ? $reason : 'draft_discarded'];
 		}
+		if (in_array($status, ['SENT', 'DELIVERED'], true)) {
+			return ['already_sent'];
+		}
+		if (in_array(
+			$status, ['SENDING', 'SEND_UNCERTAIN'], true
+		)) {
+			return ['send_uncertain_unresolved'];
+		}
+		if (!in_array($status, [
+			'DRAFT', 'PENDING_APPROVAL', 'APPROVED',
+		], true)
+			|| ($expectedStatuses !== null
+				&& !in_array(
+					$status, $expectedStatuses, true
+				))
+			|| ($status === 'APPROVED'
+				&& ($draft['approved'] ?? null) !== 't'
+				&& ($draft['approved'] ?? null) !== true)) {
+			return ['draft_not_prepared'];
+		}
+		// Exact persisted recipient identity. A caller
+		// (approval snapshot / SMTP claim) naming a
+		// different recipient is rejected here, at the
+		// repository gate, not only by the upper service.
+		$persistedRecipient = mb_strtolower(trim((string)(
+			$draft['follow_up_recipient_email'] ?? ''
+		)));
+		if ($persistedRecipient === ''
+			|| !filter_var(
+				$persistedRecipient, FILTER_VALIDATE_EMAIL
+			)) {
+			return ['identity_changed'];
+		}
+		if ($callerRecipientEmail !== null
+			&& trim($callerRecipientEmail) !== ''
+			&& mb_strtolower(trim($callerRecipientEmail))
+				!== $persistedRecipient) {
+			return ['recipient_mismatch'];
+		}
+		$step = (int)($draft['follow_up_step'] ?? 0);
 		$anchorId = (int)(
 			$draft['follow_up_anchor_message_id'] ?? 0
 		);
-		$anchor = $anchorId > 0
-			? $this->fetchMessage($conn, $anchorId) : null;
+		if ($step < 1 || $anchorId <= 0) {
+			return ['follow_up_job_inconsistent'];
+		}
+		// Snapshot binding must agree with the persisted
+		// follow-up identity (step/anchor/recipient/
+		// company/contact/channel).
+		$snapshot = $draft['outreach_snapshot'] ?? null;
+		if (is_string($snapshot)) {
+			$decoded = json_decode($snapshot, true);
+			$snapshot = is_array($decoded) ? $decoded : null;
+		}
+		if (!is_array($snapshot)
+			|| !is_array($snapshot['follow_up'] ?? null)
+			|| (int)($snapshot['follow_up']['step'] ?? 0)
+				!== $step
+			|| (int)($snapshot['follow_up']
+				['anchor_message_id'] ?? 0) !== $anchorId
+			|| mb_strtolower(trim((string)(
+				$snapshot['recipient_email'] ?? ''
+			))) !== $persistedRecipient
+			|| (int)($snapshot['company_id'] ?? 0)
+				!== (int)($draft['outreach_company_id'] ?? 0)
+			|| (int)($snapshot['contact_id'] ?? 0)
+				!== (int)($draft[
+					'outreach_recipient_contact_id'
+				] ?? 0)
+			|| strtoupper((string)(
+				$draft['outreach_channel'] ?? ''
+			)) !== 'EMAIL') {
+			return ['follow_up_job_inconsistent'];
+		}
+		// Exactly one job association, in the prepared
+		// (COMPLETED) state, agreeing on every identity
+		// field. A missing/inconsistent association fails
+		// closed instead of inheriting eligibility.
+		$jobsResult = pg_query_params(
+			$conn,
+			"SELECT * FROM sales_outreach_jobs
+			 WHERE kind = 'FOLLOW_UP'
+			   AND sales_message_id = $1
+			 ORDER BY sales_outreach_job_id",
+			[$draftMessageId]
+		);
+		if ($jobsResult === false) {
+			throw new \RuntimeException(
+				'FOLLOW_UP_UNVERIFIABLE'
+			);
+		}
+		$jobs = [];
+		while ($row = pg_fetch_assoc($jobsResult)) {
+			$jobs[] = $this->normalizeJob($row);
+		}
+		if ($jobs === []) {
+			return ['follow_up_job_missing'];
+		}
+		if (count($jobs) !== 1) {
+			return ['follow_up_job_inconsistent'];
+		}
+		$job = $jobs[0];
+		if (($job['status'] ?? '') === 'CANCELLED') {
+			$reason = (string)(
+				$job['cancellation_reason'] ?? ''
+			);
+			return [in_array(
+				$reason, SalesFollowUpPolicy::REASONS, true
+			) ? $reason : 'operator_cancelled'];
+		}
+		if (($job['status'] ?? '') !== 'COMPLETED'
+			|| (int)$job['conversation_id']
+				!== (int)$draft['conversation_id']
+			|| (int)($job['sequence_step'] ?? 0) !== $step
+			|| (int)($job['anchor_message_id'] ?? 0)
+				!== $anchorId
+			|| mb_strtolower(trim((string)(
+				$job['recipient_email'] ?? ''
+			))) !== $persistedRecipient
+			|| (int)$job['sales_contact_id']
+				!== (int)$draft[
+					'outreach_recipient_contact_id'
+				]
+			|| (int)$job['sales_company_id']
+				!== (int)$draft['outreach_company_id']
+			|| strtoupper((string)(
+				$job['channel'] ?? ''
+			)) !== 'EMAIL') {
+			return ['follow_up_job_inconsistent'];
+		}
+		$anchor = $this->fetchMessage($conn, $anchorId);
 		if ($anchor === null) {
 			return ['anchor_not_sent'];
 		}
-		$step = (int)($draft['follow_up_step'] ?? 0);
-		if ($step < 1
-			|| (string)($draft['follow_up_recipient_email']
-				?? '') !== $this->anchorRecipientEmail($anchor)) {
+		if ((int)$anchor['conversation_id']
+				!== (int)$draft['conversation_id']
+			|| $this->anchorRecipientEmail($anchor)
+				!== $persistedRecipient
+			|| (int)($anchor[
+				'outreach_recipient_contact_id'
+			] ?? 0) !== (int)$draft[
+				'outreach_recipient_contact_id'
+			]
+			|| (int)($anchor['outreach_company_id'] ?? 0)
+				!== (int)$draft['outreach_company_id']) {
 			return ['identity_changed'];
+		}
+		// Grounding bound to the exact anchor: fabricated
+		// previous-email date/subject or a wrong
+		// final-step closing can never be approved/sent.
+		$ctx = $this->fetchContext(
+			$conn, (int)$draft['conversation_id']
+		);
+		if ($ctx === null) {
+			return ['eligibility_unverifiable'];
+		}
+		[, , $company, $contact] = $ctx;
+		$language = (string)(
+			$draft['outreach_language']
+			?? $snapshot['language'] ?? 'en'
+		);
+		$assertions = $draft['outreach_assertions'] ?? [];
+		if (is_string($assertions)) {
+			$decoded = json_decode($assertions, true);
+			$assertions = is_array($decoded) ? $decoded : [];
+		}
+		$grounding = SalesFollowUpPolicy::validateDraft(
+			[
+				'subject' => $draft['subject'] ?? '',
+				'message' => $draft['message'] ?? '',
+				'assertions' => $assertions,
+			],
+			SalesOutreachPolicy::context(
+				$company, $contact, $language
+			),
+			$anchor,
+			$step
+		);
+		if (!$grounding['valid']) {
+			return [in_array(
+				'follow_up_reference_mismatch',
+				$grounding['errors'],
+				true
+			) ? 'follow_up_reference_mismatch'
+				: 'eligibility_unverifiable'];
 		}
 		return $this->evaluate(
 			$conn, $anchor, $step,
-			$job !== null
-				? (int)$job['sales_outreach_job_id'] : null,
+			(int)$job['sales_outreach_job_id'],
 			$draftMessageId,
 			true
 		);
@@ -410,6 +585,47 @@ class SalesFollowUpService
 			}
 		}
 		$conversationId = (int)($anchor['conversation_id'] ?? 0);
+		// Real sends count against the sequence limit,
+		// never prepared/cancelled drafts: a step that
+		// was already sent (or is sending/uncertain) can
+		// never be scheduled, prepared or sent again,
+		// and the total of distinct sent steps caps the
+		// sequence even if job history was cancelled.
+		$sentResult = pg_query_params(
+			$conn,
+			"SELECT DISTINCT follow_up_step, status
+			 FROM sales_messages
+			 WHERE conversation_id = $1
+			   AND outreach_kind = 'FOLLOW_UP'
+			   AND status IN (
+			       'SENT', 'DELIVERED',
+			       'SENDING', 'SEND_UNCERTAIN'
+			   )",
+			[$conversationId]
+		);
+		if ($sentResult === false) {
+			throw new \RuntimeException(
+				'FOLLOW_UP_UNVERIFIABLE'
+			);
+		}
+		$sentSteps = [];
+		while ($sentRow = pg_fetch_assoc($sentResult)) {
+			$sentStep = (int)$sentRow['follow_up_step'];
+			if (in_array($sentRow['status'], [
+				'SENT', 'DELIVERED',
+			], true)) {
+				$sentSteps[$sentStep] = true;
+				if ($sentStep === $step) {
+					$reasons[] = 'already_sent';
+				}
+			} elseif ($sentStep === $step) {
+				$reasons[] = 'send_uncertain_unresolved';
+			}
+		}
+		if (count($sentSteps)
+			>= SalesFollowUpPolicy::maxSteps()) {
+			$reasons[] = 'max_steps_reached';
+		}
 		$ctx = $this->fetchContext($conn, $conversationId);
 		if ($ctx === null) {
 			return array_values(array_unique(array_merge(
@@ -526,12 +742,25 @@ class SalesFollowUpService
 		)) {
 			$reasons[] = 'commercial_reply_received';
 		}
-		// Unresolved relevant inbound events: pending
-		// review, ambiguous/opt-out/bounce classifications
-		// not yet resolved, matched to this conversation
-		// or sent by the exact recipient. Classified
-		// auto-reply/OOO with no review required does
-		// not cancel; uncertainty does.
+		// Unresolved relevant inbound events. The
+		// interval between IMAP persistence and
+		// classification/routing is fail-closed: a
+		// relevant PENDING/FAILED/QUARANTINED event with
+		// NULL classification, or a persisted commercial
+		// reply not yet routed, blocks eligibility just
+		// like pending review and ambiguous/opt-out/
+		// bounce classifications. Relevance is the exact
+		// conversation, the exact recipient as sender /
+		// affected / blocking / failed-recipient, or a
+		// reply reference to the exact anchor message.
+		// Classified auto-reply/OOO with no review
+		// required does not block; uncertainty does.
+		// No created_at lower bound: an unresolved
+		// opt-out/bounce persisted before the anchor is
+		// still unresolved after it.
+		$anchorProviderId = trim((string)(
+			$anchor['provider_message_id'] ?? ''
+		));
 		$event = $this->queryOne(
 			$conn,
 			"SELECT classification FROM sales_inbound_events
@@ -545,6 +774,17 @@ class SalesFollowUpService
 			           'OPT_OUT', 'HARD_BOUNCE',
 			           'SOFT_BOUNCE'
 			       )
+			       OR (
+			           processing_status IN (
+			               'PENDING', 'FAILED',
+			               'QUARANTINED'
+			           )
+			           AND (
+			               classification IS NULL
+			               OR classification =
+			                   'COMMERCIAL_REPLY'
+			           )
+			       )
 			   )
 			   AND (
 			       conversation_id = $1
@@ -553,15 +793,28 @@ class SalesFollowUpService
 			           affected_recipient, '')) = $2
 			       OR lower(COALESCE(
 			           blocking_email, '')) = $2
+			       OR lower(trim(COALESCE(
+			           headers->>'x_failed_recipients',
+			           ''))) = $2
+			       OR (
+			           $3::text <> ''
+			           AND position(
+			               lower($3::text) IN lower(
+			                   COALESCE(
+			                       headers->>'in_reply_to',
+			                       ''
+			                   ) || ' ' || COALESCE(
+			                       headers->>'references', ''
+			                   )
+			               )
+			           ) > 0
+			       )
 			   )
-			   AND created_at >
-			       ($3::timestamp AT TIME ZONE 'UTC')
 			 ORDER BY sales_inbound_event_id LIMIT 1",
 			[
 				$conversationId,
 				$recipient ?? '',
-				(string)($anchor['sent_at']
-					?? '1970-01-01 00:00:00'),
+				$anchorProviderId,
 			]
 		);
 		if ($event !== null) {
@@ -571,6 +824,8 @@ class SalesFollowUpService
 				'OPT_OUT' => 'opt_out_hold',
 				'HARD_BOUNCE' => 'hard_bounce_hold',
 				'SOFT_BOUNCE' => 'soft_bounce_hold',
+				'COMMERCIAL_REPLY' =>
+					'commercial_reply_received',
 				default => 'inbound_pending_review',
 			};
 		}
@@ -582,7 +837,7 @@ class SalesFollowUpService
 			"SELECT 1 FROM sales_messages
 			 WHERE conversation_id = $1
 			   AND direction = 'OUTBOUND'
-			   AND status = 'SEND_UNCERTAIN'",
+			   AND status IN ('SEND_UNCERTAIN', 'SENDING')",
 			[$conversationId]
 		)) {
 			$reasons[] = 'send_uncertain_unresolved';
@@ -603,13 +858,29 @@ class SalesFollowUpService
 			$reasons[] = 'active_draft_conflict';
 		}
 		// Conflicting live job other than this follow-up.
+		// A foreign SCHEDULED follow-up does not block a
+		// prepared draft: that scheduled job is the
+		// inconsistent one (its anchor cannot be sent
+		// yet) and the sweep cancels it, not the draft.
 		if ($this->exists(
 			$conn,
 			"SELECT 1 FROM sales_outreach_jobs
 			 WHERE conversation_id = $1
-			   AND status IN ('PENDING', 'PROCESSING')
+			   AND (
+			       status IN ('PENDING', 'PROCESSING')
+			       OR (
+			           status = 'SCHEDULED'
+			           AND NOT (
+			               kind = 'FOLLOW_UP'
+			               AND $3::int > 0
+			           )
+			       )
+			   )
 			   AND sales_outreach_job_id <> $2",
-			[$conversationId, $excludeJobId ?? 0]
+			[
+				$conversationId, $excludeJobId ?? 0,
+				$excludeDraftId ?? 0,
+			]
 		)) {
 			$reasons[] = 'active_job_conflict';
 		}
@@ -640,94 +911,272 @@ class SalesFollowUpService
 	 * to PENDING. Never enrolls historical
 	 * conversations and never generates/approves/sends.
 	 *
-	 * @return array{promoted:int,cancelled:int}
+	 * @return array{promoted:int,cancelled:int,
+	 *   rescheduled:int,errors:string[]}
 	 */
 	public function sweep(int $limit = 50): array
 	{
 		$conn = $this->connection();
-		$result = pg_query_params(
+		$limit = max(1, $limit);
+		// Due work first, prepared drafts next, future
+		// scheduled jobs only with the remaining budget:
+		// a backlog of future/ineligible jobs can never
+		// starve due promotion, and a prepared draft
+		// that became ineligible is cancelled here
+		// instead of lingering as an active conflict.
+		$select = "SELECT j.* FROM sales_outreach_jobs j
+			 WHERE j.kind = 'FOLLOW_UP'
+			   AND %s
+			 ORDER BY
+			       CASE WHEN j.status IN (
+			           'SCHEDULED', 'PENDING'
+			       ) THEN 0 ELSE 1 END,
+			       j.due_at, j.sales_outreach_job_id
+			 LIMIT $1";
+		$dueResult = pg_query_params(
 			$conn,
-			"SELECT * FROM sales_outreach_jobs
-			 WHERE kind = 'FOLLOW_UP'
-			   AND status IN ('SCHEDULED', 'PENDING')
-			 ORDER BY due_at, sales_outreach_job_id
-			 LIMIT $1",
-			[max(1, $limit)]
+			sprintf($select, "(
+			       (j.status = 'SCHEDULED'
+			        AND j.due_at <= CURRENT_TIMESTAMP)
+			       OR j.status = 'PENDING'
+			       OR (
+			           j.status = 'COMPLETED'
+			           AND EXISTS (
+			               SELECT 1 FROM sales_messages m
+			               WHERE m.sales_message_id =
+			                   j.sales_message_id
+			                 AND m.status IN (
+			                     'DRAFT',
+			                     'PENDING_APPROVAL',
+			                     'APPROVED'
+			                 )
+			           )
+			       )
+			   )"),
+			[$limit]
 		);
-		if ($result === false) {
+		if ($dueResult === false) {
 			throw new \RuntimeException(
 				'FOLLOW_UP_UNVERIFIABLE'
 			);
 		}
+		$jobs = [];
+		while ($row = pg_fetch_assoc($dueResult)) {
+			$jobs[] = $this->normalizeJob($row);
+		}
+		if (count($jobs) < $limit) {
+			$futureResult = pg_query_params(
+				$conn,
+				sprintf($select, "(
+				       j.status = 'SCHEDULED'
+				       AND j.due_at >
+				           CURRENT_TIMESTAMP
+				   )"),
+				[$limit - count($jobs)]
+			);
+			if ($futureResult === false) {
+				throw new \RuntimeException(
+					'FOLLOW_UP_UNVERIFIABLE'
+				);
+			}
+			while ($row = pg_fetch_assoc($futureResult)) {
+				$jobs[] = $this->normalizeJob($row);
+			}
+		}
 		$promoted = 0;
 		$cancelled = 0;
-		while ($row = pg_fetch_assoc($result)) {
-			$job = $this->normalizeJob($row);
-			$anchor = $this->fetchMessage(
-				$conn, (int)$job['anchor_message_id']
-			);
-			if ($anchor === null) {
-				if ($this->cancelJob(
-					(int)$job['sales_outreach_job_id'],
-					'anchor_not_sent', null
-				)) {
-					$cancelled++;
-				}
-				continue;
-			}
-			$reasons = $this->evaluate(
-				$conn, $anchor,
-				(int)$job['sequence_step'],
-				(int)$job['sales_outreach_job_id'],
-				null, false
-			);
-			// A live draft prepared for this step is
-			// this job's own outcome, not a conflict;
-			// evaluate() already excludes only the
-			// draft id, and SCHEDULED/PENDING jobs have
-			// no draft yet, so any draft is foreign.
-			if ($reasons !== []) {
-				if ($this->cancelJob(
-					(int)$job['sales_outreach_job_id'],
-					$reasons[0], null
-				)) {
-					$cancelled++;
-				}
-				continue;
-			}
-			if (($job['status'] ?? '') === 'SCHEDULED') {
-				$due = SalesFollowUpPolicy::parseUtc(
-					$job['due_at'] ?? null
-				);
-				if ($due !== null
-					&& new \DateTimeImmutable(
-						'now', new \DateTimeZone('UTC')
-					) >= $due) {
-					$update = pg_query_params(
-						$conn,
-						"UPDATE sales_outreach_jobs
-						 SET status = 'PENDING',
-						     next_attempt_at =
-						         CURRENT_TIMESTAMP,
-						     updated_at =
-						         CURRENT_TIMESTAMP
-						 WHERE sales_outreach_job_id = $1
-						   AND status = 'SCHEDULED'
-						   AND due_at <=
-						       CURRENT_TIMESTAMP",
-						[(int)$job['sales_outreach_job_id']]
-					);
-					if ($update !== false
-						&& pg_affected_rows($update) === 1) {
-						$promoted++;
-					}
-				}
+		$rescheduled = 0;
+		$errors = [];
+		foreach ($jobs as $job) {
+			try {
+				$outcome = $this->sweepJob($conn, $job);
+				$promoted += $outcome['promoted'];
+				$cancelled += $outcome['cancelled'];
+				$rescheduled += $outcome['rescheduled'];
+			} catch (\Throwable $e) {
+				// One failing job never blocks the rest
+				// of the sweep, and the failure is a
+				// controlled diagnostic, never ignored.
+				$errors[] = SalesAiDraftJobRepository
+					::sanitizeError($e->getMessage())
+					?: 'FOLLOW_UP_UNVERIFIABLE';
 			}
 		}
 		return [
 			'promoted' => $promoted,
 			'cancelled' => $cancelled,
+			'rescheduled' => $rescheduled,
+			'errors' => $errors,
 		];
+	}
+
+	/** @return array{promoted:int,cancelled:int,
+	 *   rescheduled:int} */
+	private function sweepJob($conn, array $job): array
+	{
+		$none = [
+			'promoted' => 0, 'cancelled' => 0,
+			'rescheduled' => 0,
+		];
+		$jobId = (int)$job['sales_outreach_job_id'];
+		$anchor = $this->fetchMessage(
+			$conn, (int)$job['anchor_message_id']
+		);
+		if ($anchor === null) {
+			return $this->cancelJob(
+				$jobId, 'anchor_not_sent', null
+			) ? array_merge($none, ['cancelled' => 1])
+				: $none;
+		}
+		$draftId = (int)($job['sales_message_id'] ?? 0);
+		$reasons = $this->evaluate(
+			$conn, $anchor,
+			(int)$job['sequence_step'],
+			$jobId,
+			$job['status'] === 'COMPLETED'
+				&& $draftId > 0 ? $draftId : null,
+			false
+		);
+		if ($reasons !== []) {
+			if ($this->cancelJob(
+				$jobId, $reasons[0], null
+			)) {
+				return array_merge(
+					$none, ['cancelled' => 1]
+				);
+			}
+			// Cancellation refused only legitimately
+			// when the draft was sent / is sending /
+			// uncertain in the meantime (immutable
+			// history); anything else is a diagnostic.
+			$fresh = $draftId > 0
+				? $this->fetchMessage($conn, $draftId)
+				: null;
+			if ($fresh !== null && in_array(
+				$fresh['status'] ?? '',
+				['SENT', 'DELIVERED', 'SENDING',
+				 'SEND_UNCERTAIN'],
+				true
+			)) {
+				return $none;
+			}
+			throw new \RuntimeException(
+				'FOLLOW_UP_CANCEL_NOT_APPLIED'
+			);
+		}
+		if (!in_array($job['status'] ?? '', [
+			'SCHEDULED', 'PENDING',
+		], true)) {
+			return $none;
+		}
+		// Policy may have changed after scheduling:
+		// due is always recomputed from the anchor send
+		// under the current interval. A longer interval
+		// reschedules instead of cancelling; a shorter
+		// one makes the job due now.
+		$currentDue = SalesFollowUpPolicy::dueAt(
+			(int)$job['sequence_step'],
+			$anchor['sent_at'] ?? null
+		);
+		if ($currentDue === null) {
+			throw new \RuntimeException(
+				'FOLLOW_UP_UNVERIFIABLE'
+			);
+		}
+		$now = new \DateTimeImmutable(
+			'now', new \DateTimeZone('UTC')
+		);
+		$storedDue = SalesFollowUpPolicy::parseUtc(
+			$job['due_at'] ?? null
+		);
+		if ($currentDue > $now) {
+			if ($job['status'] === 'PENDING'
+				|| $storedDue === null
+				|| $storedDue != $currentDue) {
+				$update = pg_query_params(
+					$conn,
+					"UPDATE sales_outreach_jobs
+					 SET status = 'SCHEDULED',
+					     due_at = $2::timestamptz,
+					     next_attempt_at =
+					         $2::timestamptz,
+claim_token = NULL,
+					     claimed_at = NULL,
+					     updated_at =
+					         CURRENT_TIMESTAMP
+					 WHERE sales_outreach_job_id = $1
+					   AND status IN (
+					       'SCHEDULED', 'PENDING'
+					   )",
+					[
+						$jobId,
+						$currentDue->format(
+							'Y-m-d H:i:sP'
+						),
+					]
+				);
+				if ($update === false) {
+					throw new \RuntimeException(
+						'FOLLOW_UP_PROMOTION_FAILED'
+					);
+				}
+				if (pg_affected_rows($update) === 1) {
+					return array_merge($none, [
+						'rescheduled' => 1,
+					]);
+				}
+			}
+			return $none;
+		}
+		if ($job['status'] === 'PENDING') {
+			if ($storedDue === null
+				|| $storedDue != $currentDue) {
+				$update = pg_query_params(
+					$conn,
+					"UPDATE sales_outreach_jobs
+					 SET due_at = $2::timestamptz,
+					     updated_at =
+					         CURRENT_TIMESTAMP
+					 WHERE sales_outreach_job_id = $1
+					   AND status = 'PENDING'",
+					[
+						$jobId,
+						$currentDue->format(
+							'Y-m-d H:i:sP'
+						),
+					]
+				);
+				if ($update === false) {
+					throw new \RuntimeException(
+						'FOLLOW_UP_PROMOTION_FAILED'
+					);
+				}
+			}
+			return $none;
+		}
+		$update = pg_query_params(
+			$conn,
+			"UPDATE sales_outreach_jobs
+			 SET status = 'PENDING',
+			     due_at = $2::timestamptz,
+			     next_attempt_at = CURRENT_TIMESTAMP,
+			     updated_at = CURRENT_TIMESTAMP
+			 WHERE sales_outreach_job_id = $1
+			   AND status = 'SCHEDULED'",
+			[$jobId, $currentDue->format('Y-m-d H:i:sP')]
+		);
+		if ($update === false) {
+			// Promotion DB failure is surfaced, never
+			// silently treated as "not due".
+			throw new \RuntimeException(
+				'FOLLOW_UP_PROMOTION_FAILED'
+			);
+		}
+		// Affected 0 is a concurrent cancellation/claim
+		// race, resolved by the fenced transitions.
+		return pg_affected_rows($update) === 1
+			? array_merge($none, ['promoted' => 1])
+			: $none;
 	}
 
 	// -------------------------------------------------
@@ -735,9 +1184,12 @@ class SalesFollowUpService
 	// -------------------------------------------------
 
 	/**
-	 * Cancel one follow-up job and invalidate approval
-	 * of its prepared draft (history is kept; the draft
-	 * can no longer be approved or sent). Safe against
+	 * Cancel one unsent follow-up job; its prepared
+	 * draft becomes DISCARDED with the reason preserved
+	 * (history is kept; it can no longer be edited,
+	 * approved or sent, and the step can be explicitly
+	 * re-scheduled). Sent/uncertain work is refused.
+	 * Safe against
 	 * a concurrent worker claim: cancelling a
 	 * PROCESSING job clears its claim token, so the
 	 * worker's fenced completion writes nothing.
@@ -781,19 +1233,94 @@ class SalesFollowUpService
 		}
 	}
 
+	/**
+	 * Cancel one follow-up job inside the caller's
+	 * transaction. Only unsent work is cancellable:
+	 * a prepared draft (DRAFT/PENDING_APPROVAL/APPROVED)
+	 * becomes DISCARDED with its terminal reason
+	 * preserved, freeing the step for an explicit
+	 * re-schedule; a sent/delivered draft is immutable
+	 * history and its job is never cancelled, reopened
+	 * or regenerated; SENDING/SEND_UNCERTAIN is
+	 * protected until explicit reconciliation resolves
+	 * it. A COMPLETED job without a consistent draft
+	 * association fails closed (returns false).
+	 */
 	private function cancelJobInTransaction(
 		$conn,
 		int $jobId,
 		string $reason,
 		?int $operatorUserId
 	): bool {
+		$job = $this->queryOne(
+			$conn,
+			"SELECT * FROM sales_outreach_jobs
+			 WHERE sales_outreach_job_id = $1
+			   AND kind = 'FOLLOW_UP'
+			 FOR UPDATE",
+			[$jobId]
+		);
+		if ($job === null) {
+			return false;
+		}
+		$job = $this->normalizeJob($job);
+		if (!in_array($job['status'] ?? '', [
+			'SCHEDULED', 'PENDING',
+			'PROCESSING', 'COMPLETED',
+		], true)) {
+			return false;
+		}
+		$draftId = (int)($job['sales_message_id'] ?? 0);
+		if ($job['status'] === 'COMPLETED'
+			&& $draftId <= 0) {
+			return false;
+		}
+		$draft = null;
+		if ($draftId > 0) {
+			$draft = $this->queryOne(
+				$conn,
+				"SELECT * FROM sales_messages
+				 WHERE sales_message_id = $1
+				 FOR UPDATE",
+				[$draftId]
+			);
+			if ($draft === null
+				|| ($draft['outreach_kind'] ?? null)
+					!== 'FOLLOW_UP'
+				|| (int)$draft['conversation_id']
+					!== (int)$job['conversation_id']
+				|| (int)($draft['follow_up_step'] ?? 0)
+					!== (int)($job['sequence_step'] ?? 0)
+				|| (int)($draft[
+					'follow_up_anchor_message_id'
+				] ?? 0) !== (int)($job[
+					'anchor_message_id'
+				] ?? 0)
+				|| mb_strtolower(trim((string)(
+					$draft['follow_up_recipient_email']
+					?? ''
+				))) !== mb_strtolower(trim((string)(
+					$job['recipient_email'] ?? ''
+				)))) {
+				return false;
+			}
+			if (!in_array($draft['status'] ?? '', [
+				'DRAFT', 'PENDING_APPROVAL',
+				'APPROVED', 'DISCARDED',
+			], true)) {
+				// SENT/DELIVERED/SENDING/SEND_UNCERTAIN
+				// (or anything unexpected): immutable
+				// or protected, never cancelled.
+				return false;
+			}
+		}
 		$result = pg_query_params(
 			$conn,
 			"UPDATE sales_outreach_jobs
 			 SET status = 'CANCELLED',
 			     cancellation_reason = $2,
 			     cancelled_at = CURRENT_TIMESTAMP,
-			     claim_token = NULL,
+claim_token = NULL,
 			     claimed_at = NULL,
 			     updated_at = CURRENT_TIMESTAMP
 			 WHERE sales_outreach_job_id = $1
@@ -816,29 +1343,45 @@ class SalesFollowUpService
 		$job = $this->normalizeJob(
 			pg_fetch_assoc($result) ?: []
 		);
-		$draftId = (int)($job['sales_message_id'] ?? 0);
-		if ($draftId > 0) {
-			// Invalidate any approval; keep the draft
-			// row as history. Approve/send/edit gates
-			// also re-check the cancelled job.
+		if ($draft !== null) {
+			// Terminal representation: DISCARDED (the
+			// existing terminal draft state). It cannot
+			// be edited, approved or sent, does not
+			// block other workflows as an active draft,
+			// and the partial unique indexes free the
+			// step for an explicit re-schedule. History
+			// and reason are preserved on the draft and
+			// on the cancelled job; a discarded draft is
+			// never resurrected.
 			$invalidate = pg_query_params(
 				$conn,
 				"UPDATE sales_messages
-				 SET status = 'PENDING_APPROVAL',
+				 SET status = 'DISCARDED',
 				     approved = FALSE,
 				     approved_by_user_id = NULL,
 				     approved_at = NULL,
 				     outreach_approved_hash = NULL,
+				     follow_up_terminal_reason =
+				         COALESCE(
+				             follow_up_terminal_reason,
+				             $2
+				         ),
+				     follow_up_terminal_at =
+				         COALESCE(
+				             follow_up_terminal_at,
+				             CURRENT_TIMESTAMP
+				         ),
 				     updated_at = CURRENT_TIMESTAMP
 				 WHERE sales_message_id = $1
 				   AND outreach_kind = 'FOLLOW_UP'
 				   AND status IN (
-				       'PENDING_APPROVAL', 'APPROVED',
-				       'DRAFT'
+				       'DRAFT', 'PENDING_APPROVAL',
+				       'APPROVED', 'DISCARDED'
 				   )",
-				[$draftId]
+				[$draftId, $reason]
 			);
-			if ($invalidate === false) {
+			if ($invalidate === false
+				|| pg_affected_rows($invalidate) !== 1) {
 				throw new \RuntimeException(
 					'FOLLOW_UP_UNVERIFIABLE'
 				);
@@ -852,6 +1395,35 @@ class SalesFollowUpService
 			$operatorUserId
 		);
 		return true;
+	}
+
+	/**
+	 * Cancel the job associated with a draft inside the
+	 * caller's transaction (operator discard path).
+	 * Caller must already hold recipient (6958) then
+	 * conversation (6955) locks for this draft.
+	 */
+	public function cancelForDraftInTransaction(
+		$conn,
+		int $draftMessageId,
+		string $reason,
+		?int $operatorUserId = null
+	): bool {
+		if (!in_array(
+			$reason, SalesFollowUpPolicy::REASONS, true
+		)) {
+			$reason = 'draft_discarded';
+		}
+		$job = $this->jobForDraft($conn, $draftMessageId);
+		if ($job === null) {
+			return false;
+		}
+		return $this->cancelJobInTransaction(
+			$conn,
+			(int)$job['sales_outreach_job_id'],
+			$reason,
+			$operatorUserId
+		);
 	}
 
 	/**
@@ -905,12 +1477,26 @@ class SalesFollowUpService
 		$result = pg_query_params(
 			$conn,
 			"SELECT DISTINCT conversation_id
-			 FROM sales_outreach_jobs
-			 WHERE kind = 'FOLLOW_UP'
-			   AND recipient_email = $1
-			   AND status IN (
-			       'SCHEDULED', 'PENDING',
-			       'PROCESSING', 'COMPLETED'
+			 FROM sales_outreach_jobs j
+			 WHERE j.kind = 'FOLLOW_UP'
+			   AND j.recipient_email = $1
+			   AND (
+			       j.status IN (
+			           'SCHEDULED', 'PENDING', 'PROCESSING'
+			       )
+			       OR (
+			           j.status = 'COMPLETED'
+			           AND EXISTS (
+			               SELECT 1 FROM sales_messages m
+			               WHERE m.sales_message_id =
+			                   j.sales_message_id
+			                 AND m.status IN (
+			                     'DRAFT',
+			                     'PENDING_APPROVAL',
+			                     'APPROVED', 'DISCARDED'
+			                 )
+			           )
+			       )
 			   )
 			 ORDER BY conversation_id",
 			[$email]
@@ -949,9 +1535,24 @@ class SalesFollowUpService
 			"SELECT sales_outreach_job_id
 			 FROM sales_outreach_jobs
 			 WHERE kind = 'FOLLOW_UP'
-			   AND status IN (
-			       'SCHEDULED', 'PENDING',
-			       'PROCESSING', 'COMPLETED'
+			   AND (
+			       status IN (
+			           'SCHEDULED', 'PENDING', 'PROCESSING'
+			       )
+			       OR (
+			           status = 'COMPLETED'
+			           AND EXISTS (
+			               SELECT 1 FROM sales_messages m
+			               WHERE m.sales_message_id =
+			                   sales_outreach_jobs
+			                       .sales_message_id
+			                 AND m.status IN (
+			                     'DRAFT',
+			                     'PENDING_APPROVAL',
+			                     'APPROVED', 'DISCARDED'
+			                 )
+			           )
+			       )
 			   )
 			   AND {$where}
 			 ORDER BY sales_outreach_job_id",
@@ -999,6 +1600,12 @@ class SalesFollowUpService
 	): int {
 		$conn = $this->connection();
 		$jobId = (int)$job['sales_outreach_job_id'];
+		$callerConversationId = (int)(
+			$job['conversation_id'] ?? 0
+		);
+		$callerRecipient = mb_strtolower(trim((string)(
+			$job['recipient_email'] ?? ''
+		)));
 		$own = $this->beginIfIdle($conn);
 		if (!$own) {
 			throw new \RuntimeException(
@@ -1029,6 +1636,16 @@ class SalesFollowUpService
 				);
 			}
 			$job = $this->normalizeJob($locked);
+			if ((int)$job['conversation_id']
+					!== $callerConversationId
+				|| mb_strtolower(trim((string)(
+					$job['recipient_email'] ?? ''
+				))) !== $callerRecipient) {
+				@pg_query($conn, 'ROLLBACK');
+				throw new DraftGenerationDefinitiveException(
+					'FOLLOW_UP_JOB_FENCED'
+				);
+			}
 			$anchor = $this->fetchMessage(
 				$conn, (int)$job['anchor_message_id']
 			);
@@ -1047,6 +1664,58 @@ class SalesFollowUpService
 				$jobId, null, true
 			);
 			if ($reasons !== []) {
+				if ($reasons === ['interval_not_elapsed']) {
+					// Policy interval lengthened after
+					// scheduling: reschedule to the
+					// current due date, never cancel
+					// and never generate early.
+					$currentDue = SalesFollowUpPolicy
+						::dueAt(
+							(int)$job['sequence_step'],
+							$anchor['sent_at'] ?? null
+						);
+					if ($currentDue === null) {
+						throw new \RuntimeException(
+							'FOLLOW_UP_UNVERIFIABLE'
+						);
+					}
+					$update = pg_query_params(
+						$conn,
+						"UPDATE sales_outreach_jobs
+						 SET status = 'SCHEDULED',
+						     due_at = $3::timestamptz,
+						     next_attempt_at =
+						         $3::timestamptz,
+claim_token = NULL,
+						     claimed_at = NULL,
+						     updated_at =
+						         CURRENT_TIMESTAMP
+						 WHERE sales_outreach_job_id = $1
+						   AND status = 'PROCESSING'
+AND claim_token = $2",
+						[
+							$jobId, $claimToken,
+							$currentDue->format(
+								'Y-m-d H:i:sP'
+							),
+						]
+					);
+					if ($update === false
+						|| pg_affected_rows($update)
+							!== 1) {
+						@pg_query($conn, 'ROLLBACK');
+						throw new
+							DraftGenerationDefinitiveException(
+							'FOLLOW_UP_JOB_FENCED'
+						);
+					}
+					$this->commit($conn);
+					throw new
+						DraftGenerationDefinitiveException(
+						'FOLLOW_UP_RESCHEDULED: '
+						. 'interval_not_elapsed'
+					);
+				}
 				$this->cancelJobInTransaction(
 					$conn, $jobId, $reasons[0], null
 				);
@@ -1077,8 +1746,9 @@ class SalesFollowUpService
 				$context, $anchor,
 				(int)$job['sequence_step']
 			);
-			$validation = SalesOutreachPolicy::validateDraft(
-				$draft, $context
+			$validation = SalesFollowUpPolicy::validateDraft(
+				$draft, $context, $anchor,
+				(int)$job['sequence_step']
 			);
 			if (!$validation['valid']) {
 				throw new DraftGenerationDefinitiveException(
@@ -1097,7 +1767,11 @@ class SalesFollowUpService
 					'failure_category' => null,
 					'correlation_id' => null,
 					'personalization' =>
-						'deterministic_follow_up_template',
+						$draft['personalization'],
+					'personalization_limitation' =>
+						$draft[
+							'personalization_limitation'
+						] ?? null,
 					'evidence_refs_used' =>
 						$validation['claim_refs'],
 				]

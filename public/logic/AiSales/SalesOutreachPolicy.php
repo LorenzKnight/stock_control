@@ -1631,31 +1631,16 @@ final class SalesOutreachPolicy
 			if ($mapped) {
 				continue;
 			}
-			// Deterministic follow-up reference (5C-1):
-			// the exact previous subject/date quoted by
-			// SalesFollowUpPolicy, and the final-step
-			// closing. Anchored shapes only, so an edit
-			// cannot smuggle a factual claim into the
-			// reference sentence.
-			if (preg_match(
-				'/^(le escribo de nuevo en relaci[oó]n con '
-				. 'mi correo anterior( del \d{4}-\d{2}-\d{2})?'
-				. '( \(«[^»]{1,200}»\))? sobre '
-				. 'allstockcontrol\.|i am writing again in '
-				. 'relation to my previous email'
-				. '( of \d{4}-\d{2}-\d{2})?'
-				. '( \("[^"]{1,200}"\))? about '
-				. 'allstockcontrol\.|jag skriver igen med '
-				. 'anledning av mitt tidigare mejl'
-				. '( den \d{4}-\d{2}-\d{2})?'
-				. '( \("[^"]{1,200}"\))? om '
-				. 'allstockcontrol\.|este es mi [uú]ltimo '
-				. 'correo de seguimiento sobre este tema\.|'
-				. 'this is my last follow-up email on this '
-				. 'topic\.|detta är mitt sista '
-				. 'uppföljningsmejl i detta ämne\.)$/iu',
-				$sentence
-			)) {
+			// A follow-up reference/final-step sentence
+			// is never grounded by the INITIAL validator:
+			// it is only valid bound to the exact anchor
+			// through SalesFollowUpPolicy::validateDraft().
+			// No generic shape exemption here, so an
+			// INITIAL draft cannot smuggle a fabricated
+			// previous-email reference past grounding.
+			if (SalesFollowUpPolicy::isReferenceShape($sentence)
+				|| SalesFollowUpPolicy::isFinalShape($sentence)) {
+				$errors[] = 'follow_up_reference_in_initial';
 				continue;
 			}
 			$withoutBrand = str_ireplace(
