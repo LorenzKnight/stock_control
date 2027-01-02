@@ -78,6 +78,9 @@ class SalesMessageRepository
 				"outreach_channel",
 				"outreach_assertions",
 				"outreach_approved_hash",
+				"follow_up_step",
+				"follow_up_anchor_message_id",
+				"follow_up_recipient_email",
 				"in_reply_to_provider_message_id",
 				"email_references",
 				"sent_at",
@@ -202,6 +205,9 @@ class SalesMessageRepository
 				"outreach_channel",
 				"outreach_assertions",
 				"outreach_approved_hash",
+				"follow_up_step",
+				"follow_up_anchor_message_id",
+				"follow_up_recipient_email",
 				"in_reply_to_provider_message_id",
 				"email_references",
 				"sent_at",
@@ -388,6 +394,18 @@ class SalesMessageRepository
 				$suppressed = pg_query_params($conn, "SELECT 1 FROM sales_contact_suppressions WHERE lower(email)=$1 UNION ALL SELECT 1 FROM sales_communication_holds WHERE lower(email)=$1 AND status='ACTIVE'", [$recipientEmail]);
 				if ($suppressed === false) throw new \RuntimeException('OUTREACH_STALE: suppression_unverifiable');
 				if (pg_num_rows($suppressed) > 0) throw new \RuntimeException('OUTREACH_STALE: suppressed_opt_out');
+			}
+			// Phase 5C-1: follow-up eligibility is
+			// revalidated under 6958 -> 6955 in this
+			// same transaction. A cancelled sequence, a
+			// reply after the anchor, a hold/suppression,
+			// identity change, closure or an unelapsed
+			// interval can never be approved.
+			$kindRow = pg_query_params($conn, 'SELECT outreach_kind FROM sales_messages WHERE sales_message_id = $1', [$salesMessageId]);
+			if ($kindRow === false) throw new \RuntimeException('OUTREACH_STALE: follow_up_unverifiable');
+			if (pg_num_rows($kindRow) === 1 && pg_fetch_result($kindRow, 0, 0) === 'FOLLOW_UP') {
+				$reasons = (new SalesFollowUpService($conn))->draftIneligibilityReasons($salesMessageId);
+				if ($reasons !== []) throw new \RuntimeException('FOLLOW_UP_INELIGIBLE: ' . implode(',', $reasons));
 			}
 			// update_table() only supports CURRENT_TIMESTAMP
 			// expressions, so outreach scope columns are only
@@ -871,6 +889,10 @@ class SalesMessageRepository
 		$result = pg_query_params(
 			$this->connection(),
 			"SELECT m.source_inbound_message_id,
+			        m.outreach_kind,
+			        lower(trim(COALESCE(
+			            m.follow_up_recipient_email, '')))
+			            AS follow_up_email,
 			        lower(trim(COALESCE(
 			            m.reply_recipient_email, '')))
 			            AS snapshot_email,
@@ -1160,6 +1182,23 @@ class SalesMessageRepository
 				// between this check and SMTP.
 				$supp = pg_query_params($conn, "SELECT 1 FROM sales_contact_suppressions WHERE lower(email)=$1 UNION ALL SELECT 1 FROM sales_communication_holds WHERE lower(email)=$1 AND status='ACTIVE'", [$recipientEmail]);
 				if ($supp === false || pg_num_rows($supp) > 0) { pg_query($conn,'ROLLBACK'); $transactionStarted=false; return false; }
+			}
+			// Phase 5C-1 final follow-up gate under
+			// 6954 -> 6958 -> 6955, immediately before
+			// the claim UPDATE: a follow-up that became
+			// ineligible after approval (reply, hold,
+			// suppression, cancellation, identity change,
+			// closure, uncertain send) is never claimed
+			// and SMTP is never invoked for it.
+			$kindRow = pg_query_params($conn, 'SELECT outreach_kind FROM sales_messages WHERE sales_message_id = $1', [$salesMessageId]);
+			if ($kindRow === false || pg_num_rows($kindRow) !== 1) { pg_query($conn,'ROLLBACK'); $transactionStarted=false; return false; }
+			if (pg_fetch_result($kindRow, 0, 0) === 'FOLLOW_UP') {
+				try {
+					$reasons = (new SalesFollowUpService($conn))->draftIneligibilityReasons($salesMessageId);
+				} catch (\Throwable $e) {
+					pg_query($conn,'ROLLBACK'); $transactionStarted=false; return false;
+				}
+				if ($reasons !== []) { pg_query($conn,'ROLLBACK'); $transactionStarted=false; return false; }
 			}
 			if ($isReply) {
 				// Final exact-identity + classification gate
@@ -1750,6 +1789,13 @@ class SalesMessageRepository
                    'PENDING_APPROVAL', 'APPROVED', 'DRAFT'
                )
                AND updated_at = $3::timestamp
+               AND NOT EXISTS (
+                   SELECT 1 FROM sales_outreach_jobs j
+                   WHERE j.kind = 'FOLLOW_UP'
+                     AND j.sales_message_id =
+                         sales_messages.sales_message_id
+                     AND j.status = 'CANCELLED'
+               )
              RETURNING sales_message_id",
             [$salesMessageId, $message, $expectedUpdatedAt, $subject, $retainedAssertions === null ? null : (json_encode($retainedAssertions) ?: '[]')]
         );

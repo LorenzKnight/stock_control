@@ -14,8 +14,10 @@ class SalesOutreachJobProcessor
 {
 	public function __construct(
 		private SalesOutreachJobRepository $jobs,
-		private SalesMessageService $messages
+		private SalesMessageService $messages,
+		private ?SalesFollowUpService $followUps = null
 	) {
+		$this->followUps ??= new SalesFollowUpService();
 	}
 
 	public function process(int $limit = 10): array
@@ -24,8 +26,26 @@ class SalesOutreachJobProcessor
 			'processed' => 0,
 			'completed' => 0,
 			'failed' => 0,
+			'follow_up_promoted' => 0,
+			'follow_up_cancelled' => 0,
 			'errors' => [],
 		];
+		// Phase 5C-1 sweep in the same worker cycle:
+		// cancel no-longer-eligible follow-ups and
+		// promote due ones. Never enrolls historical
+		// conversations, never approves or sends.
+		try {
+			$sweep = $this->followUps->sweep();
+			$stats['follow_up_promoted'] =
+				$sweep['promoted'];
+			$stats['follow_up_cancelled'] =
+				$sweep['cancelled'];
+		} catch (\Throwable $e) {
+			$stats['errors'][] =
+				SalesAiDraftJobRepository::sanitizeError(
+					$e->getMessage()
+				);
+		}
 		for ($i = 0; $i < max(1, $limit); $i++) {
 			$job = $this->jobs->claimNext();
 			if ($job === null) {
@@ -52,6 +72,18 @@ class SalesOutreachJobProcessor
 					'target_message_id' =>
 						$job['target_message_id'] ?? null,
 				];
+				if (($job['kind'] ?? 'INITIAL') === 'FOLLOW_UP') {
+					// Deterministic template draft only;
+					// eligibility revalidated under locks
+					// inside generation. Ineligibility
+					// cancels the job there and surfaces
+					// as FOLLOW_UP_CANCELLED below.
+					$this->followUps->generateDraftForJob(
+						$job, $token
+					);
+					$stats['completed']++;
+					continue;
+				}
 				if (($job['kind'] ?? 'INITIAL') === 'REGENERATE') {
 					$ok = $this->messages
 						->regenerateInitialOutreach(
@@ -112,6 +144,15 @@ class SalesOutreachJobProcessor
 				}
 				$stats['completed']++;
 			} catch (DraftGenerationDefinitiveException $e) {
+				if (str_starts_with(
+					$e->getMessage(), 'FOLLOW_UP_CANCELLED'
+				)) {
+					// Already cancelled with its reason
+					// inside generation; not a failure
+					// and never retried.
+					$stats['follow_up_cancelled']++;
+					continue;
+				}
 				$this->jobs->recordFailure(
 					$jobId,
 					$token,

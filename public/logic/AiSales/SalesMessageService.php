@@ -113,6 +113,20 @@ class SalesMessageService
 				&& empty($message['source_inbound_message_id']));
 	}
 
+	private function isFollowUp(array $message): bool
+	{
+		return ($message['outreach_kind'] ?? null)
+			=== 'FOLLOW_UP';
+	}
+
+	/** INITIAL, FOLLOW_UP and legacy initial-like drafts
+	 * share the outreach snapshot/approval/send gates. */
+	private function isOutreachLike(array $message): bool
+	{
+		return $this->isInitialLike($message)
+			|| $this->isFollowUp($message);
+	}
+
 	public function getMessagesByConversation(
 		int $conversationId
 	): array {
@@ -460,10 +474,10 @@ class SalesMessageService
 				false,
 				$outreach['snapshot']['operator_confirmation']
 					?? null,
-				$this->isInitialLike($message)
+				$this->isOutreachLike($message)
 			);
 			$sendReasons = $sendEligibility['reasons'];
-			if (!$this->isInitialLike($message)
+			if (!$this->isOutreachLike($message)
 				&& !empty($message['source_inbound_message_id'])) {
 				// A reply to a received inbound message has
 				// its email channel evidenced by that inbound
@@ -490,7 +504,7 @@ class SalesMessageService
 					'OUTREACH_STALE: smtp_recipient_mismatch'
 				);
 			}
-			if ($this->isInitialLike($message)
+			if ($this->isOutreachLike($message)
 				&& (mb_strtolower($email) !== (string)(
 					$outreach['snapshot']['recipient_email'] ?? ''
 				) || $salesContactId !== (int)(
@@ -624,7 +638,7 @@ class SalesMessageService
 			$outreach = $this->assertOutreachCurrent(
 				$freshMessage
 			);
-			if ($this->isInitialLike($freshMessage)
+			if ($this->isOutreachLike($freshMessage)
 				&& mb_strtolower($email) !== (string)(
 					$outreach['snapshot']['recipient_email'] ?? ''
 				)) {
@@ -632,6 +646,40 @@ class SalesMessageService
 					'OUTREACH_STALE: smtp_recipient_mismatch'
 				);
 			}
+			if ($this->isFollowUp($message)) {
+				// Thread onto the exact anchor message
+				// the follow-up references.
+				$anchorId = (int)(
+					$message['follow_up_anchor_message_id']
+					?? 0
+				);
+				$anchor = $anchorId > 0
+					? $this->repository->findById($anchorId)
+					: null;
+				if ($anchor === null
+					|| (int)($anchor['conversation_id'] ?? 0)
+						!== $conversationId) {
+					throw new \RuntimeException(
+						'FOLLOW_UP_INELIGIBLE: anchor_not_sent'
+					);
+				}
+				$inReplyTo = SalesEmailSender
+					::normalizeMessageId(
+						$anchor['provider_message_id'] ?? null
+					);
+				if ($inReplyTo === null) {
+					throw new \RuntimeException(
+						'FOLLOW_UP_INELIGIBLE: '
+						. 'anchor_evidence_missing'
+					);
+				}
+				$references = SalesEmailSender
+					::buildReferences(
+						$anchor['email_references'] ?? null,
+						$inReplyTo
+					);
+			}
+
 			$claimToken = bin2hex(random_bytes(16));
 
 			// Generate and persist the Message-ID with
@@ -656,7 +704,7 @@ class SalesMessageService
 					$providerMessageId,
 					$inReplyTo,
 					$references,
-					$this->isInitialLike($message)
+					$this->isOutreachLike($message)
 						? (string)($message[
 							'outreach_approved_hash'
 						] ?? '')
@@ -915,6 +963,20 @@ class SalesMessageService
 						"Wait for reply"
 					);
 
+				// Phase 5C-1: schedule the next
+				// follow-up from this confirmed send,
+				// atomically with finalization. Only
+				// INITIAL/FOLLOW_UP anchors with SMTP
+				// evidence schedule; ineligibility at
+				// this instant schedules nothing and
+				// never fails the send.
+				if ($sql) {
+					(new SalesFollowUpService())
+						->scheduleAfterSend(
+							$salesMessageId
+						);
+				}
+
 				$this->repository
 					->clearPostSendPending(
 						$salesMessageId
@@ -1148,6 +1210,23 @@ class SalesMessageService
 					$now
 			]);
 
+
+		// Phase 5C-1: a commercial reply ends any live
+		// follow-up sequence for this conversation, in
+		// the same transaction when the mailbox
+		// processor holds one (conversation lock 6955
+		// already held; no recipient lock is taken, so
+		// the global order cannot invert). Prepared
+		// follow-up drafts lose approval here and the
+		// approve/claim gates block them regardless.
+		global $sql;
+		if ($sql) {
+			(new SalesFollowUpService())
+				->cancelForConversation(
+					$conversationId,
+					'commercial_reply_received'
+				);
+		}
 
 		$this->conversationRepository
 			->markOpenAfterReply(
@@ -2910,6 +2989,18 @@ class SalesMessageService
                                 );
                         }
 
+                        // Confirmed-sent resolution only
+                        // schedules with real delivery
+                        // evidence (sent_at +
+                        // smtp_accepted_at); an unknown
+                        // send time schedules nothing.
+                        if ($sql) {
+                            (new SalesFollowUpService())
+                                ->scheduleAfterSend(
+                                    $salesMessageId
+                                );
+                        }
+
                         $this->repository
                             ->clearPostSendPending(
                                 $salesMessageId
@@ -3004,6 +3095,11 @@ class SalesMessageService
                             "CONTACTED",
                             "Wait for reply"
                         );
+                }
+
+                if ($sql) {
+                    (new SalesFollowUpService())
+                        ->scheduleAfterSend($messageId);
                 }
 
                 $this->repository
@@ -3137,13 +3233,37 @@ class SalesMessageService
 		?array $operatorConfirmation = null,
 		bool $forApproval = false
 	): array {
-		if (!$this->isInitialLike($message)) {
+		if (!$this->isOutreachLike($message)) {
 			return [
 				'snapshot' => [],
 				'approval_hash' => null,
 				'company' => [],
 				'contact' => [],
 			];
+		}
+		if ($this->isFollowUp($message)) {
+			// Sequence eligibility (anchor evidence,
+			// interval, no reply/hold/suppression/
+			// cancellation, exact identity) fail-closed
+			// before approval and before sending. The
+			// repository repeats it under the locks.
+			global $sql;
+			if (!$sql) {
+				throw new \RuntimeException(
+					'FOLLOW_UP_INELIGIBLE: '
+					. 'eligibility_unverifiable'
+				);
+			}
+			$reasons = (new SalesFollowUpService())
+				->draftIneligibilityReasons(
+					(int)$message['sales_message_id']
+				);
+			if ($reasons !== []) {
+				throw new \RuntimeException(
+					'FOLLOW_UP_INELIGIBLE: '
+					. implode(',', $reasons)
+				);
+			}
 		}
 		[, , $company, $contact] =
 			$this->outreachContext($message);

@@ -17,10 +17,13 @@ require_once __DIR__ . '/../public/inc/env.php';
 require_once __DIR__ . '/../public/logic/stock_be.php';
 
 /**
- * Asynchronous initial outreach generation worker.
- * Run via dedicated PM2/cron every minute. Apply migration
- * 007 before deploying code that enqueues jobs. Generates
- * PENDING_APPROVAL drafts only; never sends.
+ * Asynchronous outreach generation worker (initial,
+ * regenerate and deterministic follow-up scheduling/
+ * generation in the same cycle).
+ * Run via dedicated PM2/cron every minute. Apply
+ * migrations 007 and 011 before deploying code that
+ * enqueues jobs. Generates PENDING_APPROVAL drafts
+ * only; never approves or sends.
  */
 $lock = fopen(
 	sys_get_temp_dir()

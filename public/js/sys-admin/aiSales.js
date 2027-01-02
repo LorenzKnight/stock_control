@@ -6567,6 +6567,35 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 						${m.send_attempt_started_at ? `<span>${escapeHtml(opTr.started_at || '')}: ${escapeHtml(window.__aiSalesFmtDate(m.send_attempt_started_at))}</span>` : ''}
 					</div>`).join(''));
 			}
+			// Phase 5C-1 commercial follow-up panel:
+			// schedule (explicit operator action), due
+			// date, step, lifecycle state, cancel and
+			// cancellation/failure reason. Drafts are
+			// reviewed in the message list above; nothing
+			// here approves or sends.
+			const fu = data.follow_up || null;
+			if (fu && ((Array.isArray(fu.jobs) && fu.jobs.length) || fu.can_schedule)) {
+				const fuTr = data.translations || {};
+				const fuReason = code => fuTr['follow_up_reason_' + code] || code || '';
+				const fuJobs = (fu.jobs || []).map(job => `
+					<div class="ai-sales-follow-up-job" data-job-id="${escapeHtml(job.sales_outreach_job_id)}">
+						<span class="${getBubbleClass(job.status)}">${escapeHtml(fuTr['follow_up_state_' + job.lifecycle] || job.lifecycle || job.status || '')}</span>
+						<span>${escapeHtml(fuTr.follow_up_step || 'Step')}: ${escapeHtml(job.sequence_step ?? '')}</span>
+						${job.due_at ? `<span>${escapeHtml(fuTr.follow_up_due || 'Due')}: ${escapeHtml(window.__aiSalesFmtDate(job.due_at))}</span>` : ''}
+						${job.lifecycle === 'draft_prepared' && job.sales_message_id ? `<span>${escapeHtml(fuTr.follow_up_review_draft || '')} (#${escapeHtml(job.sales_message_id)})</span>` : ''}
+						${job.cancellation_reason ? `<div>${escapeHtml(fuTr.follow_up_reason || 'Reason')}: ${escapeHtml(fuReason(job.cancellation_reason))}</div>` : ''}
+						${job.lifecycle === 'failed' && job.last_error ? `<div class="ai-sales-operational-panel__error">${escapeHtml(fuTr.error_label || 'Error')}: ${escapeHtml(job.last_error)}</div>` : ''}
+						${['scheduled','due','processing','draft_prepared'].includes(job.lifecycle) ? `<button type="button" class="neutral-btn cancel-follow-up-btn" data-job-id="${escapeHtml(job.sales_outreach_job_id)}" data-conversation-id="${escapeHtml(conversationId)}">${escapeHtml(fuTr.follow_up_cancel || 'Cancel follow-up')}</button>` : ''}
+					</div>`).join('');
+				messagesContainer.insertAdjacentHTML('beforeend', `
+					<div class="ai-sales-follow-up ai-sales-operational-panel ai-sales-operational-panel--info">
+						<div class="ai-sales-operational-panel__title">${escapeHtml(fuTr.follow_up_title || 'Commercial follow-up')}</div>
+						${fuJobs}
+						${fu.can_schedule && fu.anchor_message_id ? `<button type="button" class="button-style-agree schedule-follow-up-btn" data-anchor-id="${escapeHtml(fu.anchor_message_id)}" data-conversation-id="${escapeHtml(conversationId)}">${escapeHtml(fuTr.follow_up_schedule || 'Schedule follow-up')} (${escapeHtml(fuTr.follow_up_step || 'Step')} ${escapeHtml(fu.next_step ?? '')})</button>` : ''}
+						${!fu.can_schedule && Array.isArray(fu.schedule_blocked_reasons) && fu.schedule_blocked_reasons.length && !(fu.jobs || []).some(j => ['scheduled','due','processing','draft_prepared'].includes(j.lifecycle)) ? `<div>${escapeHtml(fuTr.follow_up_reason || 'Reason')}: ${escapeHtml(fu.schedule_blocked_reasons.map(fuReason).join(', '))}</div>` : ''}
+						<div><small>${escapeHtml(fuTr.follow_up_note || '')}</small></div>
+					</div>`);
+			}
 			if (Array.isArray(data.failed_jobs) && data.failed_jobs.length) {
 				messagesContainer.insertAdjacentHTML('beforeend', data.failed_jobs.map(job => `
 					<div class="ai-sales-failed-job ai-sales-operational-panel ai-sales-operational-panel--error">
@@ -6618,6 +6647,45 @@ researchTr('discovery_queue_connection_failed', 'Connection failed while queuein
 					}
 				);
 
+			});
+
+			// Follow-up schedule/cancel actions. Identity
+			// is captured before any await; the view only
+			// refreshes after a confirmed success and the
+			// button state is restored on cancel/failure.
+			messagesContainer.querySelectorAll('.schedule-follow-up-btn, .cancel-follow-up-btn').forEach(button => {
+				button.addEventListener('click', async () => {
+					const isCancel = button.classList.contains('cancel-follow-up-btn');
+					const jobId = Number(button.dataset.jobId || 0);
+					const anchorId = Number(button.dataset.anchorId || 0);
+					const convId = Number(button.dataset.conversationId || conversationId);
+					const tr = window.__aiSalesTranslations || {};
+					if (isCancel && !(await aiSalesConfirm(tr.follow_up_cancel_confirm || 'Cancel this follow-up?'))) {
+						return;
+					}
+					if (!messagesContainer.isConnected) return;
+					const wasDisabled = button.disabled;
+					button.disabled = true;
+					try {
+						const body = new FormData();
+						body.append('action', isCancel ? 'cancel' : 'schedule');
+						if (isCancel) body.append('sales_outreach_job_id', jobId);
+						else body.append('anchor_message_id', anchorId);
+						const response = await fetch('api/manage_sales_follow_up.php', {
+							method: 'POST',
+							headers: { 'Accept': 'application/json' },
+							body
+						});
+						const result = await response.json();
+						if (!result || result.success !== true) {
+							throw new Error((result && result.message) || tr.action_failed || 'Action failed');
+						}
+						await loadSalesMessages(convId, salesCompanyId, salesContactId);
+					} catch (error) {
+						button.disabled = wasDisabled;
+						await aiSalesAlert(error.message || tr.action_failed || 'Action failed');
+					}
+				});
 			});
 
 			const sendButtons = messagesContainer.querySelectorAll('.send-sales-message-btn');

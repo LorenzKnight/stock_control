@@ -1848,6 +1848,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 					'008_ai_sales_reliable_inbound_sync.sql',
 					'009_ai_sales_inbound_classification.sql',
 				'010_ai_sales_manual_replies.sql',
+				'011_ai_sales_follow_up_scheduling.sql',
 				],
 				array_column($rows, 'version')
 			);
@@ -1893,7 +1894,7 @@ final class AiSalesPostgresIntegrationTest extends TestCase
 				'SELECT count(*) FROM schema_migrations'
 			);
 			$this->assertSame(
-				'10',
+				'11',
 				pg_fetch_result($count, 0, 0)
 			);
 			[$exit, $output] = $run($runner, true);

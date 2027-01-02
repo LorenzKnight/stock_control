@@ -821,7 +821,15 @@ CREATE TABLE IF NOT EXISTS sales_messages (
 		ON DELETE SET NULL,
 	-- Phase 4 outreach metadata (migration 007)
 	outreach_kind VARCHAR(30) NULL
-		CHECK (outreach_kind IS NULL OR outreach_kind IN ('INITIAL')),
+		CHECK (outreach_kind IS NULL
+			OR outreach_kind IN ('INITIAL', 'FOLLOW_UP')),
+	-- Phase 5C-1 follow-up metadata (migration 011)
+	follow_up_step INTEGER NULL
+		CHECK (follow_up_step IS NULL OR follow_up_step >= 1),
+	follow_up_anchor_message_id INTEGER NULL
+		REFERENCES sales_messages(sales_message_id)
+		ON DELETE SET NULL,
+	follow_up_recipient_email VARCHAR(320) NULL,
 	outreach_snapshot JSONB NULL
 		CHECK (outreach_snapshot IS NULL
 			OR jsonb_typeof(outreach_snapshot) = 'object'),
@@ -1413,7 +1421,10 @@ ON sales_contact_suppressions (lower(email));
 
 CREATE TABLE IF NOT EXISTS sales_outreach_jobs (
     sales_outreach_job_id SERIAL PRIMARY KEY,
-    user_id INTEGER NOT NULL
+    -- Nullable since migration 011: system-scheduled
+    -- follow-ups have no operator; manual scheduling
+    -- records the operator here.
+    user_id INTEGER NULL
         REFERENCES users(user_id) ON DELETE CASCADE,
     sales_company_id INTEGER NOT NULL
         REFERENCES sales_companies(sales_company_id)
@@ -1425,7 +1436,17 @@ CREATE TABLE IF NOT EXISTS sales_outreach_jobs (
         REFERENCES sales_contacts(sales_contact_id)
         ON DELETE CASCADE,
     kind VARCHAR(20) NOT NULL DEFAULT 'INITIAL'
-        CHECK (kind IN ('INITIAL', 'REGENERATE')),
+        CHECK (kind IN ('INITIAL', 'REGENERATE', 'FOLLOW_UP')),
+    -- Phase 5C-1 follow-up scheduling (migration 011)
+    sequence_step INTEGER NULL
+        CHECK (sequence_step IS NULL OR sequence_step >= 1),
+    anchor_message_id INTEGER NULL
+        REFERENCES sales_messages(sales_message_id)
+        ON DELETE SET NULL,
+    recipient_email VARCHAR(320) NULL,
+    due_at TIMESTAMPTZ NULL,
+    cancelled_at TIMESTAMPTZ NULL,
+    cancellation_reason VARCHAR(100) NULL,
     channel VARCHAR(20) NOT NULL DEFAULT 'EMAIL'
         CHECK (channel IN ('EMAIL')),
     target_message_id INTEGER NULL
@@ -1437,7 +1458,8 @@ CREATE TABLE IF NOT EXISTS sales_outreach_jobs (
         CHECK (jsonb_typeof(request_payload) = 'object'),
     status VARCHAR(20) NOT NULL DEFAULT 'PENDING'
         CHECK (status IN (
-            'PENDING', 'PROCESSING', 'COMPLETED', 'FAILED'
+            'SCHEDULED', 'PENDING', 'PROCESSING',
+            'COMPLETED', 'CANCELLED', 'FAILED'
         )),
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -1449,7 +1471,22 @@ CREATE TABLE IF NOT EXISTS sales_outreach_jobs (
     last_error TEXT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE (user_id, request_key)
+    UNIQUE (user_id, request_key),
+    CONSTRAINT sales_outreach_jobs_follow_up_shape
+        CHECK (
+            kind <> 'FOLLOW_UP'
+            OR (
+                sequence_step IS NOT NULL
+                AND anchor_message_id IS NOT NULL
+                AND recipient_email IS NOT NULL
+                AND due_at IS NOT NULL
+            )
+        ),
+    CONSTRAINT sales_outreach_jobs_cancelled_reason
+        CHECK (
+            status <> 'CANCELLED'
+            OR cancellation_reason IS NOT NULL
+        )
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS
@@ -1706,3 +1743,48 @@ CREATE INDEX IF NOT EXISTS
     idx_sales_inbound_events_classification
 ON sales_inbound_events (classification)
 WHERE classification IS NOT NULL;
+
+
+-- AI SALES: Deterministic commercial follow-up
+-- scheduling (migration 011; keep convergent).
+
+CREATE UNIQUE INDEX IF NOT EXISTS
+    idx_sales_messages_follow_up_step_unique
+ON sales_messages (conversation_id, follow_up_step)
+WHERE outreach_kind = 'FOLLOW_UP'
+  AND status <> 'DISCARDED';
+
+CREATE UNIQUE INDEX IF NOT EXISTS
+    idx_sales_messages_follow_up_anchor_unique
+ON sales_messages (
+    follow_up_anchor_message_id, follow_up_step
+)
+WHERE outreach_kind = 'FOLLOW_UP'
+  AND status <> 'DISCARDED'
+  AND follow_up_anchor_message_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS
+    idx_sales_outreach_jobs_follow_up_step_unique
+ON sales_outreach_jobs (conversation_id, sequence_step)
+WHERE kind = 'FOLLOW_UP'
+  AND status IN (
+      'SCHEDULED', 'PENDING', 'PROCESSING', 'COMPLETED'
+  );
+
+CREATE UNIQUE INDEX IF NOT EXISTS
+    idx_sales_outreach_jobs_follow_up_request_unique
+ON sales_outreach_jobs (request_key)
+WHERE kind = 'FOLLOW_UP'
+  AND status IN (
+      'SCHEDULED', 'PENDING', 'PROCESSING', 'COMPLETED'
+  );
+
+CREATE INDEX IF NOT EXISTS
+    idx_sales_outreach_jobs_follow_up_due
+ON sales_outreach_jobs (due_at)
+WHERE kind = 'FOLLOW_UP' AND status = 'SCHEDULED';
+
+CREATE INDEX IF NOT EXISTS
+    idx_sales_outreach_jobs_follow_up_conversation
+ON sales_outreach_jobs (conversation_id, sequence_step)
+WHERE kind = 'FOLLOW_UP';

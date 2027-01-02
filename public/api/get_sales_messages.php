@@ -9,6 +9,7 @@ use App\AiSales\SalesContactRepository;
 use App\AiSales\SalesOutreachJobRepository;
 use App\AiSales\SalesOutreachPolicy;
 use App\AiSales\SalesReplyTemplateCatalog;
+use App\AiSales\SalesFollowUpService;
 
 require_once('../logic/stock_be.php');
 require_once('../logic/mini_language_switcher.php');
@@ -69,14 +70,29 @@ try {
 		$suppressed = null; // fail closed in review state
 	}
 	foreach ($messages as &$m) {
+		$isFollowUp =
+			($m["outreach_kind"] ?? null) === "FOLLOW_UP";
 		$isInitialLike =
 			($m["outreach_kind"] ?? null) === "INITIAL"
+			|| $isFollowUp
 			|| (empty($m["outreach_kind"])
 				&& empty($m["source_inbound_message_id"])
 				&& ($m["direction"] ?? "") === "OUTBOUND");
 		$m["can_regenerate"] =
 			!empty($m["source_inbound_message_id"])
 			|| ($m["outreach_kind"] ?? null) === "INITIAL";
+		if ($isFollowUp) {
+			$m["follow_up"] = [
+				"step" => isset($m["follow_up_step"])
+					? (int)$m["follow_up_step"] : null,
+				"anchor_message_id" =>
+					isset($m["follow_up_anchor_message_id"])
+						? (int)$m["follow_up_anchor_message_id"]
+						: null,
+				"recipient_email" =>
+					$m["follow_up_recipient_email"] ?? null,
+			];
+		}
 		$m["can_send"] = empty($m["possibly_stale"]);
 		$snapshot = $m["outreach_snapshot"] ?? null;
 		if (is_string($snapshot)) {
@@ -209,6 +225,35 @@ try {
 				}
 				$m["can_send"] = empty($m["possibly_stale"])
 					&& $review["eligible_for_send"];
+				if ($isFollowUp) {
+					// Sequence eligibility is part of the
+					// review state the operator sees; the
+					// backend gates revalidate regardless.
+					try {
+						$fuReasons =
+							(new SalesFollowUpService())
+								->draftIneligibilityReasons(
+									(int)$m["sales_message_id"]
+								);
+					} catch (Throwable $e) {
+						$fuReasons =
+							["eligibility_unverifiable"];
+					}
+					$m["outreach_review"]["follow_up"] =
+						$m["follow_up"] ?? null;
+					$m["outreach_review"]
+						["follow_up_blocked_reasons"] =
+						$fuReasons;
+					if ($fuReasons !== []) {
+						$m["outreach_review"]
+							["eligible_for_approval"] = false;
+						$m["outreach_review"]
+							["eligible_for_send"] = false;
+						$m["outreach_review"]["eligible"] =
+							false;
+						$m["can_send"] = false;
+					}
+				}
 			}
 		}
 		// Snapshot/approval hash are internal; expose only
@@ -235,6 +280,22 @@ try {
 			? "No sales messages found."
 			: "Sales messages loaded.",
 		"data" => $messages,
+		"follow_up" => (function () use ($conversationId) {
+			try {
+				return (new SalesFollowUpService())
+					->stateForConversation($conversationId);
+			} catch (Throwable $e) {
+				return [
+					"jobs" => [],
+					"can_schedule" => false,
+					"next_step" => null,
+					"anchor_message_id" => null,
+					"schedule_blocked_reasons" =>
+						["eligibility_unverifiable"],
+					"policy" => null,
+				];
+			}
+		})(),
 		"failed_jobs" => (new SalesAiDraftJobRepository())->listFailedByConversation($conversationId),
 		"operational_jobs" => (new SalesAiDraftJobRepository())->listOperationalByConversation($conversationId),
 		"reply_templates" => [
@@ -352,6 +413,42 @@ try {
 			"outreach_kind_product_capability" => tr("ai_sales_outreach_kind_product_capability", "outreach_kind_product_capability"),
 			"outreach_kind_opportunity" => tr("ai_sales_outreach_kind_opportunity", "outreach_kind_opportunity"),
 			"outreach_reason_qualification_score_invalid" => tr("ai_sales_outreach_reason_qualification_score_invalid", "outreach_reason_qualification_score_invalid"),
+			"follow_up_title" => tr("ai_sales_follow_up_title", "follow_up_title"),
+			"follow_up_schedule" => tr("ai_sales_follow_up_schedule", "follow_up_schedule"),
+			"follow_up_cancel" => tr("ai_sales_follow_up_cancel", "follow_up_cancel"),
+			"follow_up_cancel_confirm" => tr("ai_sales_follow_up_cancel_confirm", "follow_up_cancel_confirm"),
+			"follow_up_step" => tr("ai_sales_follow_up_step", "follow_up_step"),
+			"follow_up_due" => tr("ai_sales_follow_up_due", "follow_up_due"),
+			"follow_up_state_scheduled" => tr("ai_sales_follow_up_state_scheduled", "follow_up_state_scheduled"),
+			"follow_up_state_due" => tr("ai_sales_follow_up_state_due", "follow_up_state_due"),
+			"follow_up_state_processing" => tr("ai_sales_follow_up_state_processing", "follow_up_state_processing"),
+			"follow_up_state_draft_prepared" => tr("ai_sales_follow_up_state_draft_prepared", "follow_up_state_draft_prepared"),
+			"follow_up_state_cancelled" => tr("ai_sales_follow_up_state_cancelled", "follow_up_state_cancelled"),
+			"follow_up_state_failed" => tr("ai_sales_follow_up_state_failed", "follow_up_state_failed"),
+			"follow_up_review_draft" => tr("ai_sales_follow_up_review_draft", "follow_up_review_draft"),
+			"follow_up_reason" => tr("ai_sales_follow_up_reason", "follow_up_reason"),
+			"follow_up_note" => tr("ai_sales_follow_up_note", "follow_up_note"),
+			"follow_up_reason_commercial_reply_received" => tr("ai_sales_follow_up_reason_commercial_reply_received", "follow_up_reason_commercial_reply_received"),
+			"follow_up_reason_inbound_pending_review" => tr("ai_sales_follow_up_reason_inbound_pending_review", "follow_up_reason_inbound_pending_review"),
+			"follow_up_reason_opt_out_hold" => tr("ai_sales_follow_up_reason_opt_out_hold", "follow_up_reason_opt_out_hold"),
+			"follow_up_reason_communication_hold" => tr("ai_sales_follow_up_reason_communication_hold", "follow_up_reason_communication_hold"),
+			"follow_up_reason_hard_bounce_hold" => tr("ai_sales_follow_up_reason_hard_bounce_hold", "follow_up_reason_hard_bounce_hold"),
+			"follow_up_reason_soft_bounce_hold" => tr("ai_sales_follow_up_reason_soft_bounce_hold", "follow_up_reason_soft_bounce_hold"),
+			"follow_up_reason_suppressed_opt_out" => tr("ai_sales_follow_up_reason_suppressed_opt_out", "follow_up_reason_suppressed_opt_out"),
+			"follow_up_reason_do_not_contact" => tr("ai_sales_follow_up_reason_do_not_contact", "follow_up_reason_do_not_contact"),
+			"follow_up_reason_conversation_closed" => tr("ai_sales_follow_up_reason_conversation_closed", "follow_up_reason_conversation_closed"),
+			"follow_up_reason_identity_changed" => tr("ai_sales_follow_up_reason_identity_changed", "follow_up_reason_identity_changed"),
+			"follow_up_reason_lead_ineligible" => tr("ai_sales_follow_up_reason_lead_ineligible", "follow_up_reason_lead_ineligible"),
+			"follow_up_reason_anchor_not_sent" => tr("ai_sales_follow_up_reason_anchor_not_sent", "follow_up_reason_anchor_not_sent"),
+			"follow_up_reason_anchor_evidence_missing" => tr("ai_sales_follow_up_reason_anchor_evidence_missing", "follow_up_reason_anchor_evidence_missing"),
+			"follow_up_reason_send_uncertain_unresolved" => tr("ai_sales_follow_up_reason_send_uncertain_unresolved", "follow_up_reason_send_uncertain_unresolved"),
+			"follow_up_reason_active_draft_conflict" => tr("ai_sales_follow_up_reason_active_draft_conflict", "follow_up_reason_active_draft_conflict"),
+			"follow_up_reason_active_job_conflict" => tr("ai_sales_follow_up_reason_active_job_conflict", "follow_up_reason_active_job_conflict"),
+			"follow_up_reason_max_steps_reached" => tr("ai_sales_follow_up_reason_max_steps_reached", "follow_up_reason_max_steps_reached"),
+			"follow_up_reason_interval_not_elapsed" => tr("ai_sales_follow_up_reason_interval_not_elapsed", "follow_up_reason_interval_not_elapsed"),
+			"follow_up_reason_operator_cancelled" => tr("ai_sales_follow_up_reason_operator_cancelled", "follow_up_reason_operator_cancelled"),
+			"follow_up_reason_recipient_ineligible" => tr("ai_sales_follow_up_reason_recipient_ineligible", "follow_up_reason_recipient_ineligible"),
+			"follow_up_reason_eligibility_unverifiable" => tr("ai_sales_follow_up_reason_eligibility_unverifiable", "follow_up_reason_eligibility_unverifiable"),
 		]
 	];
 

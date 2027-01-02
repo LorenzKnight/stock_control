@@ -9,6 +9,7 @@ use App\AiSales\SalesContactRepository;
 use App\AiSales\SalesOutreachJobRepository;
 use App\AiSales\SalesOutreachPolicy;
 use App\AiSales\SalesReplyTemplateCatalog;
+use App\AiSales\SalesFollowUpService;
 
 require_once('../inc/cors.php');
 require_once('../logic/stock_be.php');
@@ -56,12 +57,33 @@ try {
 					"Sales message not found."
 				);
 			}
+			$isFollowUp =
+				($existing["outreach_kind"] ?? null)
+					=== "FOLLOW_UP";
 			$isInitialLike =
 				($existing["outreach_kind"] ?? null) === "INITIAL"
+				|| $isFollowUp
 				|| (empty($existing["outreach_kind"])
 					&& empty(
 						$existing["source_inbound_message_id"]
 					));
+			if ($isFollowUp) {
+				// Editing revalidates sequence eligibility
+				// fail-closed: a cancelled/ineligible
+				// follow-up draft cannot be edited back
+				// into an approvable state. A valid edit
+				// invalidates approval (repository).
+				$reasons = (new SalesFollowUpService())
+					->draftIneligibilityReasons(
+						$salesMessageId
+					);
+				if ($reasons !== []) {
+					throw new InvalidArgumentException(
+						"FOLLOW_UP_INELIGIBLE: "
+						. implode(",", $reasons)
+					);
+				}
+			}
 			if ($isInitialLike) {
 				$subject = isset($_POST["subject"])
 					? trim((string)$_POST["subject"])
