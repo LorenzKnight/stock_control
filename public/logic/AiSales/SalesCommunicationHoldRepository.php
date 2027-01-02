@@ -152,6 +152,8 @@ class SalesCommunicationHoldRepository
                 );
             }
 
+            $this->cancelFollowUps($conn, $email, $reason);
+
             $this->commit($conn);
 
             return $hold;
@@ -226,6 +228,8 @@ class SalesCommunicationHoldRepository
                 $eventId,
                 $eventFields
             );
+
+            $this->cancelFollowUps($conn, $email, $reason);
 
             $this->commit($conn);
 
@@ -327,6 +331,31 @@ class SalesCommunicationHoldRepository
             pg_query($conn, 'ROLLBACK');
             throw $e;
         }
+    }
+
+
+    /**
+     * Phase 5C-1: an active hold cancels live follow-ups
+     * for the exact blocked email in the same
+     * transaction. The caller already holds the
+     * recipient lock (6958); conversation locks (6955)
+     * follow in sorted order, preserving the global
+     * 6954 -> 6958 -> 6955 order.
+     */
+    private function cancelFollowUps(
+        $conn,
+        string $email,
+        string $reason
+    ): void {
+        $code = match ($reason) {
+            'OPT_OUT_PENDING_REVIEW' => 'opt_out_hold',
+            'BOUNCE_PENDING_REVIEW' => 'hard_bounce_hold',
+            default => 'communication_hold',
+        };
+        (new SalesFollowUpService($conn))
+            ->cancelForRecipientInTransaction(
+                $conn, $email, $code
+            );
     }
 
     /**

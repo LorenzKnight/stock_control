@@ -38,12 +38,21 @@ class SalesOutreachJobRepository
 	private function normalize(array $row): array
 	{
 		foreach ([
-			'sales_outreach_job_id', 'user_id',
+			'sales_outreach_job_id',
 			'sales_company_id', 'conversation_id',
 			'sales_contact_id', 'attempts',
 		] as $key) {
 			$row[$key] = (int)($row[$key] ?? 0);
 		}
+		// Nullable since migration 011 (system-scheduled
+		// follow-ups have no operator).
+		$row['user_id'] = isset($row['user_id'])
+			? (int)$row['user_id'] : null;
+		$row['sequence_step'] = isset($row['sequence_step'])
+			? (int)$row['sequence_step'] : null;
+		$row['anchor_message_id'] =
+			isset($row['anchor_message_id'])
+				? (int)$row['anchor_message_id'] : null;
 		$row['sales_message_id'] =
 			isset($row['sales_message_id'])
 				? (int)$row['sales_message_id'] : null;
@@ -318,8 +327,29 @@ class SalesOutreachJobRepository
 	public function claimNext(): ?array
 	{
 		$conn = $this->connection();
-		// Recover abandoned claims first.
-		pg_query_params(
+		// Recover abandoned claims first, bounded: a
+		// worker that keeps dying after claiming must
+		// not cycle forever. Stale claims at the attempt
+		// cap fail terminally instead of requeueing.
+		$staleFailed = pg_query_params(
+			$conn,
+			"UPDATE sales_outreach_jobs
+			 SET status = 'FAILED', claim_token = NULL,
+			     claimed_at = NULL,
+			     last_error = 'OUTREACH_JOB_STALE_EXHAUSTED',
+			     updated_at = CURRENT_TIMESTAMP
+			 WHERE status = 'PROCESSING'
+			   AND attempts >= $2::int
+			   AND claimed_at < CURRENT_TIMESTAMP
+			       - ($1::int * INTERVAL '1 second')",
+			[self::STALE_AFTER_SECONDS, self::MAX_ATTEMPTS]
+		);
+		if ($staleFailed === false) {
+			throw new \RuntimeException(
+				'OUTREACH_JOB_CLAIM_UNVERIFIABLE'
+			);
+		}
+		$staleRequeued = pg_query_params(
 			$conn,
 			"UPDATE sales_outreach_jobs
 			 SET status = 'PENDING', claim_token = NULL,
@@ -327,10 +357,16 @@ class SalesOutreachJobRepository
 			     next_attempt_at = CURRENT_TIMESTAMP,
 			     updated_at = CURRENT_TIMESTAMP
 			 WHERE status = 'PROCESSING'
+			   AND attempts < $2::int
 			   AND claimed_at < CURRENT_TIMESTAMP
 			       - ($1::int * INTERVAL '1 second')",
-			[self::STALE_AFTER_SECONDS]
+			[self::STALE_AFTER_SECONDS, self::MAX_ATTEMPTS]
 		);
+		if ($staleRequeued === false) {
+			throw new \RuntimeException(
+				'OUTREACH_JOB_CLAIM_UNVERIFIABLE'
+			);
+		}
 		$token = bin2hex(random_bytes(16));
 		$result = pg_query_params(
 			$conn,
@@ -345,6 +381,8 @@ class SalesOutreachJobRepository
 				FROM sales_outreach_jobs
 				WHERE status = 'PENDING'
 				  AND next_attempt_at <= CURRENT_TIMESTAMP
+				  AND (kind <> 'FOLLOW_UP'
+				       OR due_at <= CURRENT_TIMESTAMP)
 				ORDER BY sales_outreach_job_id
 				FOR UPDATE SKIP LOCKED
 				LIMIT 1
@@ -352,7 +390,13 @@ class SalesOutreachJobRepository
 			 RETURNING *",
 			[$token]
 		);
-		if ($result === false || pg_num_rows($result) !== 1) {
+		if ($result === false) {
+			// A DB failure is not "no job available".
+			throw new \RuntimeException(
+				'OUTREACH_JOB_CLAIM_UNVERIFIABLE'
+			);
+		}
+		if (pg_num_rows($result) !== 1) {
 			return null;
 		}
 		return $this->normalize(pg_fetch_assoc($result) ?: []);
@@ -542,6 +586,15 @@ class SalesOutreachJobRepository
 			$u=pg_query_params($conn,"UPDATE sales_contacts SET do_not_contact=TRUE, updated_at=CURRENT_TIMESTAMP WHERE sales_contact_id=$1 AND lower(email)=$2",[$contactId,$email]);
 			if ($u===false || ($contactMustMatch && pg_affected_rows($u)!==1)) throw new \RuntimeException('contact mismatch');
 		}
+		// Phase 5C-1: suppression cancels live follow-ups
+		// for the exact recipient in the same transaction
+		// (caller holds recipient lock 6958; conversation
+		// locks 6955 follow in sorted order). Prepared
+		// drafts lose approval and can never be sent.
+		(new SalesFollowUpService($conn))
+			->cancelForRecipientInTransaction(
+				$conn, $email, 'suppressed_opt_out'
+			);
 	}
 
 	public static function publicView(?array $job): array
@@ -578,6 +631,13 @@ class SalesOutreachJobRepository
 			),
 			'created_at' => $job['created_at'] ?? null,
 			'updated_at' => $job['updated_at'] ?? null,
+			'sequence_step' => $job['sequence_step'] ?? null,
+			'anchor_message_id' =>
+				$job['anchor_message_id'] ?? null,
+			'due_at' => $job['due_at'] ?? null,
+			'cancellation_reason' =>
+				$job['cancellation_reason'] ?? null,
+			'cancelled_at' => $job['cancelled_at'] ?? null,
 		];
 	}
 

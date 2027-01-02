@@ -9,6 +9,8 @@ use App\AiSales\SalesContactRepository;
 use App\AiSales\SalesOutreachJobRepository;
 use App\AiSales\SalesOutreachPolicy;
 use App\AiSales\SalesReplyTemplateCatalog;
+use App\AiSales\SalesFollowUpPolicy;
+use App\AiSales\SalesFollowUpService;
 
 require_once('../inc/cors.php');
 require_once('../logic/stock_be.php');
@@ -56,12 +58,33 @@ try {
 					"Sales message not found."
 				);
 			}
+			$isFollowUp =
+				($existing["outreach_kind"] ?? null)
+					=== "FOLLOW_UP";
 			$isInitialLike =
 				($existing["outreach_kind"] ?? null) === "INITIAL"
+				|| $isFollowUp
 				|| (empty($existing["outreach_kind"])
 					&& empty(
 						$existing["source_inbound_message_id"]
 					));
+			if ($isFollowUp) {
+				// Editing revalidates sequence eligibility
+				// fail-closed: a cancelled/ineligible
+				// follow-up draft cannot be edited back
+				// into an approvable state. A valid edit
+				// invalidates approval (repository).
+				$reasons = (new SalesFollowUpService())
+					->draftIneligibilityReasons(
+						$salesMessageId
+					);
+				if ($reasons !== []) {
+					throw new InvalidArgumentException(
+						"FOLLOW_UP_INELIGIBLE: "
+						. implode(",", $reasons)
+					);
+				}
+			}
 			if ($isInitialLike) {
 				$subject = isset($_POST["subject"])
 					? trim((string)$_POST["subject"])
@@ -131,6 +154,55 @@ try {
 				if (is_string($assertions)) { $d=json_decode($assertions,true); $assertions=is_array($d)?$d:[]; }
 				$retained=[];
 				foreach ((array)$assertions as $a) if (is_array($a) && trim((string)($a["text"]??"")) !== "" && str_contains(mb_strtolower($message), mb_strtolower(trim((string)$a["text"])))) $retained[]=$a;
+			}
+			if ($isFollowUp) {
+				// Edited follow-up content stays bound
+				// to the exact anchor: fabricated
+				// previous-email references and wrong
+				// final-step closings are rejected at
+				// edit time, not only at approval.
+				$conversation = (new SalesConversationRepository())
+					->findById((int)$existing["conversation_id"]);
+				$lead = $conversation !== null
+					? (new SalesLeadRepository())->findById(
+						(int)$conversation["sales_lead_id"]
+					) : null;
+				$company = $lead !== null
+					? (new SalesCompanyRepository())->findById(
+						(int)$lead["sales_company_id"]
+					) : null;
+				$contact = $conversation !== null
+					? (new SalesContactRepository())->findById(
+						(int)$conversation["sales_contact_id"]
+					) : null;
+				$anchor = $repository->findById(
+					(int)($existing["follow_up_anchor_message_id"] ?? 0)
+				);
+				if ($company === null || $contact === null
+					|| $anchor === null) {
+					throw new InvalidArgumentException(
+						"FOLLOW_UP_INELIGIBLE: eligibility_unverifiable"
+					);
+				}
+				$grounding = SalesFollowUpPolicy::validateDraft(
+					[
+						"subject" => $subject,
+						"message" => $message,
+						"assertions" => $retained ?? [],
+					],
+					SalesOutreachPolicy::context(
+						$company, $contact,
+						(string)($existing["outreach_language"] ?? "en")
+					),
+					$anchor,
+					(int)($existing["follow_up_step"] ?? 0)
+				);
+				if (!$grounding["valid"]) {
+					throw new InvalidArgumentException(
+						"FOLLOW_UP_INELIGIBLE: "
+						. implode(",", $grounding["errors"])
+					);
+				}
 			}
 			$ok = $repository->editDraft(
 				$salesMessageId,

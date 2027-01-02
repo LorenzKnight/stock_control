@@ -1267,7 +1267,7 @@ final class SalesOutreachPolicy
 		array $message,
 		array $snapshot
 	): string {
-		return hash('sha256', json_encode(self::canonicalize([
+		$binding = [
 			'company_id' => (int)($snapshot['company_id'] ?? 0),
 			'contact_id' => (int)(
 				$message['outreach_recipient_contact_id']
@@ -1281,7 +1281,28 @@ final class SalesOutreachPolicy
 			'snapshot_hash' => $snapshot['hash'] ?? null,
 			'operator_confirmation' =>
 				$snapshot['operator_confirmation'] ?? null,
-		])) ?: '');
+		];
+		// Phase 5C-1: a follow-up approval is also bound
+		// to its exact sequence step and anchor message.
+		// INITIAL hashes are unchanged (no follow_up key).
+		if (is_array($snapshot['follow_up'] ?? null)) {
+			$binding['follow_up'] = [
+				'step' => (int)(
+					$snapshot['follow_up']['step'] ?? 0
+				),
+				'anchor_message_id' => (int)(
+					$snapshot['follow_up']
+						['anchor_message_id'] ?? 0
+				),
+				'policy_version' =>
+					$snapshot['follow_up']['policy_version']
+					?? null,
+			];
+		}
+		return hash(
+			'sha256',
+			json_encode(self::canonicalize($binding)) ?: ''
+		);
 	}
 
 	private static function fold(string $text): string
@@ -1608,6 +1629,18 @@ final class SalesOutreachPolicy
 				}
 			}
 			if ($mapped) {
+				continue;
+			}
+			// A follow-up reference/final-step sentence
+			// is never grounded by the INITIAL validator:
+			// it is only valid bound to the exact anchor
+			// through SalesFollowUpPolicy::validateDraft().
+			// No generic shape exemption here, so an
+			// INITIAL draft cannot smuggle a fabricated
+			// previous-email reference past grounding.
+			if (SalesFollowUpPolicy::isReferenceShape($sentence)
+				|| SalesFollowUpPolicy::isFinalShape($sentence)) {
+				$errors[] = 'follow_up_reference_in_initial';
 				continue;
 			}
 			$withoutBrand = str_ireplace(

@@ -78,6 +78,11 @@ class SalesMessageRepository
 				"outreach_channel",
 				"outreach_assertions",
 				"outreach_approved_hash",
+				"follow_up_step",
+				"follow_up_anchor_message_id",
+				"follow_up_recipient_email",
+				"follow_up_terminal_reason",
+				"follow_up_terminal_at",
 				"in_reply_to_provider_message_id",
 				"email_references",
 				"sent_at",
@@ -202,6 +207,11 @@ class SalesMessageRepository
 				"outreach_channel",
 				"outreach_assertions",
 				"outreach_approved_hash",
+				"follow_up_step",
+				"follow_up_anchor_message_id",
+				"follow_up_recipient_email",
+				"follow_up_terminal_reason",
+				"follow_up_terminal_at",
 				"in_reply_to_provider_message_id",
 				"email_references",
 				"sent_at",
@@ -245,6 +255,46 @@ class SalesMessageRepository
 		?array $outreachSnapshot = null
 	): void {
 		$conn = $this->connection();
+		// Follow-up approval binds to the persisted
+		// recipient snapshot: a caller snapshot naming a
+		// different recipient is rejected before any
+		// lock is taken on the wrong identity.
+		$followUpRecipientEmail = null;
+		$kindPre = pg_query_params(
+			$conn,
+			'SELECT outreach_kind, '
+			. 'lower(trim(COALESCE('
+			. 'follow_up_recipient_email, \'\'))) '
+			. 'FROM sales_messages '
+			. 'WHERE sales_message_id = $1',
+			[$salesMessageId]
+		);
+		if ($kindPre === false
+			|| pg_num_rows($kindPre) !== 1) {
+			throw new \RuntimeException(
+				'OUTREACH_STALE: follow_up_unverifiable'
+			);
+		}
+		if (pg_fetch_result($kindPre, 0, 0) === 'FOLLOW_UP') {
+			$followUpRecipientEmail = trim((string)
+				pg_fetch_result($kindPre, 0, 1));
+			if ($followUpRecipientEmail === '') {
+				throw new \RuntimeException(
+					'FOLLOW_UP_INELIGIBLE: identity_changed'
+				);
+			}
+			if (is_array($outreachSnapshot)
+				&& $outreachSnapshot !== []
+				&& mb_strtolower(trim((string)(
+					$outreachSnapshot['recipient_email']
+					?? ''
+				))) !== $followUpRecipientEmail) {
+				throw new \RuntimeException(
+					'FOLLOW_UP_INELIGIBLE: '
+					. 'recipient_mismatch'
+				);
+			}
+		}
 		// Reply drafts (source inbound, no outreach snapshot)
 		// get the same fail-closed suppression/hold gate as
 		// outreach: exact conversation recipient, recipient
@@ -328,6 +378,12 @@ class SalesMessageRepository
 				if ($recipientLock === false) throw new \RuntimeException('OUTREACH_STALE: suppression_unverifiable');
 			}
 
+			if ($followUpRecipientEmail !== null
+				&& $recipientEmail === null) {
+				$recipientEmail = $followUpRecipientEmail;
+				$recipientLock = pg_query_params($conn, "SELECT pg_advisory_xact_lock(6958, hashtext($1))", [$followUpRecipientEmail]);
+				if ($recipientLock === false) throw new \RuntimeException('OUTREACH_STALE: suppression_unverifiable');
+			}
 			if ($replyRecipientEmail !== null) {
 				$recipientLock = pg_query_params($conn, "SELECT pg_advisory_xact_lock(6958, hashtext($1))", [$replyRecipientEmail]);
 				if ($recipientLock === false) throw new \RuntimeException('OUTREACH_STALE: suppression_unverifiable');
@@ -388,6 +444,18 @@ class SalesMessageRepository
 				$suppressed = pg_query_params($conn, "SELECT 1 FROM sales_contact_suppressions WHERE lower(email)=$1 UNION ALL SELECT 1 FROM sales_communication_holds WHERE lower(email)=$1 AND status='ACTIVE'", [$recipientEmail]);
 				if ($suppressed === false) throw new \RuntimeException('OUTREACH_STALE: suppression_unverifiable');
 				if (pg_num_rows($suppressed) > 0) throw new \RuntimeException('OUTREACH_STALE: suppressed_opt_out');
+			}
+			// Phase 5C-1: follow-up eligibility is
+			// revalidated under 6958 -> 6955 in this
+			// same transaction. A cancelled sequence, a
+			// reply after the anchor, a hold/suppression,
+			// identity change, closure or an unelapsed
+			// interval can never be approved.
+			$kindRow = pg_query_params($conn, 'SELECT outreach_kind FROM sales_messages WHERE sales_message_id = $1', [$salesMessageId]);
+			if ($kindRow === false || pg_num_rows($kindRow) !== 1) throw new \RuntimeException('OUTREACH_STALE: follow_up_unverifiable');
+			if (pg_fetch_result($kindRow, 0, 0) === 'FOLLOW_UP') {
+				$reasons = (new SalesFollowUpService($conn))->draftIneligibilityReasons($salesMessageId, $recipientEmail, ['PENDING_APPROVAL']);
+				if ($reasons !== []) throw new \RuntimeException('FOLLOW_UP_INELIGIBLE: ' . implode(',', $reasons));
 			}
 			// update_table() only supports CURRENT_TIMESTAMP
 			// expressions, so outreach scope columns are only
@@ -871,6 +939,10 @@ class SalesMessageRepository
 		$result = pg_query_params(
 			$this->connection(),
 			"SELECT m.source_inbound_message_id,
+			        m.outreach_kind,
+			        lower(trim(COALESCE(
+			            m.follow_up_recipient_email, '')))
+			            AS follow_up_email,
 			        lower(trim(COALESCE(
 			            m.reply_recipient_email, '')))
 			            AS snapshot_email,
@@ -894,10 +966,20 @@ class SalesMessageRepository
 			return null;
 		}
 		$row = pg_fetch_assoc($result) ?: [];
-		$email = ($row['source_inbound_message_id'] ?? null)
-			!== null
-			? trim((string)($row['snapshot_email'] ?? ''))
-			: trim((string)($row['contact_email'] ?? ''));
+		// Follow-up drafts resolve only from their
+		// persisted recipient snapshot, never from the
+		// conversation contact of the day.
+		$email = ($row['outreach_kind'] ?? null)
+				=== 'FOLLOW_UP'
+			? trim((string)($row['follow_up_email'] ?? ''))
+			: (($row['source_inbound_message_id'] ?? null)
+				!== null
+				? trim((string)(
+					$row['snapshot_email'] ?? ''
+				))
+				: trim((string)(
+					$row['contact_email'] ?? ''
+				)));
 		return $email === '' ? null : $email;
 	}
 
@@ -1061,7 +1143,9 @@ class SalesMessageRepository
 		// the persisted snapshot is rejected outright.
 		$src = pg_query_params($conn,
 			'SELECT source_inbound_message_id,'
-			. ' lower(trim(COALESCE(reply_recipient_email, \'\')))'
+			. ' lower(trim(COALESCE(reply_recipient_email, \'\'))),'
+			. ' outreach_kind,'
+			. ' lower(trim(COALESCE(follow_up_recipient_email, \'\')))'
 			. ' FROM sales_messages WHERE sales_message_id = $1',
 			[$salesMessageId]);
 		if ($src === false || pg_num_rows($src) !== 1) {
@@ -1069,6 +1153,22 @@ class SalesMessageRepository
 			return false;
 		}
 		$isReply = pg_fetch_result($src, 0, 0) !== null;
+		if (pg_fetch_result($src, 0, 2) === 'FOLLOW_UP') {
+			// Exact persisted recipient/job identity at
+			// the final claim: caller mismatch or a
+			// missing snapshot fails closed before the
+			// recipient lock is taken.
+			$persisted = trim((string)
+				pg_fetch_result($src, 0, 3));
+			if ($persisted === ''
+				|| ($recipientEmail !== null
+					&& $recipientEmail !== ''
+					&& $recipientEmail !== $persisted)) {
+				$this->releaseSendLock($salesMessageId);
+				return false;
+			}
+			$recipientEmail = $persisted;
+		}
 		if ($isReply) {
 			$snapshotEmail = trim((string)pg_fetch_result($src, 0, 1));
 			if ($snapshotEmail === ''
@@ -1160,6 +1260,23 @@ class SalesMessageRepository
 				// between this check and SMTP.
 				$supp = pg_query_params($conn, "SELECT 1 FROM sales_contact_suppressions WHERE lower(email)=$1 UNION ALL SELECT 1 FROM sales_communication_holds WHERE lower(email)=$1 AND status='ACTIVE'", [$recipientEmail]);
 				if ($supp === false || pg_num_rows($supp) > 0) { pg_query($conn,'ROLLBACK'); $transactionStarted=false; return false; }
+			}
+			// Phase 5C-1 final follow-up gate under
+			// 6954 -> 6958 -> 6955, immediately before
+			// the claim UPDATE: a follow-up that became
+			// ineligible after approval (reply, hold,
+			// suppression, cancellation, identity change,
+			// closure, uncertain send) is never claimed
+			// and SMTP is never invoked for it.
+			$kindRow = pg_query_params($conn, 'SELECT outreach_kind FROM sales_messages WHERE sales_message_id = $1', [$salesMessageId]);
+			if ($kindRow === false || pg_num_rows($kindRow) !== 1) { pg_query($conn,'ROLLBACK'); $transactionStarted=false; return false; }
+			if (pg_fetch_result($kindRow, 0, 0) === 'FOLLOW_UP') {
+				try {
+					$reasons = (new SalesFollowUpService($conn))->draftIneligibilityReasons($salesMessageId, $recipientEmail, ['APPROVED']);
+				} catch (\Throwable $e) {
+					pg_query($conn,'ROLLBACK'); $transactionStarted=false; return false;
+				}
+				if ($reasons !== []) { pg_query($conn,'ROLLBACK'); $transactionStarted=false; return false; }
 			}
 			if ($isReply) {
 				// Final exact-identity + classification gate
@@ -1750,6 +1867,13 @@ class SalesMessageRepository
                    'PENDING_APPROVAL', 'APPROVED', 'DRAFT'
                )
                AND updated_at = $3::timestamp
+               AND NOT EXISTS (
+                   SELECT 1 FROM sales_outreach_jobs j
+                   WHERE j.kind = 'FOLLOW_UP'
+                     AND j.sales_message_id =
+                         sales_messages.sales_message_id
+                     AND j.status = 'CANCELLED'
+               )
              RETURNING sales_message_id",
             [$salesMessageId, $message, $expectedUpdatedAt, $subject, $retainedAssertions === null ? null : (json_encode($retainedAssertions) ?: '[]')]
         );
@@ -1855,7 +1979,10 @@ class SalesMessageRepository
         try {
             $source = pg_query_params(
                 $conn,
-                'SELECT source_inbound_message_id FROM sales_messages WHERE sales_message_id = $1',
+                'SELECT source_inbound_message_id, outreach_kind, '
+                . 'lower(trim(COALESCE(follow_up_recipient_email, \'\'))), '
+                . 'conversation_id '
+                . 'FROM sales_messages WHERE sales_message_id = $1',
                 [$salesMessageId]
             );
             if ($source === false || pg_num_rows($source) !== 1) {
@@ -1865,6 +1992,39 @@ class SalesMessageRepository
                 return false;
             }
             $sourceId = pg_fetch_result($source, 0, 0);
+            $isFollowUp = pg_fetch_result($source, 0, 1)
+                === 'FOLLOW_UP';
+            if ($isFollowUp) {
+                // Global lock order 6958 -> 6955, held
+                // across the discard + job cancellation
+                // so a concurrent claim/approval/cancel
+                // cannot interleave. A sent/uncertain
+                // draft never matches the UPDATE below.
+                $fuRecipient = trim((string)
+                    pg_fetch_result($source, 0, 2));
+                if ($fuRecipient === '') {
+                    if ($ownTransaction) {
+                        pg_query($conn, 'ROLLBACK');
+                    }
+                    return false;
+                }
+                $fuLock = pg_query_params(
+                    $conn,
+                    'SELECT pg_advisory_xact_lock(6958, hashtext($1))',
+                    [$fuRecipient]
+                );
+                if ($fuLock === false) {
+                    throw new \RuntimeException('Could not acquire discard lock.');
+                }
+                $fuConvLock = pg_query_params(
+                    $conn,
+                    'SELECT pg_advisory_xact_lock(6955, $1)',
+                    [(int)pg_fetch_result($source, 0, 3)]
+                );
+                if ($fuConvLock === false) {
+                    throw new \RuntimeException('Could not acquire discard lock.');
+                }
+            }
             // Serialize with retryFailed() (namespace 6956
             // keyed by source) so a concurrent retry cannot
             // observe the pre-discard state and resurrect a
@@ -1882,6 +2042,23 @@ class SalesMessageRepository
                 "UPDATE sales_messages
                  SET status = 'DISCARDED',
                      approved = FALSE,
+                     approved_by_user_id = NULL,
+                     approved_at = NULL,
+                     outreach_approved_hash = NULL,
+                     follow_up_terminal_reason = CASE
+                         WHEN outreach_kind = 'FOLLOW_UP'
+                         THEN COALESCE(
+                             follow_up_terminal_reason,
+                             'draft_discarded'
+                         )
+                         ELSE follow_up_terminal_reason END,
+                     follow_up_terminal_at = CASE
+                         WHEN outreach_kind = 'FOLLOW_UP'
+                         THEN COALESCE(
+                             follow_up_terminal_at,
+                             CURRENT_TIMESTAMP
+                         )
+                         ELSE follow_up_terminal_at END,
                      updated_at = CURRENT_TIMESTAMP
                  WHERE sales_message_id = $1
                    AND direction = 'OUTBOUND'
@@ -1894,6 +2071,34 @@ class SalesMessageRepository
             );
             $discarded = $result !== false &&
                 pg_num_rows($result) === 1;
+            if ($discarded && $isFollowUp) {
+                // Cancelling the associated job in the
+                // same transaction frees the step for an
+                // explicit re-schedule; the discarded
+                // draft itself is never resurrected. A
+                // missing job association is tolerated
+                // here (the draft gate already blocked
+                // approval), an inconsistent/sent one
+                // rolls the discard back.
+                $jobRow = pg_query_params(
+                    $conn,
+                    "SELECT COUNT(*) FROM sales_outreach_jobs
+                     WHERE kind = 'FOLLOW_UP'
+                       AND sales_message_id = $1",
+                    [$salesMessageId]
+                );
+                if ($jobRow === false) {
+                    throw new \RuntimeException('Could not verify follow-up job for discarded draft.');
+                }
+                if ((int)pg_fetch_result($jobRow, 0, 0) > 0
+                    && !(new SalesFollowUpService($conn))
+                        ->cancelForDraftInTransaction(
+                            $conn, $salesMessageId,
+                            'draft_discarded'
+                        )) {
+                    throw new \RuntimeException('Could not cancel follow-up job for discarded draft.');
+                }
+            }
             if ($discarded && $sourceId) {
                 // A retry that won the race left a PENDING
                 // job, and a worker may already have claimed
